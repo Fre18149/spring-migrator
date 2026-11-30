@@ -1136,7 +1136,7 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         _, todo = sm.fix_openjpa_semantics(pr.root, "3.5")
         self.assertEqual(pr["core/src/main/java/at/x/core/model/hibernate/OpenJpaInsertStateListener.java"], "package x; // mine\n")
         self.assertTrue(any("is yours" in t for t in todo))
-        self.assertTrue(any(t.startswith("BLOCKING") and "check_nullability=true" in t for t in todo))
+        self.assertTrue(any("check_nullability=true" in t and "switches it off" in t for t in todo))
         self.assertTrue(any("GenerationType.IDENTITY" in t for t in todo))
         pr.close()
 

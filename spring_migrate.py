@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.1", "OpenJPA semantics: the integrator itself switches hibernate.check_nullability off at startup (a shadowed "
+              "hibernate.properties or an explicit 'true' no longer defeats it) and logs that it is active"),
     ("2.4.0", "OpenJPA persist() semantics on Hibernate (generated listeners + hibernate.check_nullability=false): values set after "
               "persist() go into one INSERT at flush, persist+remove before flush writes nothing - like OpenJPA"),
     ("2.3.1", "migrate --openjpa-only: only OpenJPA -> Hibernate on the current Boot 2.x (own branch, same gates/checks); "
@@ -1031,6 +1033,7 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
 
 _SEM_INTEGRATOR = '''package {pkg};
 
+import java.net.URL;
 import org.hibernate.boot.Metadata;
 {boot_import}import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.event.service.spi.EventListenerRegistry;
@@ -1041,11 +1044,20 @@ import org.hibernate.service.spi.SessionFactoryServiceRegistry;
 /**
  * {marker} - Hibernate {variant}. Remove this line to take ownership of the file.
  * Registers {{@link OpenJpaInsertStateListener}}; found through {service}.
+ * Also switches off Hibernate's own not-null check in persist() (hibernate.check_nullability): OpenJPA let the
+ * database check NOT NULL at INSERT time. Done here so that no other configuration source can turn it back on.
  */
 public class OpenJpaSemanticsIntegrator implements Integrator {{
 
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(OpenJpaSemanticsIntegrator.class.getName());
+
     @Override
     public void integrate({integrate_params}) {{
+        boolean configured = sessionFactory.getSessionFactoryOptions().isCheckNullability();
+        sessionFactory.getSessionFactoryOptions().setCheckNullability(false);
+        URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
+        LOG.info("OpenJPA persist semantics active (values set after persist() go into the INSERT; "
+                + "hibernate.check_nullability was " + configured + ", now false; hibernate.properties: " + properties + ")");
         EventListenerRegistry registry = {registry};
         OpenJpaInsertStateListener listener = new OpenJpaInsertStateListener();
         registry.prependListeners(EventType.FLUSH_ENTITY, listener);
@@ -1160,8 +1172,8 @@ def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[s
     for f in config_files(root, include_test=False) + [x for x in walk(root) if x.name == "persistence.xml" and "/src/main/" in x.as_posix()]:
         t = read(f) or ""
         if re.search(r"hibernate\.check_nullability[\"']?\s*(?:[=:]|value\s*=\s*\")\s*\"?true", t):
-            todo.append(f"BLOCKING: {rel(f, root)} sets hibernate.check_nullability=true, which overrides hibernate.properties - "
-                        f"remove it, or persist() rejects entities whose required values are set afterwards")
+            todo.append(f"{rel(f, root)} sets hibernate.check_nullability=true - OpenJpaSemanticsIntegrator switches it off at startup "
+                        f"(OpenJPA semantics); remove the setting to avoid confusion")
     ident = sorted({rel(p, root) for p in java_sources(root, main_only=True)
                     if re.search(r"GenerationType\.IDENTITY", read(p) or "")})
     if ident:
