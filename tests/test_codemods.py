@@ -1093,6 +1093,62 @@ class ProviderProfileTest(unittest.TestCase):
         pr.close()
 
 
+class OpenJpaSemanticsTest(unittest.TestCase):
+    FILES = {
+        "core/pom.xml": "<project><artifactId>core</artifactId></project>",
+        "core/src/main/java/at/x/core/model/Firma.java": "package at.x.core.model;\n@Entity\npublic class Firma {}\n",
+        "core/src/main/java/at/x/core/model/sub/Person.java": "package at.x.core.model.sub;\n@Entity\npublic class Person {}\n",
+        "core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator": "com.other.ExistingIntegrator\n",
+        "web/pom.xml": "<project><artifactId>web</artifactId></project>",
+        "web/src/main/java/at/x/web/App.java": "package at.x.web;\n@SpringBootApplication\npublic class App {}\n",
+    }
+
+    def test_generated_once_in_the_entity_module_and_switched_to_hibernate6(self):
+        pr = Project(dict(self.FILES))
+        changes, todo = sm.fix_openjpa_semantics(pr.root, "2.7")
+        base = "core/src/main/java/at/x/core/model/hibernate/"
+        listener, integrator = pr[base + "OpenJpaInsertStateListener.java"], pr[base + "OpenJpaSemanticsIntegrator.java"]
+        self.assertIn("package at.x.core.model.hibernate;", listener)
+        self.assertIn("Hibernate 5.6", listener)
+        self.assertIn("persister.getPropertyValues(entity)", listener)
+        self.assertIn("SessionFactoryServiceRegistry serviceRegistry) {", integrator)
+        svc = pr["core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"]
+        self.assertEqual(svc.split(), ["com.other.ExistingIntegrator", "at.x.core.model.hibernate.OpenJpaSemanticsIntegrator"])
+        self.assertIn("hibernate.check_nullability=false", pr["core/src/main/resources/hibernate.properties"])
+        self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))           # idempotent
+        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5")                            # Boot 3 stage: Hibernate 6/7 variant
+        self.assertEqual(len(changes), 2)
+        listener = pr[base + "OpenJpaInsertStateListener.java"]
+        self.assertIn("persister.getValues(entity)", listener)
+        self.assertIn("getPersistenceContextInternal()", listener)
+        self.assertIn("BootstrapContext bootstrapContext, SessionFactoryImplementor sessionFactory) {", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        self.assertEqual(pr["core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"].count("OpenJpaSemanticsIntegrator"), 1)
+        pr.close()
+
+    def test_own_class_kept_explicit_true_and_identity_reported(self):
+        files = dict(self.FILES)
+        files["core/src/main/java/at/x/core/model/hibernate/OpenJpaInsertStateListener.java"] = "package x; // mine\n"
+        files["core/src/main/java/at/x/core/model/Firma.java"] = ("package at.x.core.model;\n@Entity\npublic class Firma {\n"
+                                                                 "  @Id @GeneratedValue(strategy = GenerationType.IDENTITY) Long id;\n}\n")
+        files["web/src/main/resources/application.properties"] = "spring.jpa.properties.hibernate.check_nullability=true\n"
+        pr = Project(files)
+        _, todo = sm.fix_openjpa_semantics(pr.root, "3.5")
+        self.assertEqual(pr["core/src/main/java/at/x/core/model/hibernate/OpenJpaInsertStateListener.java"], "package x; // mine\n")
+        self.assertTrue(any("is yours" in t for t in todo))
+        self.assertTrue(any(t.startswith("BLOCKING") and "check_nullability=true" in t for t in todo))
+        self.assertTrue(any("GenerationType.IDENTITY" in t for t in todo))
+        pr.close()
+
+    def test_detects_openjpa_origin(self):
+        pr = Project({"src/main/java/a/A.java": "package a;\n@TableGenerator(table = \"OPENJPA_SEQUENCE_TABLE\")\nclass A {}\n"})
+        self.assertTrue(sm.migrated_from_openjpa(pr.root))
+        pr.close()
+        pr = Project({"src/main/java/a/A.java": "package a;\nclass A {}\n"})
+        self.assertFalse(sm.migrated_from_openjpa(pr.root))
+        pr.close()
+
+
 class ManagementGapTest(unittest.TestCase):
     POM = """<project>
   <dependencies>

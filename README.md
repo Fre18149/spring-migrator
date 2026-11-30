@@ -292,6 +292,24 @@ already migrated branch: `python3 spring_migrate.py update . --db2-platform luw`
 
 ## OpenJPA -> Hibernate
 
+**OpenJPA's `persist()` semantics on Hibernate** (on by default, `--no-openjpa-semantics` to opt out). OpenJPA writes a
+persisted entity with the values it has *at flush time*; Hibernate captures them in `persist()` (INSERT with those, then an
+UPDATE) and rejects missing `nullable = false` values right there. Code that persists early (e.g. to get the id) and fills
+the entity afterwards therefore breaks. The tool generates, in the module with the entities:
+
+- `<entity package>.hibernate.OpenJpaInsertStateListener` + `OpenJpaSemanticsIntegrator` (registered through
+  `META-INF/services/org.hibernate.integrator.spi.Integrator`): the pending INSERT gets the values the entity has at flush
+  (one INSERT, no UPDATE); an entity persisted and removed again before the flush is never written;
+- `hibernate.properties` with `hibernate.check_nullability=false` - read by Hibernate for every persistence unit (Spring Boot,
+  `persistence.xml`, own `LocalContainerEntityManagerFactoryBean`); NOT NULL is then checked by the database at INSERT, as with OpenJPA.
+
+Verified against OpenJPA 3.2 and Hibernate 5.6 / 6.6 / 7.4 with the same scenarios (fill after persist, cascaded and
+explicitly persisted children, embeddables, JOINED inheritance, element collections, Bean Validation, persist + remove,
+updates/deletes of existing rows unchanged). Like OpenJPA, a query on the same table (or a native query) between `persist()`
+and filling the values flushes first and fails on NOT NULL. `GenerationType.IDENTITY` entities are reported: the database
+creates their id in the INSERT, so Hibernate cannot defer it. The Hibernate 5.6 variant is generated in the OpenJPA stage,
+the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came from OpenJPA).
+
 **Only the OpenJPA -> Hibernate migration, no Spring Boot upgrade:**
 
 ```bash
