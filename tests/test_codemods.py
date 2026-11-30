@@ -1142,6 +1142,8 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertEqual(len(changes), 5)                                  # insert, merge, persist, load listener, integrator
         load = pr[base + "OpenJpaLoadEventListener.java"]
         self.assertIn("loadType == LoadEventListener.INTERNAL_LOAD_NULLABLE", load)
+        self.assertIn("public class OpenJpaLoadEventListener implements LoadEventListener {", load)   # wraps any LOAD listeners
+        self.assertIn("delegate.onLoad(event, loadType);", load)
         self.assertIn("source.getFactory().getMappingMetamodel().getEntityDescriptor(event.getEntityClassName())", load)
         self.assertIn("import org.hibernate.event.spi.MergeContext;", pr[base + "OpenJpaMergeEventListener.java"])
         self.assertIn("protected void entityIsPersistent(MergeEvent event, MergeContext copyCache)",

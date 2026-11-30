@@ -35,11 +35,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.5.2"
+__version__ = "2.5.3"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.5.3", "OpenJpaLoadEventListener goes in front of whatever LOAD listeners are registered (a library's own included) "
+              "and calls them - before, it was only installed when Hibernate's default LOAD listener was there; the startup "
+              "log lists every listener group the integrator changes"),
     ("2.5.2", "OpenJPA identity map: a reference that may point to a missing row (not-found=ignore, --openjpa-missing-references "
               "null) resolves to an object the session already holds for that id - e.g. a getReference(..., fakeId) placeholder "
               "- instead of null (generated OpenJpaLoadEventListener)"),
@@ -1200,7 +1203,9 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
                 replaceDefaultPersist(registry);
                 replaceDefaultLoad(registry);
                 LOG.info("OpenJPA persist semantics: listeners FLUSH_ENTITY=" + names(registry, EventType.FLUSH_ENTITY)
-                        + " PRE_INSERT=" + names(registry, EventType.PRE_INSERT) + " PRE_DELETE=" + names(registry, EventType.PRE_DELETE));
+                        + " PRE_INSERT=" + names(registry, EventType.PRE_INSERT) + " PRE_DELETE=" + names(registry, EventType.PRE_DELETE)
+                        + " MERGE=" + names(registry, EventType.MERGE) + " PERSIST=" + names(registry, EventType.PERSIST)
+                        + " PERSIST_ONFLUSH=" + names(registry, EventType.PERSIST_ONFLUSH) + " LOAD=" + names(registry, EventType.LOAD));
             }}
         }});
     }}
@@ -1236,24 +1241,25 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         }}
     }}
 
-    /** A reference to a missing row resolves to an object this session already holds for that id (OpenJPA identity map). */
+    /**
+     * A reference to a missing row resolves to an object this session already holds for that id (OpenJPA identity map):
+     * OpenJpaLoadEventListener goes in front of whatever LOAD listeners are registered and calls them for every other load.
+     */
     private static void replaceDefaultLoad(EventListenerRegistry registry) {{
-        List<org.hibernate.event.spi.LoadEventListener> listeners = new ArrayList<>();
-        boolean replaced = false;
-        for (org.hibernate.event.spi.LoadEventListener present : registry.getEventListenerGroup(EventType.LOAD).listeners()) {{
-            if (present.getClass() == org.hibernate.event.internal.DefaultLoadEventListener.class) {{
-                listeners.add(new OpenJpaLoadEventListener());
-                replaced = true;
-            }} else {{
-                listeners.add(present);
+        List<org.hibernate.event.spi.LoadEventListener> present = new ArrayList<>();
+        for (org.hibernate.event.spi.LoadEventListener l : registry.getEventListenerGroup(EventType.LOAD).listeners()) {{
+            if (l instanceof OpenJpaLoadEventListener) {{
+                return;
             }}
+            present.add(l);
         }}
-        if (replaced) {{
-            registry.setListeners(EventType.LOAD, listeners.toArray(new org.hibernate.event.spi.LoadEventListener[0]));
-        }} else if (!names(registry, EventType.LOAD).contains("OpenJpaLoadEventListener")) {{
-            LOG.warning("OpenJPA persist semantics: LOAD listeners " + names(registry, EventType.LOAD)
-                    + " are customized - a reference to a missing row ignores objects already in the session");
+        registry.setListeners(EventType.LOAD,
+                new OpenJpaLoadEventListener(present.toArray(new org.hibernate.event.spi.LoadEventListener[0])));
+        List<String> wrapped = new ArrayList<>();
+        for (Object l : present) {{
+            wrapped.add(l.getClass().getName());
         }}
+        LOG.info("OpenJPA identity map: LOAD listeners " + wrapped + " now run behind OpenJpaLoadEventListener");
     }}
 
     private static void replaceDefaultPersist(EventListenerRegistry registry) {{
@@ -1476,6 +1482,9 @@ MISSING_REFS_MARK = "--openjpa-missing-references null"
 
 _SEM_LOAD = '''package {pkg};
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import org.hibernate.event.internal.DefaultLoadEventListener;
 import org.hibernate.event.spi.EventSource;
 import org.hibernate.event.spi.LoadEvent;
@@ -1488,9 +1497,22 @@ import org.hibernate.persister.entity.EntityPersister;
  * <p>A reference that may point to a missing row (not-found=ignore, e.g. --openjpa-missing-references null) is resolved
  * like OpenJPA did: when this session already holds an object for that id - typically a placeholder from
  * getReference(..., fakeId) - that object is used, without asking the database. Hibernate would check the row and read
- * null. Replaces Hibernate's DefaultLoadEventListener (registered by OpenJpaSemanticsIntegrator).
+ * null. Every other load goes to the LOAD listeners that were registered before (Hibernate's or a library's own):
+ * OpenJpaSemanticsIntegrator puts this class in front of them, whatever they are.
  */
-public class OpenJpaLoadEventListener extends DefaultLoadEventListener {{
+public class OpenJpaLoadEventListener implements LoadEventListener {{
+
+    private final List<LoadEventListener> delegates;
+
+    public OpenJpaLoadEventListener(LoadEventListener... delegates) {{
+        this.delegates = delegates.length == 0
+                ? Arrays.<LoadEventListener>asList(new DefaultLoadEventListener())
+                : new ArrayList<>(Arrays.asList(delegates));
+    }}
+
+    public List<LoadEventListener> getDelegates() {{
+        return delegates;
+    }}
 
     @Override
     public void onLoad(LoadEvent event, LoadEventListener.LoadType loadType) {{
@@ -1503,7 +1525,9 @@ public class OpenJpaLoadEventListener extends DefaultLoadEventListener {{
                 return;
             }}
         }}
-        super.onLoad(event, loadType);
+        for (LoadEventListener delegate : delegates) {{
+            delegate.onLoad(event, loadType);
+        }}
     }}
 }}
 '''
