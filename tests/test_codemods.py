@@ -1118,7 +1118,9 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))           # idempotent
         changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5")                            # Boot 3 stage: Hibernate 6/7 variant
-        self.assertEqual(len(changes), 2)
+        self.assertEqual(len(changes), 3)                                                # insert listener, merge listener, integrator
+        self.assertIn("protected void entityIsPersistent(MergeEvent event, org.hibernate.event.spi.MergeContext copyCache)",
+                      pr[base + "OpenJpaMergeEventListener.java"])
         listener = pr[base + "OpenJpaInsertStateListener.java"]
         self.assertIn("persister.getValues(entity)", listener)
         self.assertIn("getPersistenceContextInternal()", listener)

@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.6"
+__version__ = "2.4.7"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.7", "merge() of an already managed entity no longer rebuilds its collections (JPA/OpenJPA: only the cascade runs) - "
+              "fixes ConcurrentModificationException when saveAndFlush/merge runs inside a loop over an entity collection"),
     ("2.4.6", "OpenJPA semantics: deleting an entity whose NOT NULL reference points to an entity removed earlier in the same "
               "transaction no longer UPDATEs that reference to NULL first (Hibernate's extra statement, failed on NOT NULL "
               "columns); both rows are deleted as with OpenJPA"),
@@ -1110,8 +1112,10 @@ import org.hibernate.SessionFactory;
 import org.hibernate.SessionFactoryObserver;
 import org.hibernate.boot.Metadata;
 {boot_import}import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.event.internal.DefaultMergeEventListener;
 import org.hibernate.event.service.spi.EventListenerRegistry;
 import org.hibernate.event.spi.EventType;
+import org.hibernate.event.spi.MergeEventListener;
 import org.hibernate.integrator.spi.Integrator;
 import org.hibernate.service.spi.SessionFactoryServiceRegistry;
 
@@ -1145,6 +1149,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
                 ensure(registry, EventType.FLUSH_ENTITY, listener);
                 ensure(registry, EventType.PRE_INSERT, listener);
                 ensure(registry, EventType.PRE_DELETE, listener);
+                replaceDefaultMerge(registry);
                 LOG.info("OpenJPA persist semantics: listeners FLUSH_ENTITY=" + names(registry, EventType.FLUSH_ENTITY)
                         + " PRE_INSERT=" + names(registry, EventType.PRE_INSERT) + " PRE_DELETE=" + names(registry, EventType.PRE_DELETE));
             }}
@@ -1162,6 +1167,26 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         registry.prependListeners(type, listener);
     }}
 
+    /** merge() of managed entities like OpenJPA: Hibernate's default merge listener is swapped, others are kept. */
+    private static void replaceDefaultMerge(EventListenerRegistry registry) {{
+        List<MergeEventListener> listeners = new ArrayList<>();
+        boolean replaced = false;
+        for (MergeEventListener present : registry.getEventListenerGroup(EventType.MERGE).listeners()) {{
+            if (present.getClass() == DefaultMergeEventListener.class) {{
+                listeners.add(new OpenJpaMergeEventListener());
+                replaced = true;
+            }} else {{
+                listeners.add(present);
+            }}
+        }}
+        if (replaced) {{
+            registry.setListeners(EventType.MERGE, listeners.toArray(new MergeEventListener[0]));
+        }} else if (!names(registry, EventType.MERGE).contains("OpenJpaMergeEventListener")) {{
+            LOG.warning("OpenJPA persist semantics: MERGE listeners " + names(registry, EventType.MERGE)
+                    + " are customized - merge() of managed entities keeps Hibernate's behaviour (collections are rebuilt)");
+        }}
+    }}
+
     private static <T> List<String> names(EventListenerRegistry registry, EventType<T> type) {{
         List<String> out = new ArrayList<>();
         for (T present : registry.getEventListenerGroup(type).listeners()) {{
@@ -1176,6 +1201,36 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
 }}
 '''
 
+
+_SEM_MERGE = '''package {pkg};
+
+import org.hibernate.event.internal.DefaultMergeEventListener;
+import org.hibernate.event.spi.EventSource;
+import org.hibernate.event.spi.MergeEvent;
+import org.hibernate.persister.entity.EntityPersister;
+
+/**
+ * {marker} - Hibernate {variant}. Remove this line to take ownership of the file.
+ *
+ * <p>merge() of an entity that is already managed in this session: as the JPA specification says and OpenJPA did, the
+ * entity itself is left alone and only the merge cascade runs. Hibernate additionally copies the entity onto itself,
+ * which clears and refills its collections - a loop over such a collection then fails with a
+ * ConcurrentModificationException (e.g. saveAndFlush(master) inside {{@code for (ExtKey ek : slave.getExtKeys())}}).
+ * Replaces Hibernate's DefaultMergeEventListener (registered by OpenJpaSemanticsIntegrator).
+ */
+public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
+
+    @Override
+    protected void entityIsPersistent(MergeEvent event, {ctx_type} copyCache) {{
+        Object entity = event.getEntity();
+        EventSource source = event.getSession();
+        EntityPersister persister = source.getEntityPersister(event.getEntityName(), entity);
+        {ctx_put}.put(entity, entity, true);
+        cascadeOnMerge(source, persister, entity, copyCache);
+        event.setResult(entity);
+    }}
+}}
+'''
 
 _SEM_RESOLVER = '''package {pkg};
 
@@ -1282,7 +1337,10 @@ def _semantics_sources(pkg: str, hibernate5: bool) -> dict:
         iv = dict(variant="6/7", boot_import="import org.hibernate.boot.spi.BootstrapContext;\n",
                   integrate_params="Metadata metadata, BootstrapContext bootstrapContext, SessionFactoryImplementor sessionFactory",
                   registry="sessionFactory.getServiceRegistry().getService(EventListenerRegistry.class)")
-    return {"OpenJpaInsertStateListener.java": _SEM_LISTENER.format(pkg=pkg, marker=SEMANTICS_MARKER, **lv),
+    mv = dict(variant="5.6", ctx_type="java.util.Map", ctx_put="((org.hibernate.event.internal.MergeContext) copyCache)") if hibernate5 \
+        else dict(variant="6/7", ctx_type="org.hibernate.event.spi.MergeContext", ctx_put="copyCache")
+    return {"OpenJpaMergeEventListener.java": _SEM_MERGE.format(pkg=pkg, marker=SEMANTICS_MARKER, **mv),
+            "OpenJpaInsertStateListener.java": _SEM_LISTENER.format(pkg=pkg, marker=SEMANTICS_MARKER, **lv),
             "OpenJpaSemanticsIntegrator.java": _SEM_INTEGRATOR.format(pkg=pkg, marker=SEMANTICS_MARKER, service=SEMANTICS_SERVICE, **iv)}
 
 
