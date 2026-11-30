@@ -1139,7 +1139,10 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))           # idempotent
         changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5")                            # Boot 3 stage: Hibernate 6/7 variant
-        self.assertEqual(len(changes), 4)                                  # insert, merge and persist listener, integrator
+        self.assertEqual(len(changes), 5)                                  # insert, merge, persist, load listener, integrator
+        load = pr[base + "OpenJpaLoadEventListener.java"]
+        self.assertIn("loadType == LoadEventListener.INTERNAL_LOAD_NULLABLE", load)
+        self.assertIn("source.getFactory().getMappingMetamodel().getEntityDescriptor(event.getEntityClassName())", load)
         self.assertIn("import org.hibernate.event.spi.MergeContext;", pr[base + "OpenJpaMergeEventListener.java"])
         self.assertIn("protected void entityIsPersistent(MergeEvent event, MergeContext copyCache)",
                       pr[base + "OpenJpaMergeEventListener.java"])
@@ -1154,6 +1157,7 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
         self.assertIn("entity.setDynamicUpdate(true);", integrator)                       # UPDATE only changed columns
         self.assertIn("replaceDefaultPersist(registry);", integrator)
+        self.assertIn("replaceDefaultLoad(registry);", integrator)
         listener = pr[base + "OpenJpaInsertStateListener.java"]
         self.assertIn("persister.getValues(entity)", listener)
         self.assertIn("getPersistenceContextInternal()", listener)
