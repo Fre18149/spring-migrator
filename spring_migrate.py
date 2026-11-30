@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.10"
+__version__ = "2.4.11"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.11", "OpenJPA update semantics: the generated integrator switches on dynamic-update for every entity - an UPDATE "
+               "writes only changed columns, so bulk/native updates of other columns are no longer overwritten"),
     ("2.4.10", "Fix: the generated merge listener (2.4.7) left new objects reached by a merge cascade in place, so they were "
                "inserted twice (merge copy + original at flush); they are now swapped for the merged copy, like OpenJPA"),
     ("2.4.9", "em.find/getReference/load(x.getClass(), ...) -> EntityClasses.of(x): on a Hibernate proxy getClass() is the proxy "
@@ -1142,6 +1144,9 @@ import org.hibernate.service.spi.SessionFactoryServiceRegistry;
  * Registers {{@link OpenJpaInsertStateListener}}; found through {service}.
  * Also switches off Hibernate's own not-null check in persist() (hibernate.check_nullability): OpenJPA let the
  * database check NOT NULL at INSERT time. Done here so that no other configuration source can turn it back on.
+ * And makes every entity "dynamic-update" (like @DynamicUpdate): an UPDATE writes only the changed columns, as OpenJPA
+ * did. Hibernate otherwise writes all columns and overwrites what another statement (JPQL/native bulk update, another
+ * transaction) changed in the meantime with the entity's stale values.
  */
 public class OpenJpaSemanticsIntegrator implements Integrator {{
 
@@ -1151,6 +1156,15 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
     public void integrate({integrate_params}) {{
         boolean configured = sessionFactory.getSessionFactoryOptions().isCheckNullability();
         sessionFactory.getSessionFactoryOptions().setCheckNullability(false);
+        int dynamicUpdate = 0;
+        for (org.hibernate.mapping.PersistentClass entity : metadata.getEntityBindings()) {{
+            if (!entity.useDynamicUpdate()) {{
+                entity.setDynamicUpdate(true);
+                dynamicUpdate++;
+            }}
+        }}
+        LOG.info("OpenJPA update semantics: UPDATE writes only changed columns (dynamic-update switched on for "
+                + dynamicUpdate + " entities)");
         URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
         LOG.info("OpenJPA persist semantics active (values set after persist() go into the INSERT; "
                 + "hibernate.check_nullability was " + configured + ", now false; org.hibernate.flushMode="
