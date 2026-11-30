@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.3"
+__version__ = "2.4.4"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.4", "Bean Validation no longer reads Hibernate proxies (their fields are always null -> false @NotNull violations "
+              "such as typIntRechtsform.idRf=null): generated TraversableResolver + META-INF/validation.xml"),
     ("2.4.3", "OpenJPA semantics integrator re-checks its listeners after all integrators ran (re-registers them with a WARN if "
               "another integrator replaced the groups), logs the final listener lists and the first handled INSERT"),
     ("2.4.2", "Boot 3+: hibernate.ejb.interceptor -> hibernate.session_factory.interceptor (ignored by Hibernate 6/7); "
@@ -1136,6 +1138,94 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
 '''
 
 
+_SEM_RESOLVER = '''package {pkg};
+
+import java.lang.annotation.ElementType;
+import {ns}.persistence.Persistence;
+import {ns}.validation.Path;
+import {ns}.validation.TraversableResolver;
+import org.hibernate.proxy.HibernateProxy;
+
+/**
+ * {marker}. Remove this line to take ownership of the file.
+ *
+ * <p>Bean Validation must not read the fields of a Hibernate proxy: they are always null (the data lives in the proxy's
+ * implementation), so @NotNull on them fails although the entity is valid ("typIntRechtsform.idRf = null").
+ * OpenJPA had no proxies. Otherwise like Hibernate Validator's default JPA resolver: properties that are not loaded
+ * are not validated. Registered in META-INF/validation.xml.
+ */
+public class HibernateProxyAwareTraversableResolver implements TraversableResolver {{
+
+    @Override
+    public boolean isReachable(Object traversableObject, Path.Node traversableProperty, Class<?> rootBeanType,
+            Path pathToTraversableObject, ElementType elementType) {{
+        if (traversableObject == null) {{
+            return true;
+        }}
+        if (traversableObject instanceof HibernateProxy) {{
+            return false;
+        }}
+        return Persistence.getPersistenceUtil().isLoaded(traversableObject, traversableProperty.getName());
+    }}
+
+    @Override
+    public boolean isCascadable(Object traversableObject, Path.Node traversableProperty, Class<?> rootBeanType,
+            Path pathToTraversableObject, ElementType elementType) {{
+        return true;
+    }}
+}}
+'''
+
+_VALIDATION_XML = {
+    "javax": ('<validation-config xmlns="http://xmlns.jcp.org/xml/ns/validation/configuration"\n'
+              '                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"\n'
+              '                   xsi:schemaLocation="http://xmlns.jcp.org/xml/ns/validation/configuration '
+              'http://xmlns.jcp.org/xml/ns/validation/configuration/validation-configuration-2.0.xsd"\n'
+              '                   version="2.0">'),
+    "jakarta": ('<validation-config xmlns="https://jakarta.ee/xml/ns/validation/configuration"\n'
+                '                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"\n'
+                '                   xsi:schemaLocation="https://jakarta.ee/xml/ns/validation/configuration '
+                'https://jakarta.ee/xml/ns/validation/validation-configuration-3.0.xsd"\n'
+                '                   version="3.0">'),
+}
+
+
+def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hibernate5: bool) -> tuple[list[str], list[str]]:
+    """Bean Validation on Hibernate proxies (only when Bean Validation is used in the project)."""
+    changes, todo = [], []
+    uses_bv = any(re.search(r"\b(?:javax|jakarta)\.validation\b", read(p) or "") for p in java_sources(root, main_only=True))
+    if not uses_bv:
+        return changes, todo
+    ns = "javax" if hibernate5 else "jakarta"
+    f = src_dir / "HibernateProxyAwareTraversableResolver.java"
+    text = _SEM_RESOLVER.format(pkg=pkg, ns=ns, marker=SEMANTICS_MARKER)
+    cur = read(f) if f.exists() else None
+    if cur is not None and SEMANTICS_MARKER not in cur:
+        todo.append(f"{rel(f, root)} exists and is yours - not replaced")
+    elif cur != text:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_file(f, text)
+        changes.append(f"{rel(f, root)}: Bean Validation skips Hibernate proxies ({'generated' if cur is None else 'refreshed'})")
+    fq = f"{pkg}.HibernateProxyAwareTraversableResolver"
+    vx = mod / "src/main/resources/META-INF/validation.xml"
+    vt = read(vx) if vx.exists() else None
+    resolver_el = f"    <traversable-resolver>{fq}</traversable-resolver>\n"
+    if vt is None:
+        new = f'<?xml version="1.0" encoding="UTF-8"?>\n{_VALIDATION_XML[ns]}\n{resolver_el}</validation-config>\n'
+    else:
+        m = re.search(r"<traversable-resolver>\s*([\w.$]+)\s*</traversable-resolver>", vt)
+        if m and m.group(1) != fq:
+            todo.append(f"BLOCKING: {rel(vx, root)} already sets traversable-resolver {m.group(1)} - it must skip Hibernate "
+                        f"proxies (see {fq}), or @NotNull on proxied entities fails")
+            return changes, todo
+        new = vt if m else re.sub(r"(<validation-config\b[^>]*>[ \t]*\n?)", lambda x: x.group(1) + resolver_el, vt, count=1)
+    if new != (vt or ""):
+        vx.parent.mkdir(parents=True, exist_ok=True)
+        write_file(vx, new)
+        changes.append(f"{rel(vx, root)}: traversable-resolver {fq} (Hibernate proxies: their fields are always null)")
+    return changes, todo
+
+
 def _semantics_sources(pkg: str, hibernate5: bool) -> dict:
     if hibernate5:
         lv = dict(variant="5.6", flush_factory="event.getSession().getFactory()", insert_factory="event.getSession().getFactory()",
@@ -1214,6 +1304,9 @@ def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[s
             write_file(f, text)
             changes.append(f"{rel(f, root)}: OpenJPA persist semantics for Hibernate {'5.6' if hibernate5 else '6/7'} "
                            f"({'generated' if cur is None else 'refreshed'})")
+    pc_, pt_ = fix_proxy_validation(root, mod, pkg, src_dir, hibernate5)
+    changes += pc_
+    todo += pt_
     res = mod / "src/main/resources"
     svc = res / SEMANTICS_SERVICE
     line = f"{pkg}.OpenJpaSemanticsIntegrator"

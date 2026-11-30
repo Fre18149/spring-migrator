@@ -1126,6 +1126,27 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertEqual(pr["core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"].count("OpenJpaSemanticsIntegrator"), 1)
         pr.close()
 
+    def test_proxy_validation_resolver_only_with_bean_validation(self):
+        files = dict(self.FILES)
+        pr = Project(dict(files))
+        sm.fix_openjpa_semantics(pr.root, "2.7")
+        self.assertFalse(pr.exists("core/src/main/resources/META-INF/validation.xml"))      # no Bean Validation in the project
+        pr.close()
+        files["core/src/main/java/at/x/core/model/Firma.java"] = ("package at.x.core.model;\nimport javax.validation.constraints.NotNull;\n"
+                                                                 "@Entity\npublic class Firma { @NotNull String name; }\n")
+        pr = Project(files)
+        sm.fix_openjpa_semantics(pr.root, "2.7")
+        r = pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"]
+        self.assertIn("import javax.validation.TraversableResolver;", r)
+        self.assertIn("if (traversableObject instanceof HibernateProxy) {\n            return false;", r)
+        vx = pr["core/src/main/resources/META-INF/validation.xml"]
+        self.assertIn("<traversable-resolver>at.x.core.model.hibernate.HibernateProxyAwareTraversableResolver</traversable-resolver>", vx)
+        self.assertIn('version="2.0"', vx)
+        sm.fix_openjpa_semantics(pr.root, "3.5")                                             # Boot 3: jakarta
+        self.assertIn("import jakarta.validation.TraversableResolver;", pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"])
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5")[0], [])
+        pr.close()
+
     def test_own_class_kept_explicit_true_and_identity_reported(self):
         files = dict(self.FILES)
         files["core/src/main/java/at/x/core/model/hibernate/OpenJpaInsertStateListener.java"] = "package x; // mine\n"
