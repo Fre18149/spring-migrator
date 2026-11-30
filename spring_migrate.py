@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.4"
+__version__ = "2.4.5"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.5", "OpenJPA semantics listener warns when Hibernate is about to UPDATE a NOT NULL reference to NULL before a delete "
+              "(remove() order differs from foreign-key order; OpenJPA sorted the DELETEs) and names the entity/property"),
     ("2.4.4", "Bean Validation no longer reads Hibernate proxies (their fields are always null -> false @NotNull violations "
               "such as typIntRechtsform.idRf=null): generated TraversableResolver + META-INF/validation.xml"),
     ("2.4.3", "OpenJPA semantics integrator re-checks its listeners after all integrators ran (re-registers them with a WARN if "
@@ -1020,6 +1022,10 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
     @Override
     public void onFlushEntity(FlushEntityEvent event) {{
         EntityEntry entry = event.getEntityEntry();
+        if (entry != null && entry.getStatus() == Status.DELETED) {{
+            warnNulledBeforeDelete(entry);
+            return;
+        }}
         if (entry == null || entry.isExistsInDatabase() || entry.getStatus() != Status.MANAGED || entry.getLoadedState() == null) {{
             return;
         }}
@@ -1046,6 +1052,32 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
     @Override
     public boolean onPreDelete(PreDeleteEvent event) {{
         return neverInserted.remove(event.getEntity());
+    }}
+
+    /**
+     * Diagnostic only: Hibernate deletes in the order of the remove() calls. If an entity was removed before an entity that
+     * references it, Hibernate first UPDATEs the reference to NULL (OpenJPA instead ordered the DELETEs by foreign key).
+     * On a NOT NULL column that fails - log what to remove first.
+     */
+    private static void warnNulledBeforeDelete(EntityEntry entry) {{
+        Object[] loaded = entry.getLoadedState();
+        Object[] deleted = entry.getDeletedState();
+        if (loaded == null || deleted == null) {{
+            return;
+        }}
+        EntityPersister persister = entry.getPersister();
+        Type[] types = persister.getPropertyTypes();
+        boolean[] nullable = persister.getPropertyNullability();
+        String[] names = persister.getPropertyNames();
+        for (int i = 0; i < types.length && i < loaded.length && i < deleted.length; i++) {{
+            if (types[i].isEntityType() && !nullable[i] && loaded[i] != null && deleted[i] == null) {{
+                java.util.logging.Logger.getLogger(OpenJpaInsertStateListener.class.getName()).warning(
+                        "OpenJPA semantics: " + persister.getEntityName() + "#" + entry.getId() + "." + names[i]
+                        + " references an entity removed EARLIER in this transaction - Hibernate will UPDATE the NOT NULL "
+                        + "reference to NULL before deleting (OpenJPA ordered the DELETEs). Call remove() on "
+                        + persister.getEntityName() + " before removing what " + names[i] + " references.");
+            }}
+        }}
     }}
 
     private static void refresh(EntityPersister persister, Object entity, Object[] state, SessionFactoryImplementor factory,
