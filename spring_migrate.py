@@ -35,11 +35,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.11"
+__version__ = "2.4.12"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.12", "OpenJPA semantics: a persist cascade that reaches a detached entity keeps it as a reference (generated "
+               "OpenJpaPersistEventListener) instead of 'detached entity passed to persist'; several copies of the same row "
+               "in one merge() are merged instead of 'Multiple representations of the same entity'"),
     ("2.4.11", "OpenJPA update semantics: the generated integrator switches on dynamic-update for every entity - an UPDATE "
                "writes only changed columns, so bulk/native updates of other columns are no longer overwritten"),
     ("2.4.10", "Fix: the generated merge listener (2.4.7) left new objects reached by a merge cascade in place, so they were "
@@ -1182,6 +1185,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
                 ensure(registry, EventType.PRE_INSERT, listener);
                 ensure(registry, EventType.PRE_DELETE, listener);
                 replaceDefaultMerge(registry);
+                replaceDefaultPersist(registry);
                 LOG.info("OpenJPA persist semantics: listeners FLUSH_ENTITY=" + names(registry, EventType.FLUSH_ENTITY)
                         + " PRE_INSERT=" + names(registry, EventType.PRE_INSERT) + " PRE_DELETE=" + names(registry, EventType.PRE_DELETE));
             }}
@@ -1216,6 +1220,30 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         }} else if (!names(registry, EventType.MERGE).contains("OpenJpaMergeEventListener")) {{
             LOG.warning("OpenJPA persist semantics: MERGE listeners " + names(registry, EventType.MERGE)
                     + " are customized - merge() of managed entities keeps Hibernate's behaviour (collections are rebuilt)");
+        }}
+    }}
+
+    private static void replaceDefaultPersist(EventListenerRegistry registry) {{
+        for (EventType<org.hibernate.event.spi.PersistEventListener> type : java.util.Arrays.asList(EventType.PERSIST, EventType.PERSIST_ONFLUSH)) {{
+            List<org.hibernate.event.spi.PersistEventListener> listeners = new ArrayList<>();
+            boolean replaced = false;
+            for (org.hibernate.event.spi.PersistEventListener present : registry.getEventListenerGroup(type).listeners()) {{
+                if (present.getClass() == org.hibernate.event.internal.DefaultPersistEventListener.class) {{
+                    listeners.add(new OpenJpaPersistEventListener());
+                    replaced = true;
+                }} else if (present.getClass() == org.hibernate.event.internal.DefaultPersistOnFlushEventListener.class) {{
+                    listeners.add(new OpenJpaPersistEventListener.OnFlush());
+                    replaced = true;
+                }} else {{
+                    listeners.add(present);
+                }}
+            }}
+            if (replaced) {{
+                registry.setListeners(type, listeners.toArray(new org.hibernate.event.spi.PersistEventListener[0]));
+            }} else if (!names(registry, type).toString().contains("OpenJpaPersistEventListener")) {{
+                LOG.warning("OpenJPA persist semantics: " + type + " listeners " + names(registry, type)
+                        + " are customized - a persist cascade onto a detached entity keeps Hibernate's behaviour (exception)");
+            }}
         }}
     }}
 
@@ -1254,6 +1282,35 @@ import org.hibernate.persister.entity.EntityPersister;
  * Replaces Hibernate's DefaultMergeEventListener (registered by OpenJpaSemanticsIntegrator).
  */
 public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
+
+    /**
+     * Several copies of the same row in one merge (e.g. a detached parent whose child points to another detached copy of
+     * it): OpenJPA merged them, Hibernate throws "Multiple representations of the same entity ... are being merged".
+     * Same as hibernate.event.merge.entity_copy_observer=allow, but independent of the configuration.
+     */
+    private static final org.hibernate.event.spi.EntityCopyObserver ALLOW_COPIES = new org.hibernate.event.spi.EntityCopyObserver() {{
+        @Override
+        public void entityCopyDetected(Object managedEntity, Object mergeEntity1, Object mergeEntity2, EventSource session) {{
+        }}
+
+        @Override
+        public void topLevelMergeComplete(EventSource session) {{
+        }}
+
+        @Override
+        public void clear() {{
+        }}
+    }};
+
+    @Override
+    public void onMerge(MergeEvent event) {{
+        {ctx_class} context = new {ctx_class}(event.getSession(), ALLOW_COPIES);
+        try {{
+            onMerge(event, context);
+        }} finally {{
+            context.clear();
+        }}
+    }}
 
     @Override
     protected void entityIsPersistent(MergeEvent event, {ctx_type} copyCache) {{
@@ -1328,6 +1385,77 @@ public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
                 }}
             }}
         }}
+    }}
+}}
+'''
+
+_SEM_PERSIST = '''package {pkg};
+
+import org.hibernate.engine.internal.ForeignKeys;
+import org.hibernate.event.internal.DefaultPersistEventListener;
+import org.hibernate.event.internal.DefaultPersistOnFlushEventListener;
+import org.hibernate.event.spi.EventSource;
+import org.hibernate.event.spi.PersistEvent;
+import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.proxy.HibernateProxy;
+
+/**
+ * {marker} - Hibernate {variant}. Remove this line to take ownership of the file.
+ *
+ * <p>A persist() CASCADE (cascade = PERSIST/ALL, at persist() or at flush) that reaches an entity which is already in the
+ * database but not in this session (detached): OpenJPA kept it as a plain reference, Hibernate throws
+ * "detached entity passed to persist". persist() called directly on a detached entity still fails, as with OpenJPA.
+ * Replaces Hibernate's DefaultPersistEventListener / DefaultPersistOnFlushEventListener (OpenJpaSemanticsIntegrator).
+ */
+public class OpenJpaPersistEventListener extends DefaultPersistEventListener {{
+
+    private static final ThreadLocal<java.util.ArrayDeque<Object>> ROOTS = ThreadLocal.withInitial(java.util.ArrayDeque::new);
+
+    @Override
+    public void onPersist(PersistEvent event) {{
+        ROOTS.get().push(event.getObject());
+        try {{
+            super.onPersist(event);
+        }} finally {{
+            ROOTS.get().pop();
+        }}
+    }}
+
+    @Override
+    public void onPersist(PersistEvent event, {ctx_type} createCache) {{
+        if (event.getObject() != ROOTS.get().peek() && isDetached(event)) {{
+            return;
+        }}
+        super.onPersist(event, createCache);
+    }}
+
+    /** The flush-time cascade (PERSIST_ONFLUSH): every entity it reaches is reached by a cascade. */
+    public static class OnFlush extends DefaultPersistOnFlushEventListener {{
+
+        @Override
+        public void onPersist(PersistEvent event, {ctx_type} createCache) {{
+            if (isDetached(event)) {{
+                return;
+            }}
+            super.onPersist(event, createCache);
+        }}
+    }}
+
+    static boolean isDetached(PersistEvent event) {{
+        Object entity = event.getObject();
+        if (entity == null || entity instanceof HibernateProxy) {{
+            return false;
+        }}
+        EventSource source = event.getSession();
+        if (source.{pc}().getEntry(entity) != null) {{
+            return false;
+        }}
+        EntityPersister persister = source.getEntityPersister(event.getEntityName(), entity);
+        if (persister.getIdentifier(entity, source) == null) {{
+            return false;
+        }}
+        // Hibernate's own check: unsaved-value / version, or a lookup in the database when it cannot tell
+        return !ForeignKeys.isTransient(persister.getEntityName(), entity, null, source);
     }}
 }}
 '''
@@ -1437,9 +1565,14 @@ def _semantics_sources(pkg: str, hibernate5: bool) -> dict:
         iv = dict(variant="6/7", boot_import="import org.hibernate.boot.spi.BootstrapContext;\n",
                   integrate_params="Metadata metadata, BootstrapContext bootstrapContext, SessionFactoryImplementor sessionFactory",
                   registry="sessionFactory.getServiceRegistry().getService(EventListenerRegistry.class)")
-    mv = dict(variant="5.6", ctx_type="java.util.Map", ctx_put="((org.hibernate.event.internal.MergeContext) copyCache)") if hibernate5 \
-        else dict(variant="6/7", ctx_type="org.hibernate.event.spi.MergeContext", ctx_put="copyCache")
+    mv = dict(variant="5.6", ctx_type="java.util.Map", ctx_put="((org.hibernate.event.internal.MergeContext) copyCache)",
+              ctx_class="org.hibernate.event.internal.MergeContext") if hibernate5 \
+        else dict(variant="6/7", ctx_type="org.hibernate.event.spi.MergeContext", ctx_put="copyCache",
+                  ctx_class="org.hibernate.event.spi.MergeContext")
+    pv = dict(variant="5.6", ctx_type="java.util.Map", pc="getPersistenceContext") if hibernate5 \
+        else dict(variant="6/7", ctx_type="org.hibernate.event.spi.PersistContext", pc="getPersistenceContextInternal")
     return {"OpenJpaMergeEventListener.java": _SEM_MERGE.format(pkg=pkg, marker=SEMANTICS_MARKER, **mv),
+            "OpenJpaPersistEventListener.java": _SEM_PERSIST.format(pkg=pkg, marker=SEMANTICS_MARKER, **pv),
             "OpenJpaInsertStateListener.java": _SEM_LISTENER.format(pkg=pkg, marker=SEMANTICS_MARKER, **lv),
             "OpenJpaSemanticsIntegrator.java": _SEM_INTEGRATOR.format(pkg=pkg, marker=SEMANTICS_MARKER, service=SEMANTICS_SERVICE, **iv)}
 

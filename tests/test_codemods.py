@@ -1118,15 +1118,20 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))           # idempotent
         changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5")                            # Boot 3 stage: Hibernate 6/7 variant
-        self.assertEqual(len(changes), 3)                                                # insert listener, merge listener, integrator
+        self.assertEqual(len(changes), 4)                                  # insert, merge and persist listener, integrator
         self.assertIn("protected void entityIsPersistent(MergeEvent event, org.hibernate.event.spi.MergeContext copyCache)",
                       pr[base + "OpenJpaMergeEventListener.java"])
         merge = pr[base + "OpenJpaMergeEventListener.java"]
         self.assertIn("useMergedCopies(source, persister, entity, copyCache);", merge)   # no second INSERT of new elements
         self.assertIn("list.set(i, copy);", merge)
         self.assertIn("types[i].replace(value, value, source, entity, copies);", merge)  # queued adds of unloaded collections
+        self.assertIn("new org.hibernate.event.spi.MergeContext(event.getSession(), ALLOW_COPIES)", merge)  # several copies of a row
+        persist = pr[base + "OpenJpaPersistEventListener.java"]
+        self.assertIn("public void onPersist(PersistEvent event, org.hibernate.event.spi.PersistContext createCache)", persist)
+        self.assertIn("ForeignKeys.isTransient(persister.getEntityName(), entity, null, source)", persist)
         integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
         self.assertIn("entity.setDynamicUpdate(true);", integrator)                       # UPDATE only changed columns
+        self.assertIn("replaceDefaultPersist(registry);", integrator)
         listener = pr[base + "OpenJpaInsertStateListener.java"]
         self.assertIn("persister.getValues(entity)", listener)
         self.assertIn("getPersistenceContextInternal()", listener)

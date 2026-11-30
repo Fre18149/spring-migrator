@@ -316,6 +316,11 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   listeners): otherwise "Unable to locate persister: ...$HibernateProxy$..."; `this.getClass()` stays;
 - Lombok `equals` on entities with `@Getter(AccessLevel.NONE)` fields -> `PROTECTED` getters, so equals reads via getters;
 - Bean Validation skips unloaded proxies (generated `TraversableResolver`, `META-INF/validation.xml`);
+- a persist cascade (at `persist()` or at flush) that reaches an entity already in the database but not in the session is
+  kept as a reference, like OpenJPA (generated `OpenJpaPersistEventListener`) - Hibernate throws "detached entity passed to
+  persist"; `persist()` called directly on a detached entity still fails, as with OpenJPA;
+- several copies of the same row in one `merge()` are merged, like OpenJPA - Hibernate throws "Multiple representations of
+  the same entity";
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
