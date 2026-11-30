@@ -42,6 +42,27 @@ formats the changed files, commits them as one `spring-migrate update <old> -> <
 POMs. It also works on a branch whose stage stopped with a failing build. In the dashboard: **Apply tool updates** on
 a finished job (runs in the same copy), or *Update a migrated branch* in the new-job dialog.
 
+## Catching up a branch you migrated (partly) yourself
+
+```bash
+python3 spring_migrate.py catchup /path/to/project            # dialog: shows the steps, asks which to run
+python3 spring_migrate.py catchup /path/to/project --plan     # only show what is done / partly done / missing
+python3 spring_migrate.py catchup /path/to/project --steps open --yes   # without the dialog
+```
+
+For a branch where you started the migration by hand. `catchup` checks the branch you are on and shows each step as
+**done**, **partly done**, **missing** or **not needed**, with the reason (Boot version, OpenJPA references left with
+file:line, `javax.*` left or `jakarta.*` already used, ...). The last step, the tool's own fixes that the OpenRewrite
+recipes do not make, is checked by running them on a temporary `git worktree` of the last commit - your checkout is not
+touched by the check. The steps you pick then run **on your branch**: no new branch, no copy, one commit per step, with
+the same build/test gates as `migrate` (no baseline). A partly done step runs again; recipes and fixes only change what is
+still missing. `--steps` takes `open` (missing + partly done, the default in the dialog), `all`, or numbers from the
+list (`2,4`); `catchup` accepts `migrate`'s options (`--target`, `--skip-tests`, `--build-args`, ...). Commit your own
+work first; `--allow-dirty` runs anyway.
+
+In the dashboard: **Catch up my own branch (in place)** → **Check branch** shows the same table with checkboxes; the
+ticked steps run in the project directory itself (the copy option is off for this command).
+
 ## Web dashboard
 ```bash
 python3 spring_migrate_web.py            # then open http://127.0.0.1:8765

@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.13"
+__version__ = "2.5.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.5.0", "catchup: for a branch you migrated (partly) yourself - shows per step done / partly done / missing with the "
+              "evidence and runs the chosen steps on that branch (no new branch, no copy); dialog in the terminal and the dashboard"),
     ("2.4.13", "--openjpa-missing-references null: a reference to a row that does not exist reads as null like OpenJPA "
                "(not-found=ignore on every to-one reference, generated into OpenJpaSemanticsIntegrator; not lazy any more)"),
     ("2.4.12", "OpenJPA semantics: a persist cascade that reaches a detached entity keeps it as a reference (generated "
@@ -7703,7 +7705,7 @@ def cmd_migrate(a) -> int:
             raise MigrationError(f"--openjpa-only converts on Spring Boot 2.x (Hibernate 5.6, javax); this project is on Boot {bv}")
         say("[preflight] --openjpa-only: OpenJPA -> Hibernate on the current Spring Boot "
             f"{bv} (Hibernate 5.6, javax) - no Spring Boot upgrade")
-    elif (major, minor) >= target_t:
+    elif (major, minor) >= target_t and not getattr(a, "only_stages", None):
         say(f"[preflight] project is already on Spring Boot {bv}; target {a.target} reached.")
         return 0
     resuming = major >= 3
@@ -7731,7 +7733,16 @@ def cmd_migrate(a) -> int:
     if a.no_format:
         builder.format_goal = None
 
-    if resuming:
+    only = getattr(a, "only_stages", None)
+    if only:
+        # catchup: exactly the stages the user chose, whatever the version says (a partly done stage runs again;
+        # recipes and fixers are idempotent)
+        if OPENJPA_STAGE in only and not any(st.key == OPENJPA_STAGE for st in stages):
+            at = next((i for i, st in enumerate(stages) if st.key.startswith("2-")), len(stages))
+            stages.insert(at, Stage(OPENJPA_STAGE, "OpenJPA -> Hibernate (on Boot 2.7 / Hibernate 5.6, before the Spring 6 jump)", [], []))
+        stages = [st for st in stages if st.key in only]
+        say(f"[preflight] catch-up stage(s): {', '.join(st.key for st in stages)}")
+    elif resuming:
         done = lambda st: st.key[0] == "1" or (st.key.startswith("2-") and (major, minor) >= (3, 5)) or \
             (st.key.startswith("3-") and major >= 4)
         stages = [st for st in stages if not done(st)]
@@ -7758,7 +7769,10 @@ def cmd_migrate(a) -> int:
     created_branch = False
     if not a.no_git:
         current = git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
-        if current.startswith("migrate/"):
+        if getattr(a, "in_place", False):
+            branch = current
+            say(f"[git] working on your branch {branch} (no new branch)")
+        elif current.startswith("migrate/"):
             branch = current
             say(f"[git] continuing on branch {branch}")
         else:
@@ -8296,6 +8310,229 @@ def cmd_update(a) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- #
+# catchup: a branch that was migrated (partly) by hand - find what is done and do the rest in place
+# --------------------------------------------------------------------------- #
+STEP_OPEN = ("missing", "partial")
+JAKARTA_RX = re.compile(r"\bjakarta\.(?:" + EE[3:-1] + r")\b")
+
+
+@dataclass
+class ProgressStep:
+    key: str            # a stage key (see plan_stages) or "fixes"
+    title: str
+    status: str         # done | partial | missing | n/a
+    evidence: list = field(default_factory=list)
+
+
+def _vt(v: str | None) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+_COMMENT_LINE = re.compile(r"^\s*(?:<!--|//|/\*|\*|#)")
+
+
+def _hits(pre: dict, *ids: str, comments: bool = False) -> list:
+    """Scanner hits of these rules; commented-out lines (e.g. the tool's own TODO(spring-migrate) notes) only with comments=True."""
+    return [h for i in ids for h in pre["findings"][i].hits if bool(_COMMENT_LINE.match(h[2])) == comments]
+
+
+def _where(hits: list, n: int = 3) -> str:
+    files = sorted({f"{h[0]}:{h[1]}" for h in hits})
+    return ", ".join(files[:n]) + (f" (+{len(files) - n} more)" if len(files) > n else "")
+
+
+def preview_fixes(root: Path, boot_line: str, java: int, openjpa_branch: bool, trailing_slash: bool = True,
+                  openjpa_semantics: bool = True, missing_refs: str | None = None) -> list[str] | None:
+    """What the idempotent post-fixers of this version would change on HEAD - run on a temporary git worktree, the
+    project's own checkout is not touched. None when the project is not a git repository."""
+    if git(root, "rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix="spring-migrate-preview-"))
+    wt = tmp / "worktree"
+    try:
+        git(root, "worktree", "add", "-q", "--detach", str(wt), "HEAD")
+        if openjpa_branch:
+            changes, _ = migrate_openjpa(wt, semantics=openjpa_semantics, missing_refs=missing_refs)
+        else:
+            changes, _ = run_fixers(wt, java, boot_line, migration_base(wt), trailing_slash=trailing_slash,
+                                    stage_rev=git(wt, "rev-parse", "HEAD").strip(), openjpa_semantics=openjpa_semantics,
+                                    missing_refs=missing_refs)
+        return changes
+    finally:
+        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        git(root, "worktree", "prune", check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def assess_progress(root: Path, target: str, boot_version: str | None, java: int = 17, preview: bool = True,
+                    openjpa_semantics: bool = True, missing_refs: str | None = None, latest_27: str | None = None) -> list[ProgressStep]:
+    """Which migration steps a branch already has, has partly, or still misses - with the evidence for each."""
+    pre = scan(root)
+    bv = boot_version or pre["info"]["boot_version"] or ""
+    v = _vt(bv)
+    major, minor = v[0], (v[1] if len(v) > 1 else 0)
+    steps: list[ProgressStep] = []
+
+    latest = latest_27 or latest_patch("org.springframework.boot", "spring-boot-dependencies", "2.7", "2.7.18")
+    if major >= 3:
+        steps.append(ProgressStep("1-boot-2.7-latest", "Spring Boot 2.7 latest patch", "done", [f"already on Spring Boot {bv}"]))
+    elif v >= _vt(latest):
+        steps.append(ProgressStep("1-boot-2.7-latest", "Spring Boot 2.7 latest patch", "done", [f"Spring Boot {bv}"]))
+    else:
+        steps.append(ProgressStep("1-boot-2.7-latest", "Spring Boot 2.7 latest patch", "missing",
+                                  [f"Spring Boot {bv or 'not detected'}, latest 2.7 is {latest}"]))
+
+    oj_ids = ("openjpa-deps", "openjpa-persistence-xml", "openjpa-spring-adapter", "openjpa-api")
+    oj_hits = _hits(pre, *oj_ids)
+    oj_notes = [f"{len(n)} TODO note(s) from the conversion to review: {_where(n)}"] if (n := _hits(pre, *oj_ids, comments=True)) else []
+    converted = migrated_from_openjpa(root)
+    had_openjpa = bool(oj_hits) or converted or bool(original_openjpa_settings(root))
+    hibernate = converted or any(re.search(r"hibernate-core|spring-boot-starter-data-jpa|org\.hibernate", read(bf) or "")
+                                 for bf in build_files(root))
+    title = "OpenJPA -> Hibernate"
+    if not had_openjpa:
+        steps.append(ProgressStep(OPENJPA_STAGE, title, "n/a", ["no OpenJPA in code, build files or the branch history"]))
+    elif oj_hits and not hibernate:
+        steps.append(ProgressStep(OPENJPA_STAGE, title, "missing", [f"{len(oj_hits)} OpenJPA reference(s): {_where(oj_hits)}"]))
+    elif oj_hits:
+        steps.append(ProgressStep(OPENJPA_STAGE, title, "partial",
+                                  ["Hibernate is configured", f"{len(oj_hits)} OpenJPA reference(s) left: {_where(oj_hits)}"]))
+    elif openjpa_semantics and not converted:
+        steps.append(ProgressStep(OPENJPA_STAGE, title, "partial",
+                                  ["no OpenJPA left", "Hibernate does not have OpenJPA's semantics yet (generated listeners, "
+                                   "dynamic-update, check_nullability) - behaviour differs from OpenJPA"]))
+    else:
+        steps.append(ProgressStep(OPENJPA_STAGE, title, "done", ["no OpenJPA left"] + (["OpenJPA semantics generated"] if converted else [])
+                                  + oj_notes))
+
+    javax = _hits(pre, "javax-imports", "javax-deps")
+    jakarta_files = sorted({rel(p, root) for p in java_sources(root) if JAKARTA_RX.search(read(p) or "")})
+    title = "Spring Boot 3.5 / Spring 6 / Jakarta EE"
+    if (major, minor) >= (3, 5):
+        steps.append(ProgressStep("2-boot-3.5", title, "partial" if javax else "done",
+                                  [f"Spring Boot {bv}"] + ([f"{len(javax)} javax.* reference(s) left: {_where(javax)}"] if javax else [])))
+    elif major == 3:
+        steps.append(ProgressStep("2-boot-3.5", title, "partial", [f"Spring Boot {bv} - 3.5 not reached yet"]
+                                  + ([f"{len(javax)} javax.* reference(s) left: {_where(javax)}"] if javax else [])))
+    elif jakarta_files:
+        steps.append(ProgressStep("2-boot-3.5", title, "partial",
+                                  [f"Spring Boot {bv or '?'}", f"{len(jakarta_files)} file(s) already use jakarta.*: "
+                                   + ", ".join(jakarta_files[:3]) + (" ..." if len(jakarta_files) > 3 else ""),
+                                   f"{len(javax)} javax.* reference(s) left"]))
+    else:
+        steps.append(ProgressStep("2-boot-3.5", title, "missing", [f"Spring Boot {bv or '?'}, javax.* everywhere"]))
+
+    if target in ("4.0", "4.1"):
+        steps.append(ProgressStep("3-boot-4.0", "Spring Boot 4.0 / Spring Framework 7",
+                                  "done" if major >= 4 else "missing", [f"Spring Boot {bv or '?'}"]))
+    if target == "4.1":
+        steps.append(ProgressStep("4-boot-4.1", "Spring Boot 4.1", "done" if (major, minor) >= (4, 1) else "missing",
+                                  [f"Spring Boot {bv or '?'}"]))
+
+    oj_step = next(s for s in steps if s.key == OPENJPA_STAGE)
+    openjpa_branch = major < 3 and oj_step.status in ("done", "partial") and oj_hits == []
+    if major >= 3 or openjpa_branch:
+        line = f"{major}.{minor}" if f"{major}.{minor}" in ("3.5", "4.0", "4.1") else ("3.5" if major == 3 else "4.1")
+        title = f"fixes of spring-migrate {__version__} the recipes do not make"
+        if not preview:
+            steps.append(ProgressStep("fixes", title, "partial", ["not checked (--no-preview)"]))
+        else:
+            changes = preview_fixes(root, "2.7" if openjpa_branch else line, java, openjpa_branch,
+                                    openjpa_semantics=openjpa_semantics, missing_refs=missing_refs)
+            if changes is None:
+                steps.append(ProgressStep("fixes", title, "partial", ["not checked (no git repository)"]))
+            else:
+                steps.append(ProgressStep("fixes", title, "done" if not changes else "partial",
+                                          [f"{len(changes)} change(s) open"] + changes[:5] if changes else ["nothing left to change"]))
+    return steps
+
+
+def render_progress(steps: list[ProgressStep], out=print):
+    mark = {"done": "done   ", "partial": "PARTIAL", "missing": "MISSING", "n/a": "n/a    "}
+    for i, s in enumerate(steps, 1):
+        out(f"  {i}  [{mark[s.status]}] {s.title}")
+        for e in s.evidence:
+            out(f"         - {e}")
+
+
+def choose_steps(steps: list[ProgressStep], spec: str | None, inp=input, out=print, yes: bool = False) -> list[ProgressStep]:
+    """The steps to run: spec 'open' (default) / 'all' / '1,3'; without spec ask (terminal dialog)."""
+    open_ = [s for s in steps if s.status in STEP_OPEN]
+    pick = lambda txt: [steps[int(x) - 1] for x in re.findall(r"\d+", txt) if 0 < int(x) <= len(steps)
+                        and steps[int(x) - 1].status != "n/a"]
+    if spec is not None:
+        return open_ if spec in ("", "open") else [s for s in steps if s.status != "n/a"] if spec == "all" else pick(spec)
+    if not open_:
+        return []
+    default = ",".join(str(steps.index(s) + 1) for s in open_)
+    ans = inp(f"\nWhich steps should run on this branch? [Enter = {default} (all open), numbers e.g. 2,4, q = quit]: ").strip()
+    if ans.lower() in ("q", "quit", "n"):
+        return []
+    chosen = open_ if not ans else pick(ans)
+    if chosen and not yes:
+        ok = inp(f"Run {', '.join(s.title for s in chosen)} - in place, each step committed? [y/N]: ").strip().lower()
+        if ok not in ("y", "yes", "j", "ja"):
+            return []
+    return chosen
+
+
+def cmd_catchup(a) -> int:
+    root = Path(a.path).resolve()
+    env = build_env(a.java_home)
+    if git(root, "rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
+        raise MigrationError("catchup works on a git branch (it commits each step); run `git init` first")
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    dirty = bool(git(root, "status", "--porcelain").strip())
+    if dirty and not a.allow_dirty and not a.plan:
+        raise MigrationError("Working tree has uncommitted changes. Commit them first (each catch-up step is its own commit) "
+                             "or pass --allow-dirty.")
+    info = detect_build(root)
+    if not info["tool"]:
+        raise MigrationError("No pom.xml / build.gradle found.")
+    bv = info["boot_version"]
+    if (not bv or bv.startswith("${")) and info["tool"] == "maven":
+        exe = str(root / "mvnw") if (root / "mvnw").exists() else "mvn"
+        bv = effective_boot_version(root, exe, shlex.split(a.build_args or ""), env)
+    say(f"[catchup] {root} - branch {branch}, Spring Boot {bv or 'not detected'}, target {a.target}")
+    if dirty:
+        say("[catchup] uncommitted changes: the check of the post-fixers looks at the last commit")
+    steps = assess_progress(root, a.target, bv, a.java, preview=not a.no_preview, openjpa_semantics=not a.no_openjpa_semantics,
+                            missing_refs=a.openjpa_missing_references)
+    render_progress(steps)
+    if a.json:
+        print(json.dumps([s.__dict__ for s in steps], indent=2))
+    if a.plan:
+        return 0
+    if not any(s.status in STEP_OPEN for s in steps) and a.steps in (None, "", "open"):
+        say("[catchup] nothing open - the branch has every step of this version")
+        return 0
+    if a.steps is None and not sys.stdin.isatty():
+        raise MigrationError("no terminal for the dialog: pass --steps open|all|1,3 (and --yes)")
+    chosen = choose_steps(steps, a.steps, yes=a.yes)
+    if not chosen:
+        say("[catchup] nothing selected")
+        return 0
+    stages = [s.key for s in chosen if s.key != "fixes"]
+    say(f"[catchup] running on branch {branch}: {', '.join(s.title for s in chosen)}")
+    if stages:
+        ma = argparse.Namespace(**vars(a))
+        ma.in_place, ma.only_stages = True, stages
+        ma.dry_run = ma.no_git = ma.openjpa_only = False
+        ma.skip_baseline = True
+        ma.openjpa, ma.no_openjpa = OPENJPA_STAGE in stages, OPENJPA_STAGE not in stages
+        code = cmd_migrate(ma)
+        if code != 0:
+            return code
+        if any(k.startswith(("2-", "3-", "4-")) for k in stages):
+            return 0                  # the Boot stages run the post-fixers themselves
+    if any(s.key == "fixes" for s in chosen):
+        ua = argparse.Namespace(**vars(a))
+        return cmd_update(ua)
+    return 0
+
+
+
 def cmd_legacy(a) -> int:
     root = Path(a.path).resolve()
     changes, todo = run_legacy_codemods(root, "all")
@@ -8341,6 +8578,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="ask the repositories again (default: reuse a check from the last 24 h and Maven's cached version lists)")
     dp.add_argument("--out", help=f"plan file (default: next to the project, <name>-{DEP_PLAN_FILE})")
     dp.set_defaults(fn=cmd_deps)
+
+    cu = sub.add_parser("catchup", help="a branch you migrated (partly) yourself: show which steps are done / partly done / "
+                                         "missing and run the open ones on that branch (no new branch, no copy)")
+    cu.add_argument("path")
+    cu.add_argument("--steps", help="which steps to run without the dialog: 'open' (missing + partly done), 'all', or "
+                                    "numbers from the list, e.g. '2,4'")
+    cu.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    cu.add_argument("--plan", action="store_true", help="only show the assessment, change nothing")
+    cu.add_argument("--no-preview", action="store_true",
+                    help="do not check which post-fixes are still open (that check runs them on a temporary git worktree)")
+    cu.add_argument("--json", action="store_true", help="also print the assessment as JSON")
 
     up = sub.add_parser("update", help="apply the fixes of this spring-migrate version to an already migrated branch")
     up.add_argument("path")
@@ -8418,6 +8666,11 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--no-dependency-detection", action="store_true", help="do not look for company parent/BOM/library upgrades")
     m.add_argument("--refresh-dependency-versions", action="store_true",
                    help="ask the repositories again (default: reuse a check from the last 24 h and Maven's cached version lists)")
+    # catchup takes migrate's options (it runs migrate's stages in place) - except the ones that make no sense there
+    for act in m._actions:
+        if act.dest not in ("help", "path", "dry_run", "no_git", "openjpa_only", "skip_baseline", "openjpa", "no_openjpa", "json"):
+            cu._add_action(act)
+    cu.set_defaults(fn=cmd_catchup)
     m.add_argument("--offline", action="store_true", help="do not query Maven Central / SDKMAN for latest versions (use built-in ones)")
     m.set_defaults(fn=cmd_migrate)
 

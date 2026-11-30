@@ -36,10 +36,12 @@ TOOL = HERE / "spring_migrate.py"
 sys.path.insert(0, str(HERE))
 import spring_migrate as sm  # noqa: E402
 
-COMMANDS = ("migrate", "scan", "deps", "update")
+COMMANDS = ("migrate", "scan", "deps", "update", "catchup")
 TERMINAL = ("succeeded", "failed", "stopped", "cancelled", "error")
 # options the dashboard sets itself or that need a terminal
 HIDDEN_OPTIONS = {"help", "path", "report_dir", "interactive", "out"}
+# catchup: the dashboard shows its own assessment table and passes the chosen steps
+CATCHUP_INTERNAL = {"steps", "yes", "plan", "no_preview", "json"}
 
 
 # --------------------------------------------------------------------------- #
@@ -63,7 +65,7 @@ def option_schema() -> dict:
     for cmd in COMMANDS:
         opts = []
         for act in sub.choices[cmd]._actions:
-            if act.dest in HIDDEN_OPTIONS or not act.option_strings:
+            if act.dest in HIDDEN_OPTIONS or not act.option_strings or (cmd == "catchup" and act.dest in CATCHUP_INTERNAL):
                 continue
             kind = ("flag" if isinstance(act, argparse._StoreTrueAction) else
                     "list" if isinstance(act, argparse._AppendAction) else
@@ -90,7 +92,10 @@ def build_argv(command: str, path: str, options: dict, schema: dict, report_dir:
                 argv += [o["flag"], str(item).strip()]
         elif v not in (None, "") and str(v) != str(o["default"]):
             argv += [o["flag"], str(v)]
-    if command in ("migrate", "update"):
+    if command == "catchup":
+        steps = str(options.get("steps") or "open").strip()
+        argv += ["--steps", steps, "--yes"]
+    if command in ("migrate", "update", "catchup"):
         argv += ["--report-dir", str(report_dir)]
     elif command == "scan":
         argv += ["--out", str(out_file)]
@@ -135,7 +140,7 @@ class StageTracker:
                 self.current["notes"].append(line[7:])
                 self._finish(self.current, "failed")
             return
-        m = re.match(r"\[(preflight|baseline|deps|git|done|dry-run|check)\]\s*(.*)$", line)
+        m = re.match(r"\[(preflight|baseline|deps|git|done|dry-run|check|catchup)\]\s*(.*)$", line)
         st = re.match(r"\[stage (\S+)\]\s*(.*)$", line)
         if st:
             key, rest = st.groups()
@@ -515,6 +520,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json([j.summary() for j in sorted(self.store.jobs.values(), key=lambda j: j.d["created"], reverse=True)])
         if parts == ["api", "browse"]:
             return self._json(browse(q.get("path", "")))
+        if parts == ["api", "assess"]:
+            return self._assess(q)
         if parts == ["api", "discover"]:
             return self._json(discover(q.get("path", "."), int(q.get("depth", 3))))
         if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
@@ -537,6 +544,27 @@ class Handler(BaseHTTPRequestHandler):
                 f = job.dir / "report" / parts[4]
                 return self._send(200, f.read_bytes(), "text/plain; charset=utf-8") if f.exists() else self._err(404, "not produced")
         return self._err(404, "not found")
+
+    def _assess(self, q: dict):
+        """Catch-up dialog: which steps the project's current branch has, has partly, or misses."""
+        root = Path(q.get("path", "")).expanduser().resolve()
+        if not root.is_dir():
+            return self._err(400, f"not a directory: {root}")
+        if sm.git(root, "rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
+            return self._err(400, "not a git repository - catch-up commits each step on your branch")
+        info = sm.detect_build(root)
+        bv = info["boot_version"]
+        if (not bv or bv.startswith("${")) and info["tool"] == "maven":
+            exe = str(root / "mvnw") if (root / "mvnw").exists() else "mvn"
+            bv = sm.effective_boot_version(root, exe, [], os.environ.copy())
+        try:
+            steps = sm.assess_progress(root, q.get("target", "4.1"), bv, int(q.get("java") or 17),
+                                       missing_refs=q.get("missing_refs") or None)
+        except sm.MigrationError as e:
+            return self._err(400, str(e))
+        return self._json({"branch": sm.git(root, "rev-parse", "--abbrev-ref", "HEAD").strip(), "boot": bv,
+                           "dirty": bool(sm.git(root, "status", "--porcelain").strip()),
+                           "steps": [s.__dict__ for s in steps]})
 
     def _events(self, job: Job, start: int):
         """Server-sent events: one 'line' event per output line, 'status' when steps/status change."""
@@ -592,7 +620,10 @@ class Handler(BaseHTTPRequestHandler):
             bad = [p for p in projects if not Path(p).expanduser().is_dir()]
             if bad:
                 return self._err(400, "not a directory: " + ", ".join(bad))
-            jobs = [self.store.create(command, str(Path(p).expanduser().resolve()), body.get("options", {}), bool(body.get("copy")))
+            if command == "catchup" and len(projects) != 1:
+                return self._err(400, "catch-up works on one project at a time (its own branch)")
+            jobs = [self.store.create(command, str(Path(p).expanduser().resolve()), body.get("options", {}),
+                                      bool(body.get("copy")) and command != "catchup")      # catch-up: always in place
                     for p in projects]
             return self._json([j.summary() for j in jobs], 201)
         if parts == ["api", "settings"]:
@@ -814,6 +845,10 @@ textarea { font-family: var(--mono); font-size: 12px; min-height: 84px; resize: 
 .browser li:hover { background: var(--panel-2); }
 .browser li .nm { cursor: pointer; margin-right: auto; }
 .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+.cu-done { background: var(--ok-soft); color: var(--ok); white-space: nowrap; }
+.cu-partial { background: var(--warn-soft); color: var(--warn); white-space: nowrap; }
+.cu-missing { background: var(--bad-soft); color: var(--bad); white-space: nowrap; }
+.cu-na { background: var(--idle-soft); color: var(--idle); white-space: nowrap; }
 .note { color: var(--muted); font-size: 12px; }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--bg); padding: 10px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 420px; }
 .toast.on { opacity: 1; }
@@ -885,6 +920,7 @@ textarea { font-family: var(--mono); font-size: 12px; min-height: 84px; resize: 
           <label><input type="radio" name="cmd" value="scan"> Scan only (read-only)</label>
           <label><input type="radio" name="cmd" value="deps"> Company dependency plan</label>
           <label><input type="radio" name="cmd" value="update"> Update a migrated branch</label>
+          <label><input type="radio" name="cmd" value="catchup"> Catch up my own branch (in place)</label>
         </div>
         <div class="check" style="margin-top:10px"><input type="checkbox" id="copy" checked><div><label for="copy">Work on a copy</label>
           <div class="note">Copies the project into the dashboard's state folder first, so your checkout is never touched (the tool still creates a migration branch in the copy).</div></div></div>
@@ -1154,14 +1190,47 @@ function renderOptions(cmd) {
     const id = "o_" + o.dest, val = saved[o.dest] ?? o.default, help = `<div class="h">${esc(o.help)}</div>`;
     const name = o.flag.replace(/^--/, "");
     if (o.kind === "flag") return `<div class="check"><input type="checkbox" id="${id}" data-dest="${o.dest}" ${val ? "checked" : ""}><div><label for="${id}">${esc(name)}</label>${help}</div></div>`;
-    if (o.kind === "choice") return `<div class="field"><label for="${id}">${esc(name)}</label><select id="${id}" data-dest="${o.dest}">${o.choices.map(c => `<option ${String(val) === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>${help}</div>`;
+    if (o.kind === "choice") return `<div class="field"><label for="${id}">${esc(name)}</label><select id="${id}" data-dest="${o.dest}">${o.default == null ? `<option value="" ${val == null || val === "" ? "selected" : ""}>(default)</option>` : ""}${o.choices.map(c => `<option ${val != null && String(val) === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>${help}</div>`;
     if (o.kind === "list") return `<div class="field"><label for="${id}">${esc(name)}</label><input type="text" id="${id}" data-dest="${o.dest}" data-list="1" value="${esc(Array.isArray(val) ? val.join(", ") : (val || ""))}" placeholder="comma separated">${help}</div>`;
     return `<div class="field"><label for="${id}">${esc(name)}</label><input type="${o.kind === "int" ? "number" : "text"}" id="${id}" data-dest="${o.dest}" value="${esc(val ?? "")}" ${o.kind === "int" ? 'min="0"' : ""}>${help}</div>`;
   };
   $("#optForm").innerHTML = GROUP_ORDER.filter(g => groups[g]).map(g => g === "Advanced"
     ? `<details><summary style="cursor:pointer; font-weight:600; margin-bottom:8px">Advanced</summary><fieldset><div class="fields">${groups[g].map(field).join("")}</div></fieldset></details>`
     : `<fieldset><legend>${esc(g)}</legend><div class="fields">${groups[g].map(field).join("")}</div></fieldset>`).join("");
-  $("#submitBtn").textContent = {migrate: "Queue migration", scan: "Queue scan", deps: "Queue dependency plan", update: "Queue update"}[cmd];
+  $("#submitBtn").textContent = {migrate: "Queue migration", scan: "Queue scan", deps: "Queue dependency plan", update: "Queue update", catchup: "Run selected steps"}[cmd];
+  const copy = $("#copy");
+  copy.disabled = cmd === "catchup";
+  if (cmd === "catchup") { copy.checked = false; renderCatchup(); }
+}
+// ---------------- catch-up dialog: assessment of the project's own branch
+const CU_STATUS = { done: "done", partial: "partly done", missing: "missing", "n/a": "not needed" };
+function renderCatchup() {
+  const box = document.createElement("fieldset");
+  box.id = "catchupBox";
+  box.innerHTML = `<legend>Your branch</legend>
+    <p class="note">Checks the branch the project is on now: which migration steps are done, partly done or missing. The chosen
+    steps then run right there - no new branch, no copy - and each one is committed.</p>
+    <button class="btn small" type="button" id="assessBtn">Check branch</button> <span class="note" id="assessInfo"></span>
+    <div id="assessOut"></div>`;
+  $("#optForm").prepend(box);
+  $("#assessBtn").onclick = assessBranch;
+}
+async function assessBranch() {
+  const projects = projectList();
+  if (projects.length !== 1) { $("#assessInfo").textContent = "Enter exactly one project directory above."; return; }
+  const o = collectOptions();
+  $("#assessInfo").textContent = "Checking… (scans the code and dry-runs the post-fixes on a temporary git worktree)";
+  $("#assessOut").innerHTML = "";
+  try {
+    const r = await api(`/api/assess?path=${encodeURIComponent(projects[0])}&target=${encodeURIComponent(o.target || "4.1")}&java=${encodeURIComponent(o.java || 17)}&missing_refs=${encodeURIComponent(o.openjpa_missing_references || "")}`);
+    $("#assessInfo").innerHTML = `Branch <code>${esc(r.branch)}</code> · Spring Boot ${esc(r.boot || "?")}` +
+      (r.dirty ? ' · <span style="color:var(--bad)">uncommitted changes - commit them first (or tick allow-dirty)</span>' : "");
+    $("#assessOut").innerHTML = `<table><thead><tr><th></th><th>#</th><th>Step</th><th>Status</th><th>Why</th></tr></thead><tbody>${
+      r.steps.map((s, i) => `<tr><td><input type="checkbox" class="cuStep" value="${i + 1}" ${s.status === "partial" || s.status === "missing" ? "checked" : ""} ${s.status === "n/a" ? "disabled" : ""}></td>
+        <td>${i + 1}</td><td>${esc(s.title)}</td><td><span class="tag cu-${s.status === "n/a" ? "na" : esc(s.status)}">${esc(CU_STATUS[s.status] || s.status)}</span></td>
+        <td>${s.evidence.map(e => `<div class="note">${esc(e)}</div>`).join("")}</td></tr>`).join("")}</tbody></table>
+      <p class="note">Partly done steps run again: OpenRewrite recipes and the tool's fixes only change what is still missing.</p>`;
+  } catch (e) { $("#assessInfo").textContent = e.message; }
 }
 function collectOptions() {
   const o = {};
@@ -1219,6 +1288,12 @@ $("#newForm").addEventListener("submit", async e => {
   if (e.submitter && e.submitter.value === "cancel") return;
   e.preventDefault();
   const cmd = cmdValue(), options = collectOptions(), projects = projectList();
+  if (cmd === "catchup") {
+    const picked = [...document.querySelectorAll(".cuStep:checked")].map(c => c.value);
+    if (!document.querySelector(".cuStep")) { $("#formErr").textContent = "Check the branch first, then pick the steps."; return; }
+    if (!picked.length) { $("#formErr").textContent = "No step selected."; return; }
+    options.steps = picked.join(",");
+  }
   store.set("cmd", cmd); store.set("opts." + cmd, options); store.set("copy", $("#copy").checked);
   if (!projects.length) { $("#formErr").textContent = "Add at least one project directory."; return; }
   try {

@@ -42,6 +42,19 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual(scan[-2:], ["--out", "/o/scan.md"])
 
 
+class CatchupWebTest(unittest.TestCase):
+    def test_catchup_argv_and_schema(self):
+        schema = web.option_schema()
+        dests = {o["dest"] for o in schema["catchup"]}
+        self.assertTrue({"target", "skip_tests", "openjpa_missing_references"} <= dests)
+        self.assertFalse(dests & web.CATCHUP_INTERNAL)                    # the dashboard passes these itself
+        argv = web.build_argv("catchup", "/p", {"target": "3.5", "steps": "2,4", "openjpa_missing_references": ""},
+                              schema, Path("/r"), Path("/o"))
+        self.assertEqual(argv[3:], ["catchup", "/p", "--target", "3.5", "--steps", "2,4", "--yes", "--report-dir", "/r"])
+        argv = web.build_argv("catchup", "/p", {}, schema, Path("/r"), Path("/o"))
+        self.assertIn("open", argv)
+
+
 class CopyTest(unittest.TestCase):
     def test_only_build_output_is_skipped(self):
         with tempfile.TemporaryDirectory() as t:

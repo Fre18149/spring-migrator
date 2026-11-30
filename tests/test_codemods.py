@@ -1284,6 +1284,64 @@ class LombokEntityEqualsTest(unittest.TestCase):
         pr.close()
 
 
+class CatchupTest(unittest.TestCase):
+    OPENJPA_DEP = "<dependency><groupId>org.apache.openjpa</groupId><artifactId>openjpa</artifactId></dependency>"
+
+    def steps(self, files, bv, target="4.1"):
+        pr = Project(files)
+        try:
+            return {s.key: s for s in sm.assess_progress(pr.root, target, bv, preview=False, latest_27="2.7.18")}
+        finally:
+            pr.close()
+
+    def test_untouched_openjpa_project(self):
+        s = self.steps({"pom.xml": pom(self.OPENJPA_DEP),
+                        "src/main/java/a/E.java": "package a;\nimport javax.persistence.Entity;\n@Entity class E {}\n"}, "2.7.13")
+        self.assertEqual([s[k].status for k in ("1-boot-2.7-latest", sm.OPENJPA_STAGE, "2-boot-3.5", "3-boot-4.0", "4-boot-4.1")],
+                         ["missing", "missing", "missing", "missing", "missing"])
+        self.assertIn("latest 2.7 is 2.7.18", s["1-boot-2.7-latest"].evidence[0])
+
+    def test_partly_done_by_hand(self):
+        hib = "<dependency><groupId>org.hibernate</groupId><artifactId>hibernate-core</artifactId></dependency>"
+        s = self.steps({"pom.xml": pom(self.OPENJPA_DEP + hib).replace("2.7.13", "2.7.18"),
+                        "src/main/java/a/E.java": "package a;\nimport jakarta.persistence.Entity;\n@Entity class E {}\n",
+                        "src/main/java/a/F.java": "package a;\nimport javax.servlet.Filter;\nclass F {}\n"}, "2.7.18", target="3.5")
+        self.assertEqual(s["1-boot-2.7-latest"].status, "done")
+        self.assertEqual(s[sm.OPENJPA_STAGE].status, "partial")
+        self.assertIn("Hibernate is configured", s[sm.OPENJPA_STAGE].evidence)
+        self.assertEqual(s["2-boot-3.5"].status, "partial")                        # jakarta already used on Boot 2
+        self.assertIn("src/main/java/a/E.java", " ".join(s["2-boot-3.5"].evidence))
+        self.assertNotIn("3-boot-4.0", s)                                           # target 3.5
+
+    def test_tool_todo_comments_are_not_leftovers(self):
+        xml = ('<persistence><persistence-unit name="u"><provider>org.hibernate.jpa.HibernatePersistenceProvider</provider>\n'
+               '<!-- TODO(spring-migrate): OpenJPA openjpa.DataCache=true : dropped -->\n</persistence-unit></persistence>\n')
+        s = self.steps({"pom.xml": pom("").replace("2.7.13", "3.5.6"),
+                        "src/main/resources/META-INF/persistence.xml": xml,
+                        "src/main/java/a/hibernate/OpenJpaSemanticsIntegrator.java": "package a.hibernate;\n// " + sm.SEMANTICS_MARKER + "\n"},
+                       "3.5.6", target="3.5")
+        self.assertEqual(s[sm.OPENJPA_STAGE].status, "done")
+        self.assertIn("1 TODO note(s)", " ".join(s[sm.OPENJPA_STAGE].evidence))
+        self.assertEqual(s["2-boot-3.5"].status, "done")
+        self.assertEqual(s["fixes"].status, "partial")                              # preview=False: not checked
+
+    def test_no_openjpa_is_not_applicable(self):
+        s = self.steps({"pom.xml": pom("")}, "2.7.18")
+        self.assertEqual(s[sm.OPENJPA_STAGE].status, "n/a")
+
+    def test_dialog(self):
+        steps = [sm.ProgressStep("a", "A", "done"), sm.ProgressStep("b", "B", "partial"), sm.ProgressStep("c", "C", "n/a"),
+                 sm.ProgressStep("d", "D", "missing")]
+        answers = lambda *xs: (lambda it: lambda q: next(it))(iter(xs))
+        self.assertEqual([s.key for s in sm.choose_steps(steps, None, inp=answers("", "y"))], ["b", "d"])   # Enter = all open
+        self.assertEqual([s.key for s in sm.choose_steps(steps, None, inp=answers("1,3,4", "j"))], ["a", "d"])  # n/a skipped
+        self.assertEqual(sm.choose_steps(steps, None, inp=answers("", "n")), [])                            # not confirmed
+        self.assertEqual(sm.choose_steps(steps, None, inp=answers("q")), [])
+        self.assertEqual([s.key for s in sm.choose_steps(steps, "open")], ["b", "d"])
+        self.assertEqual([s.key for s in sm.choose_steps(steps, "all")], ["a", "b", "d"])
+        self.assertEqual([s.key for s in sm.choose_steps(steps, "2")], ["b"])
+
+
 class ProxyGetClassLookupTest(unittest.TestCase):
     def test_lookups_use_real_entity_class(self):
         pr = Project({
