@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.12"
+__version__ = "2.4.13"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.13", "--openjpa-missing-references null: a reference to a row that does not exist reads as null like OpenJPA "
+               "(not-found=ignore on every to-one reference, generated into OpenJpaSemanticsIntegrator; not lazy any more)"),
     ("2.4.12", "OpenJPA semantics: a persist cascade that reaches a detached entity keeps it as a reference (generated "
                "OpenJpaPersistEventListener) instead of 'detached entity passed to persist'; several copies of the same row "
                "in one merge() are merged instead of 'Multiple representations of the same entity'"),
@@ -545,7 +547,7 @@ def fix_ci_java(root: Path, java: int) -> tuple[list[str], list[str]]:
 def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | None = None,
                trailing_slash: bool = False, stage_rev: str | None = None, boot_version: str | None = None,
                extra: list[str] | None = None, db2_platform: str | None = None,
-               openjpa_semantics: bool = True) -> tuple[list[str], list[str]]:
+               openjpa_semantics: bool = True, missing_refs: str | None = None) -> tuple[list[str], list[str]]:
     """Post-fixers after a stage's OpenRewrite recipes. Idempotent."""
     changes = fix_spring_factories(root) + fix_javax_residuals(root)
     cc, todo = fix_containers_and_ci(root, java)
@@ -560,7 +562,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     todo_extra = jt
     if not boot_line.startswith("2"):
         if openjpa_semantics and migrated_from_openjpa(root):
-            sc_, st_ = fix_openjpa_semantics(root, boot_line)
+            sc_, st_ = fix_openjpa_semantics(root, boot_line, missing_refs)
             changes += sc_
             todo_extra += st_
             fc_, ft_ = fix_openjpa_query_flush(root)
@@ -900,7 +902,7 @@ def openjpa_naming_defaults(root: Path) -> list[str]:
     return changes
 
 
-def migrate_openjpa(root: Path, semantics: bool = True) -> tuple[list[str], list[str]]:
+def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None = None) -> tuple[list[str], list[str]]:
     c1, t1 = openjpa_persistence_xml(root)
     c2, t2 = openjpa_build_files(root)
     c3 = openjpa_spring_adapters(root)
@@ -915,7 +917,7 @@ def migrate_openjpa(root: Path, semantics: bool = True) -> tuple[list[str], list
     if any("OPENJPA_SEQUENCE_TABLE" in c for c in changes):
         changes += openjpa_pooled_lo(root)
     if semantics:
-        c, t = fix_openjpa_semantics(root, "2.7")      # the OpenJPA stage runs on Boot 2.x / Hibernate 5.6
+        c, t = fix_openjpa_semantics(root, "2.7", missing_refs)   # the OpenJPA stage runs on Boot 2.x / Hibernate 5.6
         changes += c
         todo += t
         c, t = fix_openjpa_query_flush(root)
@@ -1168,7 +1170,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         }}
         LOG.info("OpenJPA update semantics: UPDATE writes only changed columns (dynamic-update switched on for "
                 + dynamicUpdate + " entities)");
-        URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
+{not_found_call}        URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
         LOG.info("OpenJPA persist semantics active (values set after persist() go into the INSERT; "
                 + "hibernate.check_nullability was " + configured + ", now false; org.hibernate.flushMode="
                 + sessionFactory.getProperties().get("org.hibernate.flushMode") + "; hibernate.properties: " + properties + ")");
@@ -1247,7 +1249,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         }}
     }}
 
-    private static <T> List<String> names(EventListenerRegistry registry, EventType<T> type) {{
+{not_found_method}    private static <T> List<String> names(EventListenerRegistry registry, EventType<T> type) {{
         List<String> out = new ArrayList<>();
         for (T present : registry.getEventListenerGroup(type).listeners()) {{
             out.add(present.getClass().getSimpleName());
@@ -1388,6 +1390,58 @@ public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
     }}
 }}
 '''
+
+# --openjpa-missing-references null: a reference to a row that does not exist reads as null, like OpenJPA (Hibernate:
+# EntityNotFoundException on first access). Hibernate's not-found=ignore on every to-one reference; it has to check the row
+# when the owner is loaded, so these references are no longer lazy.
+_NOT_FOUND_CALL = """        // --openjpa-missing-references null: a reference to a missing row reads as null, like OpenJPA (not lazy any more)
+        int notFound = 0;
+        for (org.hibernate.mapping.PersistentClass entity : metadata.getEntityBindings()) {{
+{loop}
+        }}
+        LOG.info("OpenJPA reference semantics: a reference to a missing row reads as null (not-found=ignore on "
+                + notFound + " references; they are loaded together with their owner)");
+"""
+_NOT_FOUND_LOOP = {
+    True: "            notFound += ignoreNotFound(entity.getPropertyIterator());",
+    False: ("            notFound += ignoreNotFound(entity.getProperties());\n"
+            "            for (org.hibernate.mapping.Join join : entity.getJoins()) {{\n"
+            "                notFound += ignoreNotFound(join.getProperties());\n"
+            "            }}"),
+}
+_NOT_FOUND_METHOD = {
+    True: """    private static int ignoreNotFound(java.util.Iterator<?> properties) {{
+        int n = 0;
+        while (properties.hasNext()) {{
+            org.hibernate.mapping.Value value = ((org.hibernate.mapping.Property) properties.next()).getValue();
+            if (value instanceof org.hibernate.mapping.ManyToOne && !((org.hibernate.mapping.ManyToOne) value).isIgnoreNotFound()) {{
+                ((org.hibernate.mapping.ManyToOne) value).setIgnoreNotFound(true);
+                n++;
+            }} else if (value instanceof org.hibernate.mapping.Component) {{
+                n += ignoreNotFound(((org.hibernate.mapping.Component) value).getPropertyIterator());
+            }}
+        }}
+        return n;
+    }}
+
+""",
+    False: """    private static int ignoreNotFound(java.util.List<org.hibernate.mapping.Property> properties) {{
+        int n = 0;
+        for (org.hibernate.mapping.Property property : properties) {{
+            org.hibernate.mapping.Value value = property.getValue();
+            if (value instanceof org.hibernate.mapping.ManyToOne && !((org.hibernate.mapping.ManyToOne) value).isIgnoreNotFound()) {{
+                ((org.hibernate.mapping.ManyToOne) value).setIgnoreNotFound(true);
+                n++;
+            }} else if (value instanceof org.hibernate.mapping.Component) {{
+                n += ignoreNotFound(((org.hibernate.mapping.Component) value).getProperties());
+            }}
+        }}
+        return n;
+    }}
+
+""",
+}
+MISSING_REFS_MARK = "--openjpa-missing-references null"
 
 _SEM_PERSIST = '''package {pkg};
 
@@ -1552,7 +1606,7 @@ def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hiberna
     return changes, todo
 
 
-def _semantics_sources(pkg: str, hibernate5: bool) -> dict:
+def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = False) -> dict:
     if hibernate5:
         lv = dict(variant="5.6", flush_factory="event.getSession().getFactory()", insert_factory="event.getSession().getFactory()",
                   pc="getPersistenceContext", values="getPropertyValues")
@@ -1574,7 +1628,15 @@ def _semantics_sources(pkg: str, hibernate5: bool) -> dict:
     return {"OpenJpaMergeEventListener.java": _SEM_MERGE.format(pkg=pkg, marker=SEMANTICS_MARKER, **mv),
             "OpenJpaPersistEventListener.java": _SEM_PERSIST.format(pkg=pkg, marker=SEMANTICS_MARKER, **pv),
             "OpenJpaInsertStateListener.java": _SEM_LISTENER.format(pkg=pkg, marker=SEMANTICS_MARKER, **lv),
-            "OpenJpaSemanticsIntegrator.java": _SEM_INTEGRATOR.format(pkg=pkg, marker=SEMANTICS_MARKER, service=SEMANTICS_SERVICE, **iv)}
+            "OpenJpaSemanticsIntegrator.java": _SEM_INTEGRATOR.format(
+                pkg=pkg, marker=SEMANTICS_MARKER, service=SEMANTICS_SERVICE,
+                not_found_call=_NOT_FOUND_CALL.format(loop=_unbrace(_NOT_FOUND_LOOP[hibernate5])) if missing_refs_null else "",
+                not_found_method=_unbrace(_NOT_FOUND_METHOD[hibernate5]) if missing_refs_null else "", **iv)}
+
+
+def _unbrace(java: str) -> str:
+    """Template text inserted as a format() value: its doubled braces are not collapsed by format()."""
+    return java.replace("{{", "{").replace("}}", "}")
 
 
 def migrated_from_openjpa(root: Path) -> bool:
@@ -1608,8 +1670,11 @@ def _persistence_module(root: Path) -> tuple[Path, str] | None:
     return mod, base + ".hibernate"
 
 
-def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[str]]:
-    """Generate (or refresh to the Hibernate version of this Boot line) the listeners that give persist() OpenJPA semantics."""
+def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None = None) -> tuple[list[str], list[str]]:
+    """Generate (or refresh to the Hibernate version of this Boot line) the listeners that give persist() OpenJPA semantics.
+
+    missing_refs: "null" = a reference to a missing row reads as null (OpenJPA), "exception" = Hibernate's default,
+    None = keep what the generated integrator already does."""
     changes, todo = [], []
     existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
     if existing:
@@ -1626,7 +1691,10 @@ def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[s
     if not pkg:
         return changes, todo
     hibernate5 = boot_line.startswith("2")
-    for name, text in _semantics_sources(pkg, hibernate5).items():
+    integ = src_dir / "OpenJpaSemanticsIntegrator.java"
+    current = read(integ) if integ.exists() else ""
+    refs_null = MISSING_REFS_MARK in (current or "") if missing_refs is None else missing_refs == "null"
+    for name, text in _semantics_sources(pkg, hibernate5, refs_null).items():
         f = src_dir / name
         cur = read(f) if f.exists() else None
         if cur is not None and SEMANTICS_MARKER not in cur:
@@ -7764,7 +7832,8 @@ def cmd_migrate(a) -> int:
         if st.key == OPENJPA_STAGE:
             stage_rev = git(root, "rev-parse", "HEAD").strip() if not a.no_git else None
             providers_before = jpa_provider_profiles(root)
-            changes, todo = migrate_openjpa(root, semantics=not a.no_openjpa_semantics)
+            changes, todo = migrate_openjpa(root, semantics=not a.no_openjpa_semantics,
+                                            missing_refs=a.openjpa_missing_references)
             todo += check_provider_profiles(root, providers_before)
             if dep_plan:
                 c_, t_ = apply_plan_safely(root, dep_plan, HIBERNATE_LINE, builder.exe, builder.extra, env)
@@ -7852,7 +7921,8 @@ def cmd_migrate(a) -> int:
                                        trailing_slash=st.key.startswith("2-") and not a.no_trailing_slash_compat,
                                        stage_rev=stage_rev, boot_version=stage_boot_version(root, builder, env),
                                        extra=builder.extra, db2_platform=a.db2_platform,
-                                       openjpa_semantics=not a.no_openjpa_semantics)
+                                       openjpa_semantics=not a.no_openjpa_semantics,
+                                       missing_refs=a.openjpa_missing_references)
             todo_all += todo
             if builder.tool == "maven":
                 changes += fix_java_level(root, a.java, builder.exe, builder.extra, env)
@@ -8061,7 +8131,7 @@ def cmd_fix(a) -> int:
 
 def cmd_openjpa(a) -> int:
     root = Path(a.path).resolve()
-    changes, todo = migrate_openjpa(root)
+    changes, todo = migrate_openjpa(root, missing_refs=a.openjpa_missing_references)
     for c in changes:
         say(c)
     for t in todo:
@@ -8152,12 +8222,14 @@ def cmd_update(a) -> int:
     if openjpa_branch:
         # an OpenJPA-only branch (still Boot 2.x): re-run the idempotent OpenJPA -> Hibernate conversion of this version
         say("[update] OpenJPA -> Hibernate branch on Spring Boot 2.x: applying this version's OpenJPA conversion")
-        changes, todo = migrate_openjpa(root, semantics=not a.no_openjpa_semantics)
+        changes, todo = migrate_openjpa(root, semantics=not a.no_openjpa_semantics,
+                                        missing_refs=a.openjpa_missing_references)
         todo += [t for t in check_provider_profiles(root, jpa_provider_profiles(root)) if t.startswith("BLOCKING")]
     else:
         changes, todo = run_fixers(root, java, line, migration_base(root), trailing_slash=not state.get("no_trailing_slash_compat", False),
                                    stage_rev=stage_rev, boot_version=bv, extra=extra, db2_platform=db2,
-                                   openjpa_semantics=not a.no_openjpa_semantics)
+                                   openjpa_semantics=not a.no_openjpa_semantics,
+                                   missing_refs=a.openjpa_missing_references)
         if info["tool"] == "maven":
             changes += fix_java_level(root, java, exe, extra, env)
     for c in changes:
@@ -8255,6 +8327,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     o = sub.add_parser("openjpa", help="run only the OpenJPA -> Hibernate conversion (no build, no git)")
     o.add_argument("path")
+    o.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     o.set_defaults(fn=cmd_openjpa)
 
     dp = sub.add_parser("deps", help="detect company/internal dependencies (parent, BOMs, libraries) and plan their upgrades")
@@ -8276,6 +8349,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--build-args", help='extra args for mvn/gradle, e.g. "-s /path/settings.xml"')
     up.add_argument("--db2-platform", choices=("luw", "zos", "ibmi"), help="DB2 platform for the Hibernate 6 dialect (DB2Dialect = LUW, DB2zDialect, DB2iDialect); default: from .spring-migrate/state.json, else each DB2 dialect keeps its platform (DB2390* = z/OS, DB2400* = IBM i)")
     up.add_argument("--skip-tests", action="store_true", help="only apply and commit the fixes, no build")
+    up.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     up.add_argument("--no-openjpa-semantics", action="store_true", help="do not give Hibernate OpenJPA's persist() semantics (generated listeners + hibernate.check_nullability=false): then required values must be set before persist()")
     up.add_argument("--smoke-test", choices=("auto", "off"), default="auto", help="after the build: start every application context once (a temporary @SpringBootTest) to catch missing properties/beans/profiles that only fail at startup")
     up.add_argument("--smoke-profiles", help="profiles for the context smoke test, comma-separated (e.g. a test profile with an embedded database)")
@@ -8308,6 +8382,7 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--force", action="store_true", help="continue even if scan finds blockers")
     m.add_argument("--openjpa", action="store_true", help="force the OpenJPA -> Hibernate stage even if detection finds nothing")
     m.add_argument("--no-openjpa", action="store_true", help="skip the OpenJPA -> Hibernate stage")
+    m.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     m.add_argument("--no-openjpa-semantics", action="store_true", help="do not give Hibernate OpenJPA's persist() semantics (generated listeners + hibernate.check_nullability=false): then required values must be set before persist()")
     m.add_argument("--openjpa-only", action="store_true",
                    help="ONLY migrate OpenJPA -> Hibernate (5.6, javax) on the current Spring Boot 2.x - no Spring Boot upgrade; "

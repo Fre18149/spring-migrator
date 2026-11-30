@@ -1103,6 +1103,25 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         "web/src/main/java/at/x/web/App.java": "package at.x.web;\n@SpringBootApplication\npublic class App {}\n",
     }
 
+    def test_missing_references_null_option(self):
+        pr = Project(dict(self.FILES))
+        base = "core/src/main/java/at/x/core/model/hibernate/OpenJpaSemanticsIntegrator.java"
+        sm.fix_openjpa_semantics(pr.root, "2.7")
+        self.assertNotIn("ignoreNotFound", pr[base])                                   # default: Hibernate's behaviour
+        sm.fix_openjpa_semantics(pr.root, "2.7", "null")
+        integrator = pr[base]
+        self.assertIn("notFound += ignoreNotFound(entity.getPropertyIterator());", integrator)
+        self.assertIn("private static int ignoreNotFound(java.util.Iterator<?> properties) {", integrator)
+        self.assertNotIn("{{", integrator)
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))            # kept without the option
+        sm.fix_openjpa_semantics(pr.root, "3.5")                                         # Boot 3 stage keeps it, 6/7 API
+        integrator = pr[base]
+        self.assertIn("for (org.hibernate.mapping.Join join : entity.getJoins()) {", integrator)
+        self.assertIn("private static int ignoreNotFound(java.util.List<org.hibernate.mapping.Property> properties) {", integrator)
+        sm.fix_openjpa_semantics(pr.root, "3.5", "exception")
+        self.assertNotIn("ignoreNotFound", pr[base])
+        pr.close()
+
     def test_generated_once_in_the_entity_module_and_switched_to_hibernate6(self):
         pr = Project(dict(self.FILES))
         changes, todo = sm.fix_openjpa_semantics(pr.root, "2.7")

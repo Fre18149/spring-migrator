@@ -321,6 +321,10 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   persist"; `persist()` called directly on a detached entity still fails, as with OpenJPA;
 - several copies of the same row in one `merge()` are merged, like OpenJPA - Hibernate throws "Multiple representations of
   the same entity";
+- optional, `--openjpa-missing-references null`: a reference (`@ManyToOne`, owning `@OneToOne`) to a row that does not
+  exist reads as `null`, like OpenJPA (also in `join fetch` / `left join fetch`) - Hibernate otherwise hands out a proxy
+  that throws `EntityNotFoundException` on first access. Hibernate has to check the row when the owner is loaded, so these
+  references are no longer lazy (more SQL when loading). The setting is kept by later runs; `exception` switches it off;
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
