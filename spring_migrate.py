@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.9"
+__version__ = "2.4.10"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.10", "Fix: the generated merge listener (2.4.7) left new objects reached by a merge cascade in place, so they were "
+               "inserted twice (merge copy + original at flush); they are now swapped for the merged copy, like OpenJPA"),
     ("2.4.9", "em.find/getReference/load(x.getClass(), ...) -> EntityClasses.of(x): on a Hibernate proxy getClass() is the proxy "
               "subclass ('Unable to locate persister: ...$HibernateProxy$...')"),
     ("2.4.8", "entities with Lombok equals/hashCode: @Getter(AccessLevel.NONE) -> PROTECTED - Lombok reads getter-less fields "
@@ -1232,6 +1234,9 @@ import org.hibernate.persister.entity.EntityPersister;
  * entity itself is left alone and only the merge cascade runs. Hibernate additionally copies the entity onto itself,
  * which clears and refills its collections - a loop over such a collection then fails with a
  * ConcurrentModificationException (e.g. saveAndFlush(master) inside {{@code for (ExtKey ek : slave.getExtKeys())}}).
+ * New (or detached) objects the cascade reached are swapped, in place, for the managed copy merge() made of them - like
+ * OpenJPA and Hibernate's own merge, otherwise the original would be inserted a second time at flush. List elements are
+ * replaced with set(), which does not disturb a running loop over the list.
  * Replaces Hibernate's DefaultMergeEventListener (registered by OpenJpaSemanticsIntegrator).
  */
 public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
@@ -1243,7 +1248,72 @@ public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
         EntityPersister persister = source.getEntityPersister(event.getEntityName(), entity);
         {ctx_put}.put(entity, entity, true);
         cascadeOnMerge(source, persister, entity, copyCache);
+        useMergedCopies(source, persister, entity, copyCache);
         event.setResult(entity);
+    }}
+
+    @SuppressWarnings({{"unchecked", "rawtypes"}})
+    private static void useMergedCopies(EventSource source, EntityPersister persister, Object entity, java.util.Map copies) {{
+        org.hibernate.type.Type[] types = persister.getPropertyTypes();
+        Object[] values = persister.getPropertyValues(entity);
+        boolean changed = false;
+        for (int i = 0; i < types.length; i++) {{
+            Object value = values[i];
+            if (value == null) {{
+                continue;
+            }}
+            if (types[i].isEntityType()) {{
+                Object copy = copies.get(value);
+                if (copy != null && copy != value) {{
+                    values[i] = copy;
+                    changed = true;
+                }}
+            }} else if (types[i].isCollectionType()) {{
+                if (org.hibernate.Hibernate.isInitialized(value)) {{
+                    replaceElements(value, copies);
+                }} else {{
+                    // not loaded: only queued add()s - Hibernate's own merge swaps those, without loading the collection
+                    types[i].replace(value, value, source, entity, copies);
+                }}
+            }}
+        }}
+        if (changed) {{
+            persister.setPropertyValues(entity, values);
+        }}
+    }}
+
+    @SuppressWarnings({{"unchecked", "rawtypes"}})
+    private static void replaceElements(Object collection, java.util.Map copies) {{
+        if (collection instanceof java.util.List) {{
+            java.util.List list = (java.util.List) collection;
+            for (int i = 0; i < list.size(); i++) {{
+                Object element = list.get(i);
+                Object copy = element == null ? null : copies.get(element);
+                if (copy != null && copy != element) {{
+                    list.set(i, copy);
+                }}
+            }}
+        }} else if (collection instanceof java.util.Collection) {{
+            java.util.Collection c = (java.util.Collection) collection;
+            java.util.List<Object[]> swaps = new java.util.ArrayList<>();
+            for (Object element : c) {{
+                Object copy = element == null ? null : copies.get(element);
+                if (copy != null && copy != element) {{
+                    swaps.add(new Object[] {{element, copy}});
+                }}
+            }}
+            for (Object[] swap : swaps) {{
+                c.remove(swap[0]);
+                c.add(swap[1]);
+            }}
+        }} else if (collection instanceof java.util.Map) {{
+            for (java.util.Map.Entry e : (java.util.Set<java.util.Map.Entry>) ((java.util.Map) collection).entrySet()) {{
+                Object copy = e.getValue() == null ? null : copies.get(e.getValue());
+                if (copy != null && copy != e.getValue()) {{
+                    e.setValue(copy);
+                }}
+            }}
+        }}
     }}
 }}
 '''

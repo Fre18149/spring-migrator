@@ -316,7 +316,7 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   listeners): otherwise "Unable to locate persister: ...$HibernateProxy$..."; `this.getClass()` stays;
 - Lombok `equals` on entities with `@Getter(AccessLevel.NONE)` fields -> `PROTECTED` getters, so equals reads via getters;
 - Bean Validation skips unloaded proxies (generated `TraversableResolver`, `META-INF/validation.xml`);
-- `merge()` of an already managed entity only cascades, like OpenJPA (no collection rebuild, no ConcurrentModificationException).
+- `merge()` of an already managed entity only cascades, like OpenJPA (no collection rebuild, no ConcurrentModificationException); new objects the cascade reaches are swapped for their merged copy in place, so they are inserted once.
 
 **Only the OpenJPA -> Hibernate migration, no Spring Boot upgrade:**
 

@@ -1121,6 +1121,10 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertEqual(len(changes), 3)                                                # insert listener, merge listener, integrator
         self.assertIn("protected void entityIsPersistent(MergeEvent event, org.hibernate.event.spi.MergeContext copyCache)",
                       pr[base + "OpenJpaMergeEventListener.java"])
+        merge = pr[base + "OpenJpaMergeEventListener.java"]
+        self.assertIn("useMergedCopies(source, persister, entity, copyCache);", merge)   # no second INSERT of new elements
+        self.assertIn("list.set(i, copy);", merge)
+        self.assertIn("types[i].replace(value, value, source, entity, copies);", merge)  # queued adds of unloaded collections
         listener = pr[base + "OpenJpaInsertStateListener.java"]
         self.assertIn("persister.getValues(entity)", listener)
         self.assertIn("getPersistenceContextInternal()", listener)
