@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.2"
+__version__ = "2.4.3"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.3", "OpenJPA semantics integrator re-checks its listeners after all integrators ran (re-registers them with a WARN if "
+              "another integrator replaced the groups), logs the final listener lists and the first handled INSERT"),
     ("2.4.2", "Boot 3+: hibernate.ejb.interceptor -> hibernate.session_factory.interceptor (ignored by Hibernate 6/7); "
               "broken pipe maps (missing | before a line break) and hibernate.ddl-auto reported"),
     ("2.4.2", "update recognizes Boot 2.x branches converted from OpenJPA without a state file (pre-migration revision)"),
@@ -1010,6 +1012,8 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
     /** Entities whose INSERT was skipped because they were removed before the flush: their DELETE is skipped too. */
     private final Set<Object> neverInserted = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
+    private static final java.util.concurrent.atomic.AtomicBoolean FIRST_INSERT = new java.util.concurrent.atomic.AtomicBoolean();
+
     /** Before Hibernate's dirty check: the pending insert's state becomes the entity's current state (no extra UPDATE). */
     @Override
     public void onFlushEntity(FlushEntityEvent event) {{
@@ -1029,6 +1033,10 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
             return true; // veto: persisted and removed within the same flush
         }}
         refresh(event.getPersister(), event.getEntity(), event.getState(), {insert_factory}, false);
+        if (FIRST_INSERT.compareAndSet(false, true)) {{
+            java.util.logging.Logger.getLogger(OpenJpaInsertStateListener.class.getName()).info(
+                    "OpenJPA persist semantics: first INSERT handled (" + event.getPersister().getEntityName() + ")");
+        }}
         return false;
     }}
 
@@ -1055,6 +1063,10 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
 _SEM_INTEGRATOR = '''package {pkg};
 
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import org.hibernate.SessionFactory;
+import org.hibernate.SessionFactoryObserver;
 import org.hibernate.boot.Metadata;
 {boot_import}import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.event.service.spi.EventListenerRegistry;
@@ -1085,6 +1097,36 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         registry.prependListeners(EventType.FLUSH_ENTITY, listener);
         registry.prependListeners(EventType.PRE_INSERT, listener);
         registry.prependListeners(EventType.PRE_DELETE, listener);
+        // after ALL integrators ran: another one may have replaced the listener groups (setListeners) - re-check
+        sessionFactory.addObserver(new SessionFactoryObserver() {{
+            @Override
+            public void sessionFactoryCreated(SessionFactory factory) {{
+                ensure(registry, EventType.FLUSH_ENTITY, listener);
+                ensure(registry, EventType.PRE_INSERT, listener);
+                ensure(registry, EventType.PRE_DELETE, listener);
+                LOG.info("OpenJPA persist semantics: listeners FLUSH_ENTITY=" + names(registry, EventType.FLUSH_ENTITY)
+                        + " PRE_INSERT=" + names(registry, EventType.PRE_INSERT) + " PRE_DELETE=" + names(registry, EventType.PRE_DELETE));
+            }}
+        }});
+    }}
+
+    private static <T> void ensure(EventListenerRegistry registry, EventType<T> type, T listener) {{
+        for (T present : registry.getEventListenerGroup(type).listeners()) {{
+            if (present == listener) {{
+                return;
+            }}
+        }}
+        LOG.warning("OpenJPA persist semantics: another integrator replaced the " + type + " listeners "
+                + names(registry, type) + " - registering OpenJpaInsertStateListener again");
+        registry.prependListeners(type, listener);
+    }}
+
+    private static <T> List<String> names(EventListenerRegistry registry, EventType<T> type) {{
+        List<String> out = new ArrayList<>();
+        for (T present : registry.getEventListenerGroup(type).listeners()) {{
+            out.add(present.getClass().getSimpleName());
+        }}
+        return out;
     }}
 
     @Override
