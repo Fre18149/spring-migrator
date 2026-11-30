@@ -35,11 +35,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.2", "Boot 3+: hibernate.ejb.interceptor -> hibernate.session_factory.interceptor (ignored by Hibernate 6/7); "
+              "broken pipe maps (missing | before a line break) and hibernate.ddl-auto reported"),
+    ("2.4.2", "update recognizes Boot 2.x branches converted from OpenJPA without a state file (pre-migration revision)"),
+    ("2.4.2", "OpenJPA FlushBeforeQueries=false / IgnoreChanges=true (read from the pre-migration revision, also from "
+              "jpaPropertyMap-style pipe maps) -> org.hibernate.flushMode=COMMIT: queries between persist() and filling the "
+              "entity no longer write it half-filled"),
     ("2.4.1", "OpenJPA semantics: the integrator itself switches hibernate.check_nullability off at startup (a shadowed "
               "hibernate.properties or an explicit 'true' no longer defeats it) and logs that it is active"),
     ("2.4.0", "OpenJPA persist() semantics on Hibernate (generated listeners + hibernate.check_nullability=false): values set after "
@@ -535,6 +541,12 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             sc_, st_ = fix_openjpa_semantics(root, boot_line)
             changes += sc_
             todo_extra += st_
+            fc_, ft_ = fix_openjpa_query_flush(root)
+            changes += fc_
+            todo_extra += ft_
+        lc_, lt_ = fix_hibernate_legacy_settings(root)
+        changes += lc_
+        todo_extra += lt_
         changes += fix_jpql_temporal_literals(root)
         dc_, dt_ = fix_custom_dialects(root, db2_platform)
         changes += dc_
@@ -661,10 +673,16 @@ def map_openjpa_property(name: str, value: str):
         return [], "dropped: Hibernate auto-detects the dialect (set hibernate.dialect only if detection is wrong)"
     if name in ("openjpa.DataCache", "openjpa.QueryCache", "openjpa.RemoteCommitProvider", "openjpa.jdbc.QuerySQLCache"):
         return [], "dropped: second-level caching must be configured explicitly in Hibernate"
+    if name in ("openjpa.FlushBeforeQueries", "openjpa.IgnoreChanges"):
+        return [], "handled: org.hibernate.flushMode=COMMIT in hibernate.properties (when false / true)"
+    if name == "openjpa.jdbc.TransactionIsolation":
+        return [], "set the isolation on the connection pool (spring.datasource.hikari.transaction-isolation)"
+    if name == "openjpa.QueryCache" and value.lower() == "false":
+        return [], "dropped: Hibernate's query cache is off by default"
     if name == "openjpa.Log":
         return [], "dropped: use logging.level.org.hibernate.SQL=DEBUG (and show_sql) instead"
     if name in ("openjpa.RuntimeUnenhancedClasses", "openjpa.DynamicEnhancementAgent", "openjpa.Multithreaded",
-                "openjpa.ConnectionRetainMode", "openjpa.TransactionMode", "openjpa.jdbc.TransactionIsolation"):
+                "openjpa.ConnectionRetainMode", "openjpa.TransactionMode"):
         return [], "dropped: not applicable to Hibernate"
     return [], "no automatic mapping - translate by hand"
 
@@ -872,6 +890,9 @@ def migrate_openjpa(root: Path, semantics: bool = True) -> tuple[list[str], list
         c, t = fix_openjpa_semantics(root, "2.7")      # the OpenJPA stage runs on Boot 2.x / Hibernate 5.6
         changes += c
         todo += t
+        c, t = fix_openjpa_query_flush(root)
+        changes += c
+        todo += t
     return changes, todo
 
 
@@ -1057,7 +1078,8 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         sessionFactory.getSessionFactoryOptions().setCheckNullability(false);
         URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
         LOG.info("OpenJPA persist semantics active (values set after persist() go into the INSERT; "
-                + "hibernate.check_nullability was " + configured + ", now false; hibernate.properties: " + properties + ")");
+                + "hibernate.check_nullability was " + configured + ", now false; org.hibernate.flushMode="
+                + sessionFactory.getProperties().get("org.hibernate.flushMode") + "; hibernate.properties: " + properties + ")");
         EventListenerRegistry registry = {registry};
         OpenJpaInsertStateListener listener = new OpenJpaInsertStateListener();
         registry.prependListeners(EventType.FLUSH_ENTITY, listener);
@@ -1180,6 +1202,139 @@ def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[s
         todo.append(f"{len(ident)} entit(ies) use GenerationType.IDENTITY ({', '.join(ident[:5])}): the database creates the id in the "
                     f"INSERT, so Hibernate inserts in persist() - required values must be set before persist() there "
                     f"(OpenJPA deferred it); a SEQUENCE/TABLE generator avoids that")
+    return changes, todo
+
+
+def parse_openjpa_settings(text: str) -> dict:
+    """openjpa.* settings in any of the usual forms: key=value (properties, also inside pipe-separated maps such as
+    jpaPropertyMap.base={openjpa.A=x|openjpa.B=y}), persistence.xml <property name= value=>, Java map puts."""
+    t = re.sub(r"\\\r?\n[ \t]*", "", text)                       # properties line continuations
+    out = {}
+    for m in re.finditer(r'name\s*=\s*"(openjpa\.[\w.]+)"\s+value\s*=\s*"([^"]*)"', t):
+        out.setdefault(m.group(1), m.group(2).strip())
+    for m in re.finditer(r'"(openjpa\.[\w.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', t):
+        out.setdefault(m.group(1), m.group(2).strip())
+    for m in re.finditer(r'(?<!\$\{)(?<![\w.$"])(openjpa\.[\w.]+)\s*[=:]\s*', t):
+        if m.group(1) in out:
+            continue
+        i, depth, val = m.end(), 0, []
+        while i < len(t):
+            c = t[i]
+            if t.startswith("${", i):
+                depth += 1
+                val.append("${")
+                i += 2
+                continue
+            if c in "(":
+                depth += 1
+            elif c in ")}" and depth > 0:
+                depth -= 1
+            elif depth == 0 and c in "|}\n\"<;":
+                break
+            val.append(c)
+            i += 1
+        out[m.group(1)] = "".join(val).strip()
+    return out
+
+
+def original_openjpa_settings(root: Path) -> dict:
+    """The OpenJPA settings the project had before the migration (its pre-migration commit), plus any still present."""
+    files = {}
+    base = migration_base(root)
+    if base:
+        names = git(root, "ls-tree", "-r", "--name-only", base, check=False).split("\n")
+        for n in names:
+            if n.endswith((".properties", ".yml", ".yaml", ".xml", ".java")) and "/test/" not in n:
+                txt = git(root, "show", f"{base}:{n}", check=False)
+                if "openjpa." in txt:
+                    files[n] = txt
+    for p in walk(root):
+        if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java") and "/src/test/" not in p.as_posix():
+            txt = read(p) or ""
+            if "openjpa." in txt and rel(p, root) not in files:
+                files[rel(p, root)] = txt
+    out = {}
+    for txt in files.values():
+        for k, v in parse_openjpa_settings(txt).items():
+            out.setdefault(k, v)
+    return out
+
+
+# Hibernate 5 setting names that Hibernate 6/7 silently ignore (verified: no reference in hibernate-core 6.6 / 7.4;
+# an interceptor configured under hibernate.ejb.interceptor is never called there)
+LEGACY_HIBERNATE_KEYS = {"hibernate.ejb.interceptor.session_scoped": "hibernate.session_factory.session_scoped_interceptor",
+                         "hibernate.ejb.interceptor": "hibernate.session_factory.interceptor"}
+
+
+def fix_hibernate_legacy_settings(root: Path) -> tuple[list[str], list[str]]:
+    changes, todo = [], []
+    for f in walk(root):
+        if f.suffix not in (".properties", ".yml", ".yaml", ".xml", ".java"):
+            continue
+        t = read(f) or ""
+        if "hibernate." not in t:
+            continue
+        new = t
+        for old, repl in LEGACY_HIBERNATE_KEYS.items():
+            new = re.sub(re.escape(old) + r"(?![\w.])", repl, new)
+        if write_if_changed(f, t, new):
+            changes.append(f"{rel(f, root)}: Hibernate 5 setting names -> Hibernate 6 (hibernate.ejb.interceptor is ignored by "
+                           f"Hibernate 6/7 - the interceptor never ran)")
+        if f.suffix == ".properties":
+            if re.search(r"(?<![\w.])hibernate\.ddl-auto\s*[=:]", new):
+                todo.append(f"{rel(f, root)}: `hibernate.ddl-auto` is not a Hibernate setting (ignored) - the key is hibernate.hbm2ddl.auto "
+                            f"(or spring.jpa.hibernate.ddl-auto)")
+            # pipe-separated maps continued over lines: an entry line ending in \ without | swallows the next entry
+            lines = new.split("\n")
+            piped = sum(1 for l in lines if l.rstrip().endswith("|\\"))
+            if piped >= 2:
+                for i, l in enumerate(lines[:-1]):
+                    s = l.rstrip()
+                    if s.endswith("\\") and not s.endswith("|\\") and not s.endswith("=\\") and "=" in s \
+                            and "=" in lines[i + 1] and not s.lstrip().startswith("#"):
+                        todo.append(f"BLOCKING: {rel(f, root)}:{i + 1}: `{s.strip()}` misses the `|` before the line break - the next "
+                                    f"entry is glued onto its value ({lines[i + 1].strip()[:60]})")
+    return changes, todo
+
+
+def fix_openjpa_query_flush(root: Path) -> tuple[list[str], list[str]]:
+    """OpenJPA's FlushBeforeQueries=false / IgnoreChanges=true: queries never flush pending changes (code may persist,
+    query, and fill the entity afterwards). Hibernate's equivalent: flush mode COMMIT (verified on Hibernate 6.6/7.4)."""
+    changes, todo = [], []
+    s = original_openjpa_settings(root)
+    no_flush = s.get("openjpa.FlushBeforeQueries", "").lower() == "false" or s.get("openjpa.IgnoreChanges", "").lower() == "true"
+    if s.get("openjpa.FlushBeforeQueries", "").lower() == "with-connection":
+        todo.append("openjpa.FlushBeforeQueries=with-connection has no exact Hibernate equivalent - check queries that run "
+                    "between persist() and filling the entity")
+    iso = s.get("openjpa.jdbc.TransactionIsolation", "")
+    if iso and iso.lower() not in ("default", "none"):
+        level = "TRANSACTION_" + iso.upper().replace("-", "_")
+        todo.append(f"openjpa.jdbc.TransactionIsolation={iso}: set it on the connection pool, e.g. "
+                    f"spring.datasource.hikari.transaction-isolation={level} (hibernate.connection.isolation does not apply "
+                    f"to a Spring-managed DataSource)")
+    if s.get("openjpa.PostLoadOnMerge", "").lower() == "true":
+        todo.append("openjpa.PostLoadOnMerge=true: Hibernate calls @PostLoad on merge() only when it loads the entity from the "
+                    "database (not for an instance already in the persistence context) - check @PostLoad logic used after merge()")
+    if not no_flush:
+        return changes, todo
+    found = _persistence_module(root)
+    existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
+    mod = module_of(existing[0], root) if existing else (found[0] if found else root)
+    hp = mod / "src/main/resources/hibernate.properties"
+    hpt = read(hp) or "" if hp.exists() else ""
+    if not re.search(r"(?m)^\s*org\.hibernate\.flushMode\s*[=:]", hpt):
+        add = ("# spring-migrate: OpenJPA FlushBeforeQueries=false / IgnoreChanges=true - queries do not flush pending changes;\n"
+               "# changes are written at commit or an explicit flush()\n"
+               "org.hibernate.flushMode=COMMIT\n")
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "") + add)
+        changes.append(f"{rel(hp, root)}: org.hibernate.flushMode=COMMIT (OpenJPA FlushBeforeQueries=false / IgnoreChanges=true)")
+    for f in config_files(root, include_test=False) + [x for x in walk(root) if x.name == "persistence.xml" and "/src/main/" in x.as_posix()]:
+        t = read(f) or ""
+        m = re.search(r"org\.hibernate\.flushMode[\"']?\s*(?:[=:]|value\s*=\s*\")\s*\"?(\w+)", t)
+        if m and m.group(1).upper() != "COMMIT":
+            todo.append(f"BLOCKING: {rel(f, root)} sets org.hibernate.flushMode={m.group(1)}, which overrides hibernate.properties - "
+                        f"OpenJPA ran with FlushBeforeQueries=false; use COMMIT")
     return changes, todo
 
 
@@ -7390,7 +7545,8 @@ def cmd_update(a) -> int:
     if (not bv or bv.startswith("${")) and info["tool"] == "maven":
         bv = effective_boot_version(root, exe, extra, env)
     openjpa_branch = bool(bv) and not bv.startswith("${") and int(bv.split(".")[0]) < 3 and \
-        (state.get("openjpa_only") or state.get("stage") == OPENJPA_STAGE)
+        (state.get("openjpa_only") or state.get("stage") == OPENJPA_STAGE or migrated_from_openjpa(root)
+         or (not openjpa_present(scan(root)) and bool(original_openjpa_settings(root))))
     if not openjpa_branch and (not bv or int(bv.split(".")[0]) < 3):
         raise MigrationError(f"this branch is on Spring Boot {bv or '?'} - run `migrate` first; `update` refreshes migrated branches")
     line = ".".join(bv.split(".")[:2])

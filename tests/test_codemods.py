@@ -1149,6 +1149,38 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         pr.close()
 
 
+class OpenJpaRuntimeSettingsTest(unittest.TestCase):
+    CONFIG = ("jpaPropertyMap.base={openjpa.FlushBeforeQueries=false\\\n"
+              "  |openjpa.QueryCache=false|openjpa.jdbc.DBDictionary=a.b.Db2ExtendedDictionary(appendWithUr=true,appendForReadOnly=true,\\\n"
+              "  correctDiscriminatorRelationBugNames=${openjpa.x})|openjpa.IgnoreChanges=true|openjpa.PostLoadOnMerge=true|openjpa.Log=${openjpa.Log}\\\n"
+              "  |openjpa.ConnectionFactoryProperties=${openjpa.ConnectionFactoryProperties}|\\\n\\\n}\n")
+
+    def test_parses_pipe_map(self):
+        s = sm.parse_openjpa_settings(self.CONFIG)
+        self.assertEqual(s["openjpa.FlushBeforeQueries"], "false")
+        self.assertEqual(s["openjpa.IgnoreChanges"], "true")
+        self.assertIn("appendWithUr=true,appendForReadOnly=true,correctDiscriminatorRelationBugNames=${openjpa.x})", s["openjpa.jdbc.DBDictionary"])
+        self.assertNotIn("openjpa.x", s)                            # a ${...} reference is not a setting
+        x = sm.parse_openjpa_settings('<property name="openjpa.IgnoreChanges" value="true"/> m.put("openjpa.Log", "SQL=TRACE");')
+        self.assertEqual((x["openjpa.IgnoreChanges"], x["openjpa.Log"]), ("true", "SQL=TRACE"))
+
+    def test_flush_mode_commit_and_legacy_keys(self):
+        pr = Project({"src/main/resources/application.properties": self.CONFIG.replace("openjpa.", "openjpa.") +
+                      "jpaPropertyMap.additional=\\\nhibernate.dialect=x.D|\\\nhibernate.ejb.interceptor=x.I|\\\n"
+                      "hibernate.check_nullability=false\\\nhibernate.ddl-auto=none|\\\n  org.hibernate.flushMode=COMMIT\n",
+                      "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {}\n"})
+        changes, todo = sm.fix_openjpa_query_flush(pr.root)
+        self.assertIn("org.hibernate.flushMode=COMMIT", pr["src/main/resources/hibernate.properties"])
+        self.assertTrue(any("PostLoadOnMerge" in t for t in todo))
+        changes, todo = sm.fix_hibernate_legacy_settings(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("hibernate.session_factory.interceptor=x.I|", props)
+        self.assertNotIn("hibernate.ejb.interceptor", props)
+        self.assertTrue(any("misses the `|`" in t and "check_nullability=false" in t for t in todo), todo)
+        self.assertTrue(any("hibernate.ddl-auto" in t for t in todo))
+        pr.close()
+
+
 class ManagementGapTest(unittest.TestCase):
     POM = """<project>
   <dependencies>
