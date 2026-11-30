@@ -1145,6 +1145,14 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         sm.fix_openjpa_semantics(pr.root, "3.5")                                             # Boot 3: jakarta
         self.assertIn("import jakarta.validation.TraversableResolver;", pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"])
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5")[0], [])
+        # generated classes that moved to another package: registrations follow
+        vx = pr.root / "core/src/main/resources/META-INF/validation.xml"
+        vx.write_text(pr["core/src/main/resources/META-INF/validation.xml"].replace("at.x.core.model.hibernate.", "old.pkg."), encoding="utf-8")
+        svc = pr.root / "core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"
+        svc.write_text("com.other.ExistingIntegrator\nold.pkg.OpenJpaSemanticsIntegrator\n", encoding="utf-8")
+        sm.fix_openjpa_semantics(pr.root, "3.5")
+        self.assertIn("<traversable-resolver>at.x.core.model.hibernate.HibernateProxyAwareTraversableResolver<", pr["core/src/main/resources/META-INF/validation.xml"])
+        self.assertEqual(svc.read_text().split(), ["com.other.ExistingIntegrator", "at.x.core.model.hibernate.OpenJpaSemanticsIntegrator"])
         pr.close()
 
     def test_own_class_kept_explicit_true_and_identity_reported(self):

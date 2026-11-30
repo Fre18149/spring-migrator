@@ -35,11 +35,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.5"
+__version__ = "2.4.6"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.6", "OpenJPA semantics: deleting an entity whose NOT NULL reference points to an entity removed earlier in the same "
+              "transaction no longer UPDATEs that reference to NULL first (Hibernate's extra statement, failed on NOT NULL "
+              "columns); both rows are deleted as with OpenJPA"),
     ("2.4.5", "OpenJPA semantics listener warns when Hibernate is about to UPDATE a NOT NULL reference to NULL before a delete "
               "(remove() order differs from foreign-key order; OpenJPA sorted the DELETEs) and names the entity/property"),
     ("2.4.4", "Bean Validation no longer reads Hibernate proxies (their fields are always null -> false @NotNull violations "
@@ -1018,12 +1021,14 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
 
     private static final java.util.concurrent.atomic.AtomicBoolean FIRST_INSERT = new java.util.concurrent.atomic.AtomicBoolean();
 
+    private static final Set<String> KEPT_REFERENCE_LOGGED = Collections.synchronizedSet(new java.util.HashSet<>());
+
     /** Before Hibernate's dirty check: the pending insert's state becomes the entity's current state (no extra UPDATE). */
     @Override
     public void onFlushEntity(FlushEntityEvent event) {{
         EntityEntry entry = event.getEntityEntry();
         if (entry != null && entry.getStatus() == Status.DELETED) {{
-            warnNulledBeforeDelete(entry);
+            keepReferencesOnDelete(entry);
             return;
         }}
         if (entry == null || entry.isExistsInDatabase() || entry.getStatus() != Status.MANAGED || entry.getLoadedState() == null) {{
@@ -1055,11 +1060,12 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
     }}
 
     /**
-     * Diagnostic only: Hibernate deletes in the order of the remove() calls. If an entity was removed before an entity that
-     * references it, Hibernate first UPDATEs the reference to NULL (OpenJPA instead ordered the DELETEs by foreign key).
-     * On a NOT NULL column that fails - log what to remove first.
+     * Hibernate deletes in the order of the remove() calls. If an entity was removed before an entity that references it,
+     * Hibernate first UPDATEs that reference to NULL in the referencing row (to satisfy a foreign key it assumes); OpenJPA
+     * wrote no UPDATE and just deleted both rows. For NOT NULL references that UPDATE can only fail, so the reference is
+     * kept: no UPDATE, only the DELETEs. Nullable references keep Hibernate's behaviour.
      */
-    private static void warnNulledBeforeDelete(EntityEntry entry) {{
+    private static void keepReferencesOnDelete(EntityEntry entry) {{
         Object[] loaded = entry.getLoadedState();
         Object[] deleted = entry.getDeletedState();
         if (loaded == null || deleted == null) {{
@@ -1068,14 +1074,15 @@ public class OpenJpaInsertStateListener implements FlushEntityEventListener, Pre
         EntityPersister persister = entry.getPersister();
         Type[] types = persister.getPropertyTypes();
         boolean[] nullable = persister.getPropertyNullability();
-        String[] names = persister.getPropertyNames();
         for (int i = 0; i < types.length && i < loaded.length && i < deleted.length; i++) {{
             if (types[i].isEntityType() && !nullable[i] && loaded[i] != null && deleted[i] == null) {{
-                java.util.logging.Logger.getLogger(OpenJpaInsertStateListener.class.getName()).warning(
-                        "OpenJPA semantics: " + persister.getEntityName() + "#" + entry.getId() + "." + names[i]
-                        + " references an entity removed EARLIER in this transaction - Hibernate will UPDATE the NOT NULL "
-                        + "reference to NULL before deleting (OpenJPA ordered the DELETEs). Call remove() on "
-                        + persister.getEntityName() + " before removing what " + names[i] + " references.");
+                deleted[i] = loaded[i];
+                if (KEPT_REFERENCE_LOGGED.add(persister.getEntityName() + "." + persister.getPropertyNames()[i])) {{
+                    java.util.logging.Logger.getLogger(OpenJpaInsertStateListener.class.getName()).info(
+                            "OpenJPA semantics: " + persister.getEntityName() + "." + persister.getPropertyNames()[i]
+                            + " references an entity removed earlier in the same transaction - deleted without first "
+                            + "updating the NOT NULL reference to NULL (as OpenJPA did)");
+                }}
             }}
         }}
     }}
@@ -1241,17 +1248,21 @@ def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hiberna
     fq = f"{pkg}.HibernateProxyAwareTraversableResolver"
     vx = mod / "src/main/resources/META-INF/validation.xml"
     vt = read(vx) if vx.exists() else None
+    original = vt or ""
     resolver_el = f"    <traversable-resolver>{fq}</traversable-resolver>\n"
     if vt is None:
         new = f'<?xml version="1.0" encoding="UTF-8"?>\n{_VALIDATION_XML[ns]}\n{resolver_el}</validation-config>\n'
     else:
         m = re.search(r"<traversable-resolver>\s*([\w.$]+)\s*</traversable-resolver>", vt)
+        if m and m.group(1) != fq and m.group(1).endswith(".HibernateProxyAwareTraversableResolver"):
+            vt = vt.replace(m.group(1), fq)            # ours, moved to another package
+            m = re.search(r"<traversable-resolver>\s*([\w.$]+)\s*</traversable-resolver>", vt)
         if m and m.group(1) != fq:
             todo.append(f"BLOCKING: {rel(vx, root)} already sets traversable-resolver {m.group(1)} - it must skip Hibernate "
                         f"proxies (see {fq}), or @NotNull on proxied entities fails")
             return changes, todo
         new = vt if m else re.sub(r"(<validation-config\b[^>]*>[ \t]*\n?)", lambda x: x.group(1) + resolver_el, vt, count=1)
-    if new != (vt or ""):
+    if new != original:
         vx.parent.mkdir(parents=True, exist_ok=True)
         write_file(vx, new)
         changes.append(f"{rel(vx, root)}: traversable-resolver {fq} (Hibernate proxies: their fields are always null)")
@@ -1343,6 +1354,13 @@ def fix_openjpa_semantics(root: Path, boot_line: str) -> tuple[list[str], list[s
     svc = res / SEMANTICS_SERVICE
     line = f"{pkg}.OpenJpaSemanticsIntegrator"
     lines = [l.strip() for l in (read(svc) or "").splitlines() if l.strip()] if svc.exists() else []
+    stale = [l for l in lines if l.endswith(".OpenJpaSemanticsIntegrator") and l != line]
+    if stale:                      # generated classes moved to another package: drop the old registration
+        lines = [l for l in lines if l not in stale]
+        svc.parent.mkdir(parents=True, exist_ok=True)
+        write_file(svc, "\n".join(lines + ([line] if line not in lines else [])) + "\n")
+        changes.append(f"{rel(svc, root)}: registration moved to {line}")
+        lines = lines + ([line] if line not in lines else [])
     if line not in lines:
         svc.parent.mkdir(parents=True, exist_ok=True)
         write_file(svc, "\n".join(lines + [line]) + "\n")
