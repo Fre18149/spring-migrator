@@ -1254,6 +1254,35 @@ class LombokEntityEqualsTest(unittest.TestCase):
         pr.close()
 
 
+class ProxyGetClassLookupTest(unittest.TestCase):
+    def test_lookups_use_real_entity_class(self):
+        pr = Project({
+            "src/main/java/a/model/E.java": "package a.model;\n@Entity\npublic class E {}\n",
+            "src/main/java/a/service/S.java": """
+                package a.service;
+                class S {
+                  Object r(EntityManager em, Pojo pojo, Session s) {
+                    Object a = em.find(pojo.getClass(), pojo.getId());
+                    Object b = entityManager.getReference(pojo.getVollzug().getClass(), 1L);
+                    Object c = em.find(this.getClass(), 1L);
+                    Object d = cache.put(pojo.getClass(), pojo);
+                    return s.byId(pojo.getClass()).load(1L);
+                  }
+                }
+                """})
+        changes, _ = sm.fix_proxy_getclass_lookups(pr.root)
+        s = pr["src/main/java/a/service/S.java"]
+        self.assertIn("em.find(EntityClasses.of(pojo), pojo.getId())", s)
+        self.assertIn("entityManager.getReference(EntityClasses.of(pojo.getVollzug()), 1L)", s)
+        self.assertIn("em.find(this.getClass(), 1L)", s)                    # this: already the real class
+        self.assertIn("cache.put(pojo.getClass(), pojo)", s)                # not a JPA lookup
+        self.assertIn("s.byId(EntityClasses.of(pojo))", s)
+        self.assertIn("import a.model.hibernate.EntityClasses;", s)
+        self.assertIn("return (Class<? extends T>) Hibernate.getClass(entity);", pr["src/main/java/a/model/hibernate/EntityClasses.java"])
+        self.assertEqual(sm.fix_proxy_getclass_lookups(pr.root), ([], []))
+        pr.close()
+
+
 class ManagementGapTest(unittest.TestCase):
     POM = """<project>
   <dependencies>

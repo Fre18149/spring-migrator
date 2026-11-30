@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.8"
+__version__ = "2.4.9"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.9", "em.find/getReference/load(x.getClass(), ...) -> EntityClasses.of(x): on a Hibernate proxy getClass() is the proxy "
+              "subclass ('Unable to locate persister: ...$HibernateProxy$...')"),
     ("2.4.8", "entities with Lombok equals/hashCode: @Getter(AccessLevel.NONE) -> PROTECTED - Lombok reads getter-less fields "
               "directly, always null on Hibernate proxies (an entity was not even equal to itself)"),
     ("2.4.7", "merge() of an already managed entity no longer rebuilds its collections (JPA/OpenJPA: only the cascade runs) - "
@@ -560,6 +562,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             lc2_, lt2_ = fix_lombok_entity_equals(root)
             changes += lc2_
             todo_extra += lt2_
+            gc_, gt_ = fix_proxy_getclass_lookups(root)
+            changes += gc_
+            todo_extra += gt_
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
@@ -910,6 +915,9 @@ def migrate_openjpa(root: Path, semantics: bool = True) -> tuple[list[str], list
         changes += c
         todo += t
         c, t = fix_lombok_entity_equals(root)
+        changes += c
+        todo += t
+        c, t = fix_proxy_getclass_lookups(root)
         changes += c
         todo += t
     return changes, todo
@@ -1583,6 +1591,75 @@ def fix_lombok_entity_equals(root: Path) -> tuple[list[str], list[str]]:
         if n and write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: {n} field(s) @Getter(AccessLevel.NONE) -> PROTECTED (Lombok equals/hashCode read "
                            f"getter-less fields directly - always null on Hibernate proxies)")
+    return changes, todo
+
+
+_ENTITY_CLASSES = '''package {pkg};
+
+import org.hibernate.Hibernate;
+
+/**
+ * {marker}. Remove this line to take ownership of the file.
+ *
+ * <p>The entity's real class. On a Hibernate proxy {{@code x.getClass()}} returns the proxy subclass
+ * (Quellenhistorie$HibernateProxy$...), which em.find/getReference do not know ("Unable to locate persister");
+ * OpenJPA had no proxies. Same generic type as {{@code x.getClass()}}.
+ */
+public final class EntityClasses {{
+
+    private EntityClasses() {{
+    }}
+
+    @SuppressWarnings("unchecked")
+    public static <T> Class<? extends T> of(T entity) {{
+        return (Class<? extends T>) Hibernate.getClass(entity);
+    }}
+}}
+'''
+_LOOKUP_GETCLASS_RX = re.compile(
+    r"(\.\s*(?:find|getReference|load|byId|byNaturalId|bySimpleNaturalId|byMultipleIds|entity|managedType)\s*\(\s*)"
+    r"((?!this\b)[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*\s*\(\s*\))*)\s*\.\s*getClass\s*\(\s*\)")
+
+
+def fix_proxy_getclass_lookups(root: Path) -> tuple[list[str], list[str]]:
+    """em.find(x.getClass(), id) and similar lookups: on a Hibernate proxy getClass() is the proxy subclass."""
+    changes, todo = [], []
+    hits = []
+    for p in java_sources(root):
+        t = read(p) or ""
+        if ".getClass()" in t and _LOOKUP_GETCLASS_RX.search(t):
+            hits.append((p, t))
+    if not hits:
+        return changes, todo
+    existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
+    found = _persistence_module(root)
+    if existing:
+        pkg = (re.search(r"^\s*package\s+([\w.]+)\s*;", read(existing[0]) or "", re.M) or [None, None])[1]
+        src_dir = existing[0].parent
+    elif found:
+        mod, pkg = found
+        src_dir = mod / "src/main/java" / Path(*pkg.split("."))
+    else:
+        return changes, todo
+    helper = src_dir / "EntityClasses.java"
+    text = _ENTITY_CLASSES.format(pkg=pkg, marker=SEMANTICS_MARKER)
+    cur = read(helper) if helper.exists() else None
+    if cur is None or (SEMANTICS_MARKER in cur and cur != text):
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        write_file(helper, text)
+        changes.append(f"{rel(helper, root)}: EntityClasses.of(x) - the real entity class, also for Hibernate proxies")
+    for p, t in hits:
+        n = 0
+        def sub(m):
+            nonlocal n
+            n += 1
+            return f"{m.group(1)}EntityClasses.of({re.sub(r'\s+', '', m.group(2))})"
+        new = _LOOKUP_GETCLASS_RX.sub(sub, t)
+        if not re.search(rf"^\s*package\s+{re.escape(pkg)}\s*;", new, re.M):
+            new = add_import(new, f"{pkg}.EntityClasses")
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} lookup(s) with x.getClass() -> EntityClasses.of(x) (Hibernate proxies: "
+                           f"getClass() is the proxy subclass - 'Unable to locate persister')")
     return changes, todo
 
 

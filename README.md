@@ -310,6 +310,14 @@ and filling the values flushes first and fails on NOT NULL. `GenerationType.IDEN
 creates their id in the INSERT, so Hibernate cannot defer it. The Hibernate 5.6 variant is generated in the OpenJPA stage,
 the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came from OpenJPA).
 
+**Hibernate proxies (lazy placeholders).** OpenJPA had none; Hibernate loads a lazy reference as a subclass
+`Entity$HibernateProxy$...` whose own fields stay null. The tool handles what it can find in code:
+- `em.find(x.getClass(), id)` / `getReference` / `load` / `byId(x.getClass())` -> `EntityClasses.of(x)` (generated next to the
+  listeners): otherwise "Unable to locate persister: ...$HibernateProxy$..."; `this.getClass()` stays;
+- Lombok `equals` on entities with `@Getter(AccessLevel.NONE)` fields -> `PROTECTED` getters, so equals reads via getters;
+- Bean Validation skips unloaded proxies (generated `TraversableResolver`, `META-INF/validation.xml`);
+- `merge()` of an already managed entity only cascades, like OpenJPA (no collection rebuild, no ConcurrentModificationException).
+
 **Only the OpenJPA -> Hibernate migration, no Spring Boot upgrade:**
 
 ```bash
