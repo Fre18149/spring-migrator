@@ -1212,6 +1212,48 @@ class OpenJpaRuntimeSettingsTest(unittest.TestCase):
         pr.close()
 
 
+class LombokEntityEqualsTest(unittest.TestCase):
+    def test_getter_none_becomes_protected_only_where_equals_uses_it(self):
+        pr = Project({
+            "src/main/java/a/TypOenace.java": """
+                package a;
+                @Entity
+                @Data
+                @EqualsAndHashCode(callSuper = false)
+                public class TypOenace extends Pojo {
+                  @Column(name = AT_EL_ID)
+                  @Getter(AccessLevel.NONE)
+                  @Setter(AccessLevel.NONE)
+                  private Integer elementId;
+
+                  @Getter(AccessLevel.NONE)
+                  @EqualsAndHashCode.Exclude
+                  private String excluded;
+
+                  @Getter(AccessLevel.NONE)
+                  private static String CONSTANT = "x";
+
+                  @Data
+                  public static class TypOenacePk {
+                    public boolean equals(Object o) { return true; }
+                  }
+                }
+                """,
+            "src/main/java/a/Dto.java": "package a;\n@Data\npublic class Dto { @Getter(AccessLevel.NONE) private String x; }\n",
+            "src/main/java/a/Own.java": "package a;\n@Entity\n@Data\npublic class Own { @Getter(AccessLevel.NONE) private String x;\n"
+                                        "  public boolean equals(Object o) { return o == this; } }\n"})
+        changes, todo = sm.fix_lombok_entity_equals(pr.root)
+        t = pr["src/main/java/a/TypOenace.java"]
+        self.assertIn("@Getter(AccessLevel.PROTECTED)\n  @Setter(AccessLevel.NONE)\n  private Integer elementId;", t)
+        self.assertIn("@Getter(AccessLevel.NONE)\n  @EqualsAndHashCode.Exclude", t)      # not part of equals
+        self.assertIn("@Getter(AccessLevel.NONE)\n  private static String CONSTANT", t)
+        self.assertIn("@Getter(AccessLevel.NONE)", pr["src/main/java/a/Dto.java"])       # not an entity
+        self.assertIn("@Getter(AccessLevel.NONE)", pr["src/main/java/a/Own.java"])       # own equals
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(sm.fix_lombok_entity_equals(pr.root), ([], []))
+        pr.close()
+
+
 class ManagementGapTest(unittest.TestCase):
     POM = """<project>
   <dependencies>

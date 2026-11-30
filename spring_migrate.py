@@ -35,11 +35,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.7"
+__version__ = "2.4.8"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.4.8", "entities with Lombok equals/hashCode: @Getter(AccessLevel.NONE) -> PROTECTED - Lombok reads getter-less fields "
+              "directly, always null on Hibernate proxies (an entity was not even equal to itself)"),
     ("2.4.7", "merge() of an already managed entity no longer rebuilds its collections (JPA/OpenJPA: only the cascade runs) - "
               "fixes ConcurrentModificationException when saveAndFlush/merge runs inside a loop over an entity collection"),
     ("2.4.6", "OpenJPA semantics: deleting an entity whose NOT NULL reference points to an entity removed earlier in the same "
@@ -555,6 +557,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             fc_, ft_ = fix_openjpa_query_flush(root)
             changes += fc_
             todo_extra += ft_
+            lc2_, lt2_ = fix_lombok_entity_equals(root)
+            changes += lc2_
+            todo_extra += lt2_
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
@@ -902,6 +907,9 @@ def migrate_openjpa(root: Path, semantics: bool = True) -> tuple[list[str], list
         changes += c
         todo += t
         c, t = fix_openjpa_query_flush(root)
+        changes += c
+        todo += t
+        c, t = fix_lombok_entity_equals(root)
         changes += c
         todo += t
     return changes, todo
@@ -1537,6 +1545,44 @@ def fix_hibernate_legacy_settings(root: Path) -> tuple[list[str], list[str]]:
                             and "=" in lines[i + 1] and not s.lstrip().startswith("#"):
                         todo.append(f"BLOCKING: {rel(f, root)}:{i + 1}: `{s.strip()}` misses the `|` before the line break - the next "
                                     f"entry is glued onto its value ({lines[i + 1].strip()[:60]})")
+    return changes, todo
+
+
+_LOMBOK_EQUALS_RX = re.compile(r"^\s*@(?:lombok\.)?(?:Data|EqualsAndHashCode|Value)\b", re.M)
+_GETTER_NONE_RX = re.compile(r"@(?:lombok\.)?Getter\s*\(\s*(?:value\s*=\s*)?(?:lombok\.)?(?:AccessLevel\.)?NONE\s*\)")
+
+
+def fix_lombok_entity_equals(root: Path) -> tuple[list[str], list[str]]:
+    """Lombok's equals/hashCode reads a field directly when it has no getter. On a Hibernate proxy that field is always
+    null, so an entity is not even equal to itself (verified: OpenJPA true, Hibernate false). A PROTECTED getter is
+    intercepted by the proxy and returns the real value - same results as OpenJPA, no public API change."""
+    changes, todo = [], []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t) or not _LOMBOK_EQUALS_RX.search(t):
+            continue
+        if re.search(r"\bpublic\s+boolean\s+equals\s*\(\s*(?:final\s+)?Object\b", re.sub(r"(?s)static\s+class\s+\w+.*", "", t)):
+            continue                                   # hand-written equals on the entity itself
+        if re.search(r"@(?:lombok\.)?EqualsAndHashCode\s*\([^)]*doNotUseGetters\s*=\s*true", t):
+            todo.append(f"{rel(p, root)}: @EqualsAndHashCode(doNotUseGetters = true) reads fields directly - wrong on Hibernate "
+                        f"proxies (always null); remove doNotUseGetters")
+            continue
+        n = 0
+        def sub(m):
+            nonlocal n
+            # only fields that take part in equals (not @EqualsAndHashCode.Exclude, not static/transient)
+            tail = t[m.end():m.end() + 400]
+            decl = re.match(r"(?:\s*@[\w.]+(?:\s*\([^)]*\))?)*\s*(?:private|protected|public)?\s*((?:static|transient|final)\s+)*", tail)
+            head = t[max(0, m.start() - 300):m.start()]
+            block = head[head.rfind(";") + 1:] + tail[:decl.end() if decl else 0]
+            if "EqualsAndHashCode.Exclude" in block or re.search(r"\b(?:static|transient)\b", decl.group(0) if decl else ""):
+                return m.group(0)
+            n += 1
+            return "@Getter(AccessLevel.PROTECTED)"
+        new = _GETTER_NONE_RX.sub(sub, t)
+        if n and write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} field(s) @Getter(AccessLevel.NONE) -> PROTECTED (Lombok equals/hashCode read "
+                           f"getter-less fields directly - always null on Hibernate proxies)")
     return changes, todo
 
 
