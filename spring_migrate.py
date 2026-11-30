@@ -35,11 +35,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.5.3"
+__version__ = "2.5.4"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.5.4", "createNativeQuery(sql, Long.class) and other simple types: Hibernate 5.6 only takes entity classes there "
+              "('Unknown entity: java.lang.Long'); on the OpenJPA -> Hibernate 5.6 stage the calls go through a generated "
+              "NativeQueries helper that converts like OpenJPA (SMALLINT -> Long); the Boot 3 stage turns them back "
+              "(Hibernate 6/7 do it themselves) and removes the helper"),
     ("2.5.3", "OpenJpaLoadEventListener goes in front of whatever LOAD listeners are registered (a library's own included) "
               "and calls them - before, it was only installed when Hibernate's default LOAD listener was there; the startup "
               "log lists every listener group the integrator changes"),
@@ -590,6 +594,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
+        nc_, nt_ = fix_native_scalar_queries(root, hibernate5=False)
+        changes += nc_
+        todo_extra += nt_
         changes += fix_jpql_temporal_literals(root)
         dc_, dt_ = fix_custom_dialects(root, db2_platform)
         changes += dc_
@@ -942,6 +949,9 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
         c, t = fix_proxy_getclass_lookups(root)
         changes += c
         todo += t
+    c, t = fix_native_scalar_queries(root, hibernate5=True)
+    changes += c
+    todo += t
     return changes, todo
 
 
@@ -2189,6 +2199,267 @@ def fix_proxy_getclass_lookups(root: Path) -> tuple[list[str], list[str]]:
             changes.append(f"{rel(p, root)}: {n} lookup(s) with x.getClass() -> EntityClasses.of(x) (Hibernate proxies: "
                            f"getClass() is the proxy subclass - 'Unable to locate persister')")
     return changes, todo
+
+
+# --------------------------------------------------------------------------- #
+# createNativeQuery(sql, Long.class): a simple type as result class. OpenJPA and Hibernate 6/7 return that type (with
+# conversion: SMALLINT -> Long); Hibernate 5.6 only takes entity classes there ("Unknown entity: java.lang.Long").
+# --------------------------------------------------------------------------- #
+_SCALAR_TYPES = ("Long", "Integer", "Short", "Byte", "Double", "Float", "Boolean", "Character", "String", "BigDecimal",
+                 "BigInteger", "Date", "Timestamp", "Time", "LocalDate", "LocalDateTime", "LocalTime", "OffsetDateTime")
+_SCALAR_CLASS_RX = re.compile(r"^\s*(?:(?:java\.(?:lang|math|time|util|sql))\.)?(" + "|".join(_SCALAR_TYPES) + r")\.class\s*$")
+
+_NATIVE_QUERIES = """package {pkg};
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
+import javax.persistence.EntityManager;
+import javax.persistence.Query;
+import org.hibernate.transform.ResultTransformer;
+
+/**
+ * {marker}. spring-migrate keeps this file up to date (also without this line).
+ *
+ * <p>{{@code createNativeQuery(sql, Long.class)}} with a simple type as result class: OpenJPA (and Hibernate 6/7) return
+ * that type and convert the column value (SMALLINT -> Long, ...); Hibernate 5.6 only accepts entity classes there
+ * ("Unknown entity: java.lang.Long"). Used only while the project runs on Hibernate 5.6 - the Spring Boot 3 stage of
+ * spring-migrate turns the calls back into {{@code createNativeQuery(sql, X.class)}} and removes this class.
+ */
+public final class NativeQueries {{
+
+    private NativeQueries() {{
+    }}
+
+    public static Query create(EntityManager entityManager, String sql, Class<?> type) {{
+        Query query = entityManager.createNativeQuery(sql);
+        query.unwrap(org.hibernate.query.Query.class).setResultTransformer(new ResultTransformer() {{
+            @Override
+            public Object transformTuple(Object[] tuple, String[] aliases) {{
+                return convert(tuple.length == 0 ? null : tuple[0], type);
+            }}
+
+            @Override
+            @SuppressWarnings("rawtypes")
+            public List transformList(List list) {{
+                return list;
+            }}
+        }});
+        return query;
+    }}
+
+    static Object convert(Object value, Class<?> type) {{
+        if (value == null || type.isInstance(value)) {{
+            return value;
+        }}
+        if (value instanceof Number) {{
+            Number n = (Number) value;
+            if (type == Long.class) {{
+                return n.longValue();
+            }} else if (type == Integer.class) {{
+                return n.intValue();
+            }} else if (type == Short.class) {{
+                return n.shortValue();
+            }} else if (type == Byte.class) {{
+                return n.byteValue();
+            }} else if (type == Double.class) {{
+                return n.doubleValue();
+            }} else if (type == Float.class) {{
+                return n.floatValue();
+            }} else if (type == BigDecimal.class) {{
+                return new BigDecimal(n.toString());
+            }} else if (type == BigInteger.class) {{
+                return new BigDecimal(n.toString()).toBigInteger();
+            }} else if (type == Boolean.class) {{
+                return n.intValue() != 0;
+            }}
+        }}
+        if (type == String.class) {{
+            return value.toString();
+        }}
+        if (type == Character.class && value instanceof String && ((String) value).length() == 1) {{
+            return ((String) value).charAt(0);
+        }}
+        if (value instanceof Timestamp && type == LocalDateTime.class) {{
+            return ((Timestamp) value).toLocalDateTime();
+        }}
+        if (value instanceof java.sql.Date && type == LocalDate.class) {{
+            return ((java.sql.Date) value).toLocalDate();
+        }}
+        if (value instanceof java.util.Date && type == LocalDate.class) {{
+            return new java.sql.Date(((java.util.Date) value).getTime()).toLocalDate();
+        }}
+        return value;
+    }}
+}}
+"""
+
+
+def _nq_skip_literal(text: str, i: int) -> int:
+    """Index after the string/char literal, text block or comment that starts at i (or i when none starts there)."""
+    if text.startswith('"""', i):
+        j = text.find('"""', i + 3)
+        while j > 0 and text[j - 1] == "\\":
+            j = text.find('"""', j + 1)
+        return len(text) if j < 0 else j + 3
+    if text[i] in "\"'":
+        q, j = text[i], i + 1
+        while j < len(text) and text[j] != q:
+            j += 2 if text[j] == "\\" else 1
+        return j + 1
+    if text.startswith("//", i):
+        j = text.find("\n", i)
+        return len(text) if j < 0 else j
+    if text.startswith("/*", i):
+        j = text.find("*/", i + 2)
+        return len(text) if j < 0 else j + 2
+    return i
+
+
+def _nq_call_args(text: str, open_paren: int) -> tuple[list[str], int] | None:
+    """Top-level arguments of the call whose '(' is at open_paren, and the index of its ')'."""
+    depth, i, start, args = 0, open_paren, open_paren + 1, []
+    while i < len(text):
+        j = _nq_skip_literal(text, i)
+        if j != i:
+            i = j
+            continue
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(text[start:i])
+                return args, i
+        elif c == "," and depth == 1:
+            args.append(text[start:i])
+            start = i + 1
+        i += 1
+    return None
+
+
+def _nq_receiver_start(text: str, dot: int) -> int | None:
+    """Start of the expression before '.method(' at dot: identifiers, '.', '()' calls (entityManager, this.em, getEm())."""
+    i = dot - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    start = None
+    while i >= 0:
+        if text[i] == ")":
+            depth = 0
+            while i >= 0:
+                depth += text[i] == ")"
+                depth -= text[i] == "("
+                if depth == 0:
+                    break
+                i -= 1
+            i -= 1
+        if i < 0 or not (text[i].isalnum() or text[i] in "_$"):
+            return start
+        while i >= 0 and (text[i].isalnum() or text[i] in "_$"):
+            i -= 1
+        start = i + 1
+        k = i
+        while k >= 0 and text[k].isspace():
+            k -= 1
+        if k >= 0 and text[k] == ".":
+            i = k - 1
+            while i >= 0 and text[i].isspace():
+                i -= 1
+            continue
+        return start
+    return start
+
+
+def _nq_helper_location(root: Path) -> tuple[Path, str] | None:
+    existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
+    if existing:
+        pkg = (re.search(r"^\s*package\s+([\w.]+)\s*;", read(existing[0]) or "", re.M) or [None, None])[1]
+        return (existing[0].parent, pkg) if pkg else None
+    found = _persistence_module(root)
+    if found:
+        mod, pkg = found
+        return mod / "src/main/java" / Path(*pkg.split(".")), pkg
+    return None
+
+
+def fix_native_scalar_queries(root: Path, hibernate5: bool) -> tuple[list[str], list[str]]:
+    """Hibernate 5.6: xxx.createNativeQuery(sql, Long.class) -> NativeQueries.create(xxx, sql, Long.class) (OpenJPA's
+    result). Hibernate 6/7 do this themselves: the calls are turned back and the helper is removed."""
+    changes, todo = [], []
+    loc = _nq_helper_location(root)
+    helper_name = "NativeQueries"
+    if hibernate5:
+        edits = []
+        for p in java_sources(root):
+            t = read(p) or ""
+            if "createNativeQuery" not in t or p.name == helper_name + ".java":
+                continue
+            out, pos, n = [], 0, 0
+            for m in re.finditer(r"\.\s*createNativeQuery\s*\(", t):
+                if m.start() < pos:
+                    continue
+                parsed = _nq_call_args(t, m.end() - 1)
+                if not parsed or len(parsed[0]) != 2 or not _SCALAR_CLASS_RX.match(parsed[0][1]):
+                    continue
+                rs = _nq_receiver_start(t, m.start())
+                if rs is None or rs < pos:
+                    todo.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: createNativeQuery(sql, "
+                                f"{parsed[0][1].strip()}) - Hibernate 5.6 only takes entity classes there; use {helper_name}.create")
+                    continue
+                args, close = parsed
+                out.append(t[pos:rs] + f"{helper_name}.create({t[rs:m.start()].strip()}, {args[0].strip()}, {args[1].strip()})")
+                pos, n = close + 1, n + 1
+            if n:
+                edits.append((p, t, "".join(out) + t[pos:], n))
+        if not edits:
+            return changes, todo
+        if not loc:
+            todo.append("createNativeQuery(sql, <simple type>.class) is used, but no package for the generated helper was found")
+            return changes, todo
+        src_dir, pkg = loc
+        c_, t_ = write_generated(src_dir / f"{helper_name}.java", organize_imports(_NATIVE_QUERIES.format(pkg=pkg, marker=SEMANTICS_MARKER)),
+                                 root, "createNativeQuery(sql, Long.class) like OpenJPA on Hibernate 5.6")
+        changes += c_
+        todo += t_
+        for p, t, new, n in edits:
+            if not re.search(rf"^\s*package\s+{re.escape(pkg)}\s*;", new, re.M):
+                new = add_import(new, f"{pkg}.{helper_name}")
+            if write_if_changed(p, t, new):
+                changes.append(f"{rel(p, root)}: {n} createNativeQuery(sql, <simple type>.class) -> {helper_name}.create(...) "
+                               f"(Hibernate 5.6 takes only entity classes there; OpenJPA returned that type)")
+        return changes, todo
+    # Hibernate 6/7: back to the plain call
+    for p in java_sources(root):
+        t = read(p) or ""
+        if f"{helper_name}.create" not in t or p.name == helper_name + ".java":
+            continue
+        out, pos, n = [], 0, 0
+        for m in re.finditer(rf"\b{helper_name}\s*\.\s*create\s*\(", t):
+            parsed = _nq_call_args(t, m.end() - 1)
+            if not parsed or len(parsed[0]) != 3:
+                continue
+            args, close = parsed
+            out.append(t[pos:m.start()] + f"{args[0].strip()}.createNativeQuery({args[1].strip()}, {args[2].strip()})")
+            pos, n = close + 1, n + 1
+        if n:
+            new = "".join(out) + t[pos:]
+            new = re.sub(rf"^[ \t]*import\s+[\w.]+\.{helper_name}\s*;[ \t]*\n", "", new, flags=re.M)
+            if write_if_changed(p, t, new):
+                changes.append(f"{rel(p, root)}: {n} {helper_name}.create(...) -> createNativeQuery(sql, X.class) "
+                               f"(Hibernate 6/7 return the simple type themselves)")
+    for h in [p for p in java_sources(root, main_only=True) if p.name == helper_name + ".java"]:
+        body = read(h) or ""
+        used = any(re.search(rf"\b{helper_name}\b", read(q) or "") for q in java_sources(root) if q != h)
+        if not used and ("createNativeQuery(sql, Long.class)" in body or SEMANTICS_MARKER in body):
+            h.unlink()
+            changes.append(f"{rel(h, root)}: removed (not needed on Hibernate 6/7)")
+    return changes, todo
+
 
 
 def fix_openjpa_query_flush(root: Path) -> tuple[list[str], list[str]]:

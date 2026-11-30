@@ -348,6 +348,11 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   references are no longer lazy (more SQL when loading). The setting is kept by later runs; `exception` switches it off;
   as with OpenJPA's identity map, when the session already holds an object for that id (e.g. a `getReference(..., fakeId)`
   placeholder set earlier in the same transaction) that object is used instead of `null` (generated `OpenJpaLoadEventListener`);
+- `createNativeQuery(sql, Long.class)` (or `String`, `Integer`, `BigDecimal`, ...): OpenJPA returned that type and
+  converted the column (SMALLINT -> `Long`); Hibernate 5.6 only takes entity classes there ("Unknown entity:
+  java.lang.Long") and, without the class, returns the JDBC type (`Short`). On Hibernate 5.6 the calls go through a
+  generated `NativeQueries.create(em, sql, Long.class)` that converts like OpenJPA; the Boot 3 stage turns them back into
+  `createNativeQuery(sql, Long.class)` (Hibernate 6/7 do the same as OpenJPA) and removes the helper;
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;

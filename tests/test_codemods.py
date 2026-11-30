@@ -1246,6 +1246,48 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         pr.close()
 
 
+class NativeScalarQueryTest(unittest.TestCase):
+    SRC = """package a.svc;
+
+import java.util.List;
+
+class T {
+  List<?> a() {
+    return entityManager
+        .createNativeQuery(
+            \"\"\"
+            SELECT VBOID_I FROM T WHERE OID = %s, (x)
+            \"\"\".formatted(u.getId()),
+            Long.class)
+        .getResultList();
+  }
+  Object b() { return em.createNativeQuery("select * from X", Unternehmen.class); }
+  Object c() { return this.getEm().createNativeQuery("select a, (b) from X where y = ',)'", java.lang.String.class); }
+}
+"""
+
+    def test_hibernate56_and_back(self):
+        pr = Project({"src/main/java/a/model/E.java": "package a.model;\n@Entity\nclass E {}\n", "src/main/java/a/svc/T.java": self.SRC})
+        changes, _ = sm.fix_native_scalar_queries(pr.root, True)
+        s = pr["src/main/java/a/svc/T.java"]
+        self.assertIn("import a.model.hibernate.NativeQueries;", s)
+        self.assertIn('NativeQueries.create(entityManager, \"\"\"', s)
+        self.assertIn('.formatted(u.getId()), Long.class)\n        .getResultList();', s)
+        self.assertIn('em.createNativeQuery("select * from X", Unternehmen.class)', s)            # entity class: untouched
+        self.assertIn("NativeQueries.create(this.getEm(), \"select a, (b) from X where y = ',)'\", java.lang.String.class)", s)
+        self.assertIn("setResultTransformer", pr["src/main/java/a/model/hibernate/NativeQueries.java"])
+        self.assertEqual(sm.fix_native_scalar_queries(pr.root, True), ([], []))
+        changes, _ = sm.fix_native_scalar_queries(pr.root, False)                               # Boot 3: Hibernate 6/7
+        self.assertEqual(pr["src/main/java/a/svc/T.java"].replace("entityManager.createNativeQuery(", "entityManager\n        .createNativeQuery(\n            "), 
+                         pr["src/main/java/a/svc/T.java"].replace("entityManager.createNativeQuery(", "entityManager\n        .createNativeQuery(\n            "))
+        s = pr["src/main/java/a/svc/T.java"]
+        self.assertNotIn("NativeQueries", s)
+        self.assertIn('entityManager.createNativeQuery(\"\"\"', s)
+        self.assertIn("package a.svc;\n\nimport java.util.List;", s)
+        self.assertFalse(pr.exists("src/main/java/a/model/hibernate/NativeQueries.java"))
+        pr.close()
+
+
 class OrganizeImportsTest(unittest.TestCase):
     def test_qualified_names_become_imports(self):
         java = ("package a.b;\n\nimport java.util.List;\n\n/** see java.util.Map and org.x.Y */\npublic class C {\n"
