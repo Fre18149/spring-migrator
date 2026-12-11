@@ -313,6 +313,31 @@ already migrated branch: `python3 spring_migrate.py update . --db2-platform luw`
 
 ## OpenJPA -> Hibernate
 
+**Code first: Hibernate the way it is meant to be used** (`--openjpa-compat code`, the default). Code that only worked
+because of how OpenJPA behaves is rewritten the Hibernate way; Hibernate is not reconfigured to keep the old code alive.
+What cannot be rewritten safely is reported with file:line and the reason, and only for that the emulation below stays
+generated - each `update`/`catchup` run removes it again once the code no longer needs it.
+
+- *Early persist* - `persist()`, `save()`, `saveAndFlush()`, `saveAll()`, `saveAllAndFlush()` called before the entity is
+  filled (OpenJPA wrote the values it had at flush, Hibernate writes those of the call and rejects missing NOT NULL values).
+  The call is moved behind the code that fills the entity: setters and field assignments, also inside `if`/`else`, loops
+  and `try`; the "get an id early" form `if (x.getId() == null) repo.save(x);` moves as a whole; entities that reference
+  each other are wired first and persisted together; `saveAll(list)` waits for its elements. It stays where it is - and
+  is reported - when something in between needs the entity persisted: its id is read, it is handed to another method
+  (`befuelle(x)`), the session is flushed or another statement writes. Methods that persist and return an entity which
+  their caller fills afterwards are reported too. Collection changes after the call are fine (Hibernate writes
+  collections at flush). Once no early persist is left, `OpenJpaInsertStateListener` and
+  `hibernate.check_nullability=false` are removed.
+- *Bulk updates* - entities changed by JPQL or native `UPDATE ... SET` get `@DynamicUpdate` (OpenJPA wrote only changed
+  columns; Hibernate would overwrite the bulk-updated columns with the loaded values) - only these, not every entity.
+- *Entity class of a proxy* - `Hibernate.getClass(x)` on Hibernate 6/7 (`EntityClasses.of(x)` only while on 5.6, where
+  `Hibernate.getClass` is not generic); `createNativeQuery(sql, Long.class)` likewise only needs a helper on 5.6.
+
+Still generated, because no code change replaces them safely, and listed in the report: deleting without nulling NOT NULL
+references (no foreign keys in the database), `merge()` of managed entities only cascading, a persist cascade onto
+detached entities, objects already in the session winning for references to missing rows. `--openjpa-compat listeners`
+keeps the code unchanged and emulates OpenJPA as described below.
+
 **OpenJPA's `persist()` semantics on Hibernate** (on by default, `--no-openjpa-semantics` to opt out). OpenJPA writes a
 persisted entity with the values it has *at flush time*; Hibernate captures them in `persist()` (INSERT with those, then an
 UPDATE) and rejects missing `nullable = false` values right there. Code that persists early (e.g. to get the id) and fills

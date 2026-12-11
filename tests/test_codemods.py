@@ -1106,27 +1106,27 @@ class OpenJpaSemanticsTest(unittest.TestCase):
     def test_missing_references_null_option(self):
         pr = Project(dict(self.FILES))
         base = "core/src/main/java/at/x/core/model/hibernate/OpenJpaSemanticsIntegrator.java"
-        sm.fix_openjpa_semantics(pr.root, "2.7")
+        sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
         self.assertNotIn("ignoreNotFound", pr[base])                                   # default: Hibernate's behaviour
-        sm.fix_openjpa_semantics(pr.root, "2.7", "null")
+        sm.fix_openjpa_semantics(pr.root, "2.7", "null", compat="listeners")
         integrator = pr[base]
         self.assertIn("notFound += ignoreNotFound(entity.getPropertyIterator());", integrator)
         self.assertIn("private static int ignoreNotFound(Iterator<?> properties) {", integrator)
         self.assertIn("import java.util.Iterator;", integrator)
         self.assertNotIn("{{", integrator)
-        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))            # kept without the option
-        sm.fix_openjpa_semantics(pr.root, "3.5")                                         # Boot 3 stage keeps it, 6/7 API
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners"), ([], []))            # kept without the option
+        sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")                                         # Boot 3 stage keeps it, 6/7 API
         integrator = pr[base]
         self.assertIn("for (Join join : entity.getJoins()) {", integrator)
         self.assertIn("private static int ignoreNotFound(List<Property> properties) {", integrator)
         self.assertIn("import org.hibernate.mapping.Property;", integrator)
-        sm.fix_openjpa_semantics(pr.root, "3.5", "exception")
+        sm.fix_openjpa_semantics(pr.root, "3.5", "exception", compat="listeners")
         self.assertNotIn("ignoreNotFound", pr[base])
         pr.close()
 
     def test_generated_once_in_the_entity_module_and_switched_to_hibernate6(self):
         pr = Project(dict(self.FILES))
-        changes, todo = sm.fix_openjpa_semantics(pr.root, "2.7")
+        changes, todo = sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
         base = "core/src/main/java/at/x/core/model/hibernate/"
         listener, integrator = pr[base + "OpenJpaInsertStateListener.java"], pr[base + "OpenJpaSemanticsIntegrator.java"]
         self.assertIn("package at.x.core.model.hibernate;", listener)
@@ -1137,8 +1137,8 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertEqual(svc.split(), ["com.other.ExistingIntegrator", "at.x.core.model.hibernate.OpenJpaSemanticsIntegrator"])
         self.assertIn("hibernate.check_nullability=false", pr["core/src/main/resources/hibernate.properties"])
         self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
-        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7"), ([], []))           # idempotent
-        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5")                            # Boot 3 stage: Hibernate 6/7 variant
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners"), ([], []))           # idempotent
+        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")                            # Boot 3 stage: Hibernate 6/7 variant
         self.assertEqual(len(changes), 5)                                  # insert, merge, persist, load listener, integrator
         load = pr[base + "OpenJpaLoadEventListener.java"]
         self.assertIn("loadType == LoadEventListener.INTERNAL_LOAD_NULLABLE", load)
@@ -1170,28 +1170,28 @@ class OpenJpaSemanticsTest(unittest.TestCase):
     def test_proxy_validation_resolver_only_with_bean_validation(self):
         files = dict(self.FILES)
         pr = Project(dict(files))
-        sm.fix_openjpa_semantics(pr.root, "2.7")
+        sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
         self.assertFalse(pr.exists("core/src/main/resources/META-INF/validation.xml"))      # no Bean Validation in the project
         pr.close()
         files["core/src/main/java/at/x/core/model/Firma.java"] = ("package at.x.core.model;\nimport javax.validation.constraints.NotNull;\n"
                                                                  "@Entity\npublic class Firma { @NotNull String name; }\n")
         pr = Project(files)
-        sm.fix_openjpa_semantics(pr.root, "2.7")
+        sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
         r = pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"]
         self.assertIn("import javax.validation.TraversableResolver;", r)
         self.assertIn("if (traversableObject instanceof HibernateProxy) {\n            return false;", r)
         vx = pr["core/src/main/resources/META-INF/validation.xml"]
         self.assertIn("<traversable-resolver>at.x.core.model.hibernate.HibernateProxyAwareTraversableResolver</traversable-resolver>", vx)
         self.assertIn('version="2.0"', vx)
-        sm.fix_openjpa_semantics(pr.root, "3.5")                                             # Boot 3: jakarta
+        sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")                                             # Boot 3: jakarta
         self.assertIn("import jakarta.validation.TraversableResolver;", pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"])
-        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5")[0], [])
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")[0], [])
         # generated classes that moved to another package: registrations follow
         vx = pr.root / "core/src/main/resources/META-INF/validation.xml"
         vx.write_text(pr["core/src/main/resources/META-INF/validation.xml"].replace("at.x.core.model.hibernate.", "old.pkg."), encoding="utf-8")
         svc = pr.root / "core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"
         svc.write_text("com.other.ExistingIntegrator\nold.pkg.OpenJpaSemanticsIntegrator\n", encoding="utf-8")
-        sm.fix_openjpa_semantics(pr.root, "3.5")
+        sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")
         self.assertIn("<traversable-resolver>at.x.core.model.hibernate.HibernateProxyAwareTraversableResolver<", pr["core/src/main/resources/META-INF/validation.xml"])
         self.assertEqual(svc.read_text().split(), ["com.other.ExistingIntegrator", "at.x.core.model.hibernate.OpenJpaSemanticsIntegrator"])
         pr.close()
@@ -1210,7 +1210,7 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         files["web/src/main/resources/application.properties"] = "spring.jpa.properties.hibernate.check_nullability=true\n"
         pr = Project(files)
         self.assertTrue(sm.migrated_from_openjpa(pr.root))                      # by the class names, no marker needed
-        changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5")
+        changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")
         integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
         self.assertIn("setDynamicUpdate(true)", integrator)
         self.assertNotIn(sm.SEMANTICS_MARKER, integrator)                         # removed on purpose: stays out
@@ -1228,7 +1228,7 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         reformatted = reformatted.replace("import " + imports[0] + ";\n", "") + ""
         reformatted = reformatted.replace("import " + imports[1] + ";\n", "import " + imports[1] + ";\nimport " + imports[0] + ";\n")
         (pr.root / (base + "OpenJpaSemanticsIntegrator.java")).write_text(reformatted)
-        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5"), ([], [t for t in todo if "regenerated" not in t]))
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners"), ([], [t for t in todo if "regenerated" not in t]))
         self.assertEqual(pr[base + "OpenJpaSemanticsIntegrator.java"], reformatted)
         pr.close()
 
@@ -1243,6 +1243,109 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         pr.close()
         pr = Project({"src/main/java/a/A.java": "package a;\nclass A {}\n"})
         self.assertFalse(sm.migrated_from_openjpa(pr.root))
+        pr.close()
+
+
+class EarlyPersistTest(unittest.TestCase):
+    SRC = """package a.svc;
+
+class S {
+    void simple() {
+        Firma f = new Firma();
+        firmaRepository.save(f);
+        f.setName("x");   // fill
+        f.setNr(1);
+        log.info("done");
+    }
+    void guarded(Quelle q) {
+        if (q.getId() == null) {
+            quelleRepository.saveAndFlush(q);
+        }
+        q.setTyp("FB");
+    }
+    void idRead() {
+        Firma f = new Firma();
+        em.persist(f);
+        Long id = f.getId();
+        f.setName("y");
+    }
+    void viaMethod() {
+        Firma f = new Firma();
+        em.persist(f);
+        befuelle(f);
+    }
+    void wired() {
+        Un u = new Un();
+        Vz v = new Vz();
+        unRepository.save(u);
+        v.setUnternehmen(u);
+        vzRepository.save(v);
+        u.setVollzug(v);
+    }
+    void collectionsOnly() {
+        Un u = new Un();
+        u.setName("n");
+        em.persist(u);
+        u.getKinder().add(k);
+    }
+    void all() {
+        Firma a = new Firma();
+        List<Firma> list = List.of(a);
+        firmaRepository.saveAllAndFlush(list);
+        a.setName("a");
+    }
+    void notJpa(Set<String> names) {
+        cache.save(names);
+        names.add("x");
+    }
+}
+"""
+
+    def test_moved_behind_the_filling_code(self):
+        pr = Project({"src/main/java/a/svc/S.java": self.SRC})
+        changes, todo = sm.fix_early_persists(pr.root)
+        s = pr["src/main/java/a/svc/S.java"]
+        self.assertIn('f.setName("x");   // fill\n        f.setNr(1);\n        firmaRepository.save(f);\n        log.info', s)
+        self.assertIn('q.setTyp("FB");\n        if (q.getId() == null) {', s)                      # 'id early' guard moves as a whole
+        self.assertIn("em.persist(f);\n        Long id = f.getId();", s)                           # id read in between: kept
+        self.assertIn("v.setUnternehmen(u);\n        u.setVollzug(v);\n        unRepository.save(u);\n        vzRepository.save(v);", s)
+        self.assertIn('u.setName("n");\n        em.persist(u);\n        u.getKinder().add(k);', s)  # collections: not an early persist
+        self.assertIn('a.setName("a");\n        firmaRepository.saveAllAndFlush(list);', s)
+        self.assertIn("cache.save(names);", s)
+        self.assertEqual(len(changes), 4)
+        self.assertTrue(any("S.java:19: early persist(f)" in x and "getId() is read" in x for x in todo))
+        self.assertTrue(any("passed to befuelle()" in x for x in todo))
+        self.assertEqual(sm.fix_early_persists(pr.root)[0], [])
+        pr.close()
+
+    def test_code_mode_drops_the_emulation_once_no_early_persist_is_left(self):
+        files = dict(OpenJpaSemanticsTest.FILES)
+        files["core/src/main/java/at/x/core/model/Firma.java"] = ("package at.x.core.model;\n\n@Entity\n@Table(name = \"T_FIRMA\")\n"
+                                                                 "public class Firma {\n  @Id Long id;\n}\n")
+        files["web/src/main/java/at/x/web/S.java"] = ("package at.x.web;\nclass S {\n  void a() {\n    Firma f = new Firma();\n"
+                                                     "    em.persist(f);\n    befuelle(f);\n  }\n  void b() {\n"
+                                                     "    em.createNativeQuery(\"update T_FIRMA set X = 1\").executeUpdate();\n  }\n}\n")
+        pr = Project(files)
+        base = "core/src/main/java/at/x/core/model/hibernate/"
+        changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
+        self.assertTrue(pr.exists(base + "OpenJpaInsertStateListener.java"))       # early persist left: emulation stays
+        self.assertTrue(any("could not be rewritten automatically" in x for x in todo))
+        self.assertIn("hibernate.check_nullability=false", pr["core/src/main/resources/hibernate.properties"])
+        self.assertNotIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        self.assertIn("@DynamicUpdate\n@Entity", pr["core/src/main/java/at/x/core/model/Firma.java"])   # native update on T_FIRMA
+        (pr.root / "web/src/main/java/at/x/web/S.java").write_text(pr["web/src/main/java/at/x/web/S.java"].replace(
+            "em.persist(f);\n    befuelle(f);", "befuelle(f);\n    em.persist(f);"))
+        changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
+        self.assertFalse(pr.exists(base + "OpenJpaInsertStateListener.java"))
+        self.assertTrue(pr.exists(base + "OpenJpaDeleteReferencesListener.java"))
+        integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
+        self.assertNotIn("setCheckNullability", integrator)
+        self.assertNotIn("EventType.PRE_INSERT, listener", integrator)
+        self.assertFalse(pr.exists("core/src/main/resources/hibernate.properties"))
+        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5", compat="code"), ([], []))
+        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")      # back to the emulation
+        self.assertTrue(pr.exists(base + "OpenJpaInsertStateListener.java"))
+        self.assertIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
         pr.close()
 
 
