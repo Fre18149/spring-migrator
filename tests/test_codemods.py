@@ -1445,6 +1445,93 @@ public class S {
         pr.close()
 
 
+class OpenJpaLeftoversTest(unittest.TestCase):
+    FILES = {
+        "src/main/java/a/model/TypS.java": """package a.model;
+
+import javax.persistence.*;
+
+@Entity
+public class TypS {
+    @Id private Short ordId;
+    @OneToMany(mappedBy = "t")
+    private List<Kind> kinder;
+    @OneToMany(mappedBy = "t")
+    @OrderBy("nr")
+    private List<Kind> sortiert;
+    public final List<Kind> getKinder() { return kinder; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (o == null || getClass() != o.getClass()) return false;
+        return ordId.equals(((TypS) o).ordId) && other.getClass() != null;
+    }
+}
+""",
+        "src/main/java/a/svc/S.java": """package a.svc;
+
+class S {
+    void a(EntityManager em, Long id) {
+        TypS t = em.find(TypS.class, 10000L);
+        TypS u = em.find(TypS.class, id);
+        Kind k = t.getKinder().get(0);
+        Kind l = t.getSortiert().get(0);
+        if (JpaUtil.isHibernateJpaProvider(em)) {
+            em.flush();
+        } else {
+            ((OpenJPAEntityManager) em).evictAll();
+        }
+        if (!JpaUtil.isHibernateJpaProvider(em)) {
+            unschedule(x);
+        }
+    }
+    <T> List<T> sortiere(List<T> list) {
+        Set<T> set = new TreeSet<>(cmp);
+        set.addAll(list);
+        return new ArrayList<>(set);
+    }
+}
+""",
+        "src/test/java/a/svc/STest.java": """package a.svc;
+class STest {
+    void testMultipleResults() { assertThat(m).contains("but expected unique result"); }
+    void testNix() { assertThat(m).contains("selected no result, but expected unique result"); }
+    void testUnklar() { assertThat(m).contains("but expected unique result"); }
+}
+""",
+        "src/main/resources/application.properties": "logging.level.openjpa.Runtime=error\n"
+            "jpaPropertyMap.additional={hibernate.dialect=x|\\\n  hibernate.check_nullability=false\\\n"
+            "  hibernate.ddl-auto=none|\\\n  org.hibernate.flushMode=COMMIT}\n",
+    }
+
+    def test_rewritten_the_hibernate_way(self):
+        pr = Project(dict(self.FILES))
+        changes, todo = sm.fix_openjpa_code_leftovers(pr.root)
+        e = pr["src/main/java/a/model/TypS.java"]
+        self.assertIn("Hibernate.getClass(this) != Hibernate.getClass(o)", e)
+        self.assertIn("other.getClass() != null", e)                                 # other objects: untouched
+        self.assertIn("import org.hibernate.Hibernate;", e)
+        self.assertIn("public final List<Kind> getKinder()", e)                     # final is only reported
+        self.assertTrue(any("has final methods" in x for x in todo))
+        self.assertIn("    @OrderBy\n    @OneToMany(mappedBy = \"t\")\n    private List<Kind> kinder;", e)
+        self.assertEqual(e.count("@OrderBy"), 2)
+        s = pr["src/main/java/a/svc/S.java"]
+        self.assertIn("em.find(TypS.class, (short) 10000)", s)
+        self.assertTrue(any("find(TypS.class, id)" in x and "shortValue()" in x for x in todo))
+        self.assertIn("Kind l = t.getSortiert().get(0);\n        em.flush();\n    }", s)       # both provider branches resolved
+        self.assertNotIn("isHibernateJpaProvider", s)
+        self.assertTrue(any("new TreeSet<>(cmp)" in x for x in todo))
+        tt = pr["src/test/java/a/svc/STest.java"]
+        self.assertIn('testMultipleResults() { assertThat(m).contains("did not return a unique result")', tt)
+        self.assertIn('testNix() { assertThat(m).contains("found for query")', tt)
+        self.assertIn('testUnklar() { assertThat(m).contains("but expected unique result")', tt)
+        cfg = pr["src/main/resources/application.properties"]
+        self.assertNotIn("openjpa", cfg)
+        self.assertIn("hibernate.check_nullability=false|\\\n", cfg)
+        self.assertEqual(sm.fix_openjpa_code_leftovers(pr.root)[0], [])
+        pr.close()
+
+
 class NativeScalarQueryTest(unittest.TestCase):
     SRC = """package a.svc;
 

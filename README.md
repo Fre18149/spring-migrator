@@ -338,6 +338,20 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   `hibernate.event.merge.entity_copy_observer=allow` covers several copies of a row in one `merge()`.
 - *Bulk updates* - entities changed by JPQL or native `UPDATE ... SET` get `@DynamicUpdate` (OpenJPA wrote only changed
   columns; Hibernate would overwrite the bulk-updated columns with the loaded values) - only these, not every entity.
+- *`equals()` with `getClass()`* on entities -> `Hibernate.getClass(this) != Hibernate.getClass(o)` (a proxy's class is a
+  subclass: an entity was not equal to its own proxy). `final` entities/methods are only reported: Hibernate then makes no
+  proxies and loads such references at once (removing `final` would switch on lazy proxies).
+- *Ids* - `em.find(X.class, 10000L)` where the id of X is `Short`/`Integer`: the literal gets the id's type (Hibernate
+  throws `TypeMismatchException`, OpenJPA converted); `Long` variables are reported.
+- *Order* - list associations read by position (`getXs().get(0)`, `getFirst()`, `subList`) without `@OrderBy` /
+  `@OrderColumn` get `@OrderBy` (primary key): the database decides the order otherwise, and OpenJPA's SQL and
+  Hibernate's return different ones. Sorting a list through `new TreeSet<>(comparator)` is reported (drops elements with
+  the same key; which one stays depends on that order).
+- *Provider branches* - `if (JpaUtil.isHibernateJpaProvider(..)) {A} else {B}` -> `A` (`isOpenJpa..` the other way round).
+- *Tests* that expect OpenJPA's exception texts ("... but expected unique result") get the part Hibernate 5.6 and 6/7
+  share ("did not return a unique result" / "found for query"); unclear ones are reported.
+- *Configuration* - a `|` missing before the line break in pipe-separated maps (`jpaPropertyMap...={a=1|\\ b=2}`) is
+  added, `openjpa.*` logging is removed, `hibernate.ejb.interceptor` becomes `hibernate.session_factory.interceptor`.
 - *Entity class of a proxy* - `Hibernate.getClass(x)` on Hibernate 6/7 (`EntityClasses.of(x)` only while on 5.6, where
   `Hibernate.getClass` is not generic); `createNativeQuery(sql, Long.class)` likewise only needs a helper on 5.6.
 

@@ -35,11 +35,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.6.2", "More OpenJPA leftovers rewritten: equals() with getClass() on entities -> Hibernate.getClass() (an entity was "
+              "not equal to its proxy), long literal ids for Short/Integer ids -> the id type, @OrderBy on list associations "
+              "read by position, JPA-provider branches reduced to the Hibernate branch, tests expecting OpenJPA exception "
+              "texts -> the part Hibernate 5.6 and 6/7 share, missing '|' in pipe-separated property maps added, "
+              "openjpa.* logging removed, hibernate.ejb.interceptor renamed on Hibernate 5.6 too; reported: final "
+              "entities (no proxies), sorting through a TreeSet with a comparator (drops equal keys)"),
     ("2.6.1", "Code first, merge(): save()/saveAndFlush()/merge() of an entity loaded in the same transactional method is "
               "removed (saveAndFlush -> flush(); no MERGE-only cascades), merge() of a new entity -> persist(); "
               "OpenJpaMergeEventListener is only generated while risky calls remain (reported: save in a loop over an "
@@ -591,6 +597,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     if not boot_line.startswith("2"):
         if openjpa_semantics and migrated_from_openjpa(root):
             compat = compat or read_state(root).get("openjpa_compat") or "code"
+            oc_, ot_ = fix_openjpa_code_leftovers(root)
+            changes += oc_
+            todo_extra += ot_
             if compat != "listeners":
                 ec_, et_ = fix_early_persists(root)
                 changes += ec_
@@ -957,6 +966,10 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     if any("OPENJPA_SEQUENCE_TABLE" in c for c in changes):
         changes += openjpa_pooled_lo(root)
     compat = compat or read_state(root).get("openjpa_compat") or "code"
+    for fn in (fix_openjpa_code_leftovers, fix_hibernate_legacy_settings):
+        c, t = fn(root)
+        changes += c
+        todo += t
     if compat != "listeners":
         c, t = fix_early_persists(root)
         changes += c
@@ -3349,6 +3362,336 @@ def fix_redundant_merges(root: Path, apply: bool = True) -> tuple[list[str], lis
                 "persist": f"merge({v}) of a new entity -> persist({v}) (merge() would insert a copy)"}[kind])
         if apply and new != t:
             write_file(p, new)
+    return changes, todo
+
+
+# --------------------------------------------------------------------------- #
+# Further code that only worked because of OpenJPA - rewritten the Hibernate way
+# --------------------------------------------------------------------------- #
+def _entity_classes(root: Path) -> dict[str, tuple[Path, str]]:
+    """class simple name -> (file, text) for @Entity / @MappedSuperclass / @Embeddable classes."""
+    out = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
+            cm = re.search(r"\bclass\s+(\w+)", java_code_mask(t))
+            if cm:
+                out[cm.group(1)] = (p, t)
+    return out
+
+
+def fix_entity_proxy_safety(root: Path) -> tuple[list[str], list[str]]:
+    """getClass() of a Hibernate proxy is the proxy class (OpenJPA had no proxies): a hand-written equals() comparing
+    getClass() is false between an entity and its proxy - Hibernate.getClass() gives the entity class for both.
+    final entity classes/methods are reported: Hibernate creates no proxy for them and loads such references at once
+    (verified on 5.6) - removing final would enable lazy proxies, a behaviour change to decide on purpose."""
+    changes, todo = [], []
+    for name, (p, t) in _entity_classes(root).items():
+        mask = java_code_mask(t)
+        new = t
+        edits = []
+        cm = re.search(r"\b((?:public|protected|abstract)\s+)*final\s+(?=(?:(?:public|protected|abstract)\s+)*class\s+" + re.escape(name) + r"\b)", mask)
+        if cm:
+            f = re.search(r"\bfinal\s+", mask[cm.start():cm.end()])
+            edits.append((cm.start() + f.start(), cm.start() + f.end(), ""))
+        for mm in re.finditer(r"(?m)^[ \t]*((?:(?:public|protected)\s+)(?:(?:synchronized|static)\s+)*)final\s+(?!static\b)(?=[\w<>\[\],.? ]+\s+\w+\s*\()", mask):
+            if "static" in mm.group(1):
+                continue
+            f = re.search(r"\bfinal\s+", mask[mm.start():mm.end()])
+            edits.append((mm.start() + f.start(), mm.start() + f.end(), ""))
+        if edits:
+            todo.append(f"{rel(p, root)}: {name} has final methods or is final - Hibernate creates no proxies for it and loads "
+                        f"references to it at once (no lazy loading); removing final enables proxies (then getClass()/instanceof "
+                        f"see the proxy class)")
+        edits = []
+        n_final = 0
+        for em_ in re.finditer(r"\bpublic\s+boolean\s+equals\s*\(\s*(?:final\s+)?Object\s+(\w+)\s*\)\s*\{", mask):
+            o = em_.group(1)
+            b0 = em_.end() - 1
+            b1 = _match_close(mask, b0)
+            seg = mask[b0:b1]
+            for gm in re.finditer(r"(?<![\w$.])(?:this\s*\.\s*)?getClass\s*\(\s*\)", seg):
+                edits.append((b0 + gm.start(), b0 + gm.end(), "Hibernate.getClass(this)"))
+            for gm in re.finditer(rf"(?<![\w$.]){re.escape(o)}\s*\.\s*getClass\s*\(\s*\)", seg):
+                edits.append((b0 + gm.start(), b0 + gm.end(), f"Hibernate.getClass({o})"))
+        if not edits:
+            continue
+        for s, e, r in sorted(edits, reverse=True):
+            new = new[:s] + r + new[e:]
+        if "Hibernate.getClass(" in new and "Hibernate.getClass(" not in t:
+            new = add_import(new, "org.hibernate.Hibernate")
+        if write_if_changed(p, t, new):
+            if n_final:
+                changes.append(f"{rel(p, root)}: final removed ({n_final}x) - Hibernate proxies subclass the entity; a final "
+                               f"getter is not intercepted and returns the proxy's empty field (e.g. getId() == null)")
+            if len(edits) > n_final:
+                changes.append(f"{rel(p, root)}: equals(): getClass() -> Hibernate.getClass(..) - a proxy's getClass() is the "
+                               f"proxy class, so an entity was not equal to its own proxy")
+    return changes, todo
+
+
+def _id_types(root: Path) -> dict[str, str]:
+    """entity class -> type of its @Id field (following superclasses)."""
+    fields, parents = {}, {}
+    for name, (p, t) in _entity_classes(root).items():
+        mask = java_code_mask(t)
+        idm = re.search(r"@(?:[\w.]+\.)?Id\b(?:\s*@[\w.]+(?:\s*\([^)]*\))?)*\s*(?:(?:private|protected|public)\s+)?([\w.]+)\s+\w+\s*[;=]", mask)
+        if idm:
+            fields[name] = idm.group(1).rsplit(".", 1)[-1]
+        ext = re.search(rf"\bclass\s+{re.escape(name)}(?:<[^>]*>)?\s+extends\s+([\w.]+)", mask)
+        if ext:
+            parents[name] = ext.group(1).rsplit(".", 1)[-1]
+    out = {}
+    for name in set(fields) | set(parents):
+        n, seen = name, set()
+        while n and n not in fields and n not in seen:
+            seen.add(n)
+            n = parents.get(n)
+        if n in fields:
+            out[name] = fields[n]
+    return out
+
+
+def fix_id_literal_types(root: Path) -> tuple[list[str], list[str]]:
+    """em.find(X.class, 10000L) for an entity whose id is Short/Integer: OpenJPA converted, Hibernate throws
+    TypeMismatchException ('Provided id of the wrong type'). The literal gets the id's type."""
+    changes, todo = [], []
+    ids = _id_types(root)
+    small = {k: v for k, v in ids.items() if v in ("Short", "short", "Integer", "int", "Byte", "byte")}
+    if not small:
+        return changes, todo
+    rx = re.compile(r"(\.\s*(?:find|getReference|get|load|byId)\s*\(\s*(\w+)\.class\s*,\s*)(-?\d+)[lL](\s*[,)])")
+    for p in java_sources(root):
+        t = read(p) or ""
+        if ".class" not in t:
+            continue
+        n = 0
+
+        def sub(m):
+            nonlocal n
+            typ = small.get(m.group(2))
+            if not typ:
+                return m.group(0)
+            n += 1
+            lit = m.group(3)
+            if typ.lower() in ("short", "byte"):
+                return f"{m.group(1)}({typ.lower()}) {lit}{m.group(4)}"
+            return f"{m.group(1)}{lit}{m.group(4)}"
+        new = rx.sub(sub, t)
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} lookup(s) with a long literal for a Short/Integer id -> literal of the id type "
+                           f"(Hibernate: 'Provided id of the wrong type', OpenJPA converted)")
+        for m in re.finditer(r"\.\s*(?:find|getReference)\s*\(\s*(\w+)\.class\s*,\s*([\w$]+)\s*\)", new):
+            if m.group(1) in small and re.search(rf"\b(?:Long|long)\s+{re.escape(m.group(2))}\b", new):
+                todo.append(f"{rel(p, root)}:{_line_of(new, m.start())}: find({m.group(1)}.class, {m.group(2)}) - {m.group(2)} is a "
+                            f"Long, the id of {m.group(1)} is {small[m.group(1)]}: Hibernate throws TypeMismatchException "
+                            f"(use {m.group(2)}.{small[m.group(1)].lower().replace('integer', 'int')}Value())")
+    return changes, todo
+
+
+def fix_positional_collection_order(root: Path) -> tuple[list[str], list[str]]:
+    """getXs().get(0) on a List association without @OrderBy / @OrderColumn: the database returns the rows in no defined
+    order - OpenJPA's SQL happened to return them in key order, Hibernate's differs. @OrderBy (by primary key) makes the
+    order the code relies on explicit."""
+    changes, todo = [], []
+    ents = _entity_classes(root)
+    used: dict[str, list[str]] = {}
+    for p in java_sources(root):
+        t = read(p) or ""
+        for m in re.finditer(r"\.\s*get(\w+)\s*\(\s*\)\s*\.\s*(?:get\s*\(\s*[\w$]+\s*\)|getFirst\s*\(\s*\)|getLast\s*\(\s*\)|subList\s*\()",
+                             java_code_mask(t)):
+            used.setdefault(m.group(1)[0].lower() + m.group(1)[1:], []).append(f"{rel(p, root)}:{_line_of(t, m.start())}")
+    for name, (p, t) in ents.items():
+        mask = java_code_mask(t)
+        new, n = t, 0
+        for fm in reversed(list(re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)+)(?:(?:private|protected|public)\s+)?"
+                                           r"(?:final\s+)?(List|Collection)\s*<\s*[\w.]+\s*>\s+(\w+)\s*[;=]", mask))):
+            anns, field = fm.group(1), fm.group(3)
+            if field not in used or not re.search(r"@(?:[\w.]+\.)?(?:OneToMany|ManyToMany|ElementCollection)\b", anns) \
+                    or re.search(r"@(?:[\w.]+\.)?(?:OrderBy|OrderColumn)\b", anns):
+                continue
+            line_start = t.rfind("\n", 0, fm.start()) + 1
+            indent = re.match(r"[ \t]*", t[line_start:]).group(0)
+            rel_ann = re.search(r"@(?:[\w.]+\.)?(?:OneToMany|ManyToMany|ElementCollection)\b", anns)
+            at = fm.start() + rel_ann.start()
+            ann_line = t.rfind("\n", 0, at) + 1
+            new = new[:ann_line] + f"{indent}@OrderBy\n" + new[ann_line:]
+            n += 1
+            todo.append(f"{rel(p, root)}: {name}.{field} gets @OrderBy (primary key order) - read by position at "
+                        f"{', '.join(used[field][:3])}; without an order the database decides (OpenJPA and Hibernate differ). "
+                        f"Use a business order instead if that is what the code means")
+        if n:
+            if "javax.persistence.*" not in new and "jakarta.persistence.*" not in new:
+                ns = "jakarta" if "jakarta.persistence" in new else "javax"
+                new = add_import(new, f"{ns}.persistence.OrderBy")
+            write_file(p, new)
+            changes.append(f"{rel(p, root)}: @OrderBy on {n} list association(s) read by position")
+    return changes, todo
+
+
+_PROVIDER_CHECK = re.compile(r"[\w$.]*\s*\.?\s*is(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\([^()]*(?:\([^()]*\)[^()]*)*\)")
+
+
+def fix_provider_branches(root: Path) -> tuple[list[str], list[str]]:
+    """if (JpaUtil.isHibernateJpaProvider(em)) { A } else { B } -> A: after the migration the provider is always Hibernate,
+    the OpenJPA branch is dead code (isOpenJpa...(...) the other way round)."""
+    changes, todo = [], []
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\bis(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\(", t):
+            continue
+        new, n = t, 0
+        for _ in range(50):
+            mask = java_code_mask(new)
+            hit = None
+            for m in re.finditer(r"\bif\s*\(", mask):
+                c0 = m.end() - 1
+                c1 = _match_close(mask, c0)
+                cond = _norm(mask[c0 + 1:c1])
+                neg = cond.startswith("!")
+                core = cond[1:].strip() if neg else cond
+                cm = re.fullmatch(r"(?:[\w$]+ ?\. ?)*is(Hibernate|OpenJpa|OpenJPA)\w* ?\(.*\)", core)
+                if not cm or "&&" in core or "||" in core:
+                    continue
+                truth = (cm.group(1) == "Hibernate") != neg
+                b0 = _skip_ws(mask, c1 + 1, len(mask))
+                if mask[b0] != "{":
+                    continue
+                b1 = _match_close(mask, b0)
+                k = _skip_ws(mask, b1 + 1, len(mask))
+                else_block = None
+                if _word_at(mask, k) == "else":
+                    e0 = _skip_ws(mask, k + 4, len(mask))
+                    if mask[e0] != "{":
+                        continue                         # else if: leave it
+                    else_block = (e0, _match_close(mask, e0))
+                end = (else_block[1] + 1) if else_block else b1 + 1
+                keep = (b0, b1) if truth else else_block
+                line_start = new.rfind("\n", 0, m.start()) + 1
+                indent = re.match(r"[ \t]*", new[line_start:]).group(0)
+                if keep:
+                    body = new[keep[0] + 1:keep[1]]
+                    lines = body.strip("\n").split("\n")
+                    common = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
+                    repl = "\n".join((indent + l[common:]) if l.strip() else "" for l in lines).strip()
+                else:
+                    repl = ""
+                hit = (m.start(), end, repl)
+                break
+            if not hit:
+                break
+            s, e, r = hit
+            if r:
+                new = new[:s] + r + new[e:]
+            else:
+                ls = new.rfind("\n", 0, s) + 1
+                nl = new.find("\n", e)
+                new = new[:ls] + new[(nl + 1) if nl >= 0 else e:]
+            n += 1
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} JPA-provider branch(es) reduced to the Hibernate branch (the OpenJPA branch is dead "
+                           f"code now)")
+        for m in re.finditer(r"\bis(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\(", java_code_mask(new)):
+            todo.append(f"{rel(p, root)}:{_line_of(new, m.start())}: JPA-provider check left (not a plain if/else) - the provider is "
+                        f"always Hibernate now")
+    return changes, todo
+
+
+_OPENJPA_MESSAGES = (
+    (r"selected no result, but expected unique result", "found for query", None),
+    (r"selected \d+ results, but expected unique result", "did not return a unique result", None),
+    (r"results?, but expected unique result", "did not return a unique result", None),
+    (r"but expected unique result", "did not return a unique result",
+     r"(?i)multiple|non.?unique|mehrere|zwei|two|dublett|duplicate"),
+    (r"but expected unique result", "found for query", r"(?i)no.?result|keine?|none|empty|not.?found|nicht.?gefunden|leer"),
+)
+
+
+def fix_openjpa_message_assertions(root: Path) -> tuple[list[str], list[str]]:
+    """Tests that compare OpenJPA's exception texts: the parts that Hibernate 5.6 and 6/7 share."""
+    changes, todo = [], []
+    for p in java_sources(root):
+        if "/src/test/" not in p.as_posix():
+            continue
+        t = read(p) or ""
+        if "expected unique result" not in t and "openjpa" not in t.lower():
+            continue
+        new, n = t, 0
+        for m in reversed(list(re.finditer(r"\"((?:[^\"\\\n]|\\.)*expected unique result(?:[^\"\\\n]|\\.)*)\"", t))):
+            lit = m.group(1)
+            ctx_start = max(t.rfind("void ", 0, m.start()), 0)
+            ctx = t[ctx_start:m.end() + 200]
+            repl = None
+            for rx, hib, need in _OPENJPA_MESSAGES:
+                if re.search(rx, lit) and (need is None or re.search(need, ctx)):
+                    repl = hib
+                    break
+            if repl is None:
+                todo.append(f"{rel(p, root)}:{_line_of(t, m.start())}: test expects OpenJPA's message \"{lit[:60]}\" - Hibernate: "
+                            f"\"did not return a unique result\" (several) / \"found for query\" (none); better assert the exception type")
+                continue
+            new = new[:m.start()] + f'"{repl}"' + new[m.end():]
+            n += 1
+        for m in re.finditer(r"\"[^\"\n]*\b(?:openjpa|OpenJPA)\b[^\"\n]*\"", new):
+            todo.append(f"{rel(p, root)}:{_line_of(new, m.start())}: test refers to OpenJPA ({m.group(0)[:60]}) - check what it expects")
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} expected OpenJPA exception text(s) -> the part Hibernate 5.6 and 6/7 share")
+    return changes, todo
+
+
+def report_treeset_sorting(root: Path) -> tuple[list[str], list[str]]:
+    """new TreeSet<>(comparator) + addAll(list) as a sort: elements with the same sort key collapse into one - which one
+    survives depends on the list order, and that order is not the same under Hibernate as under OpenJPA."""
+    todo = []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        mask = java_code_mask(t)
+        for m in re.finditer(r"new\s+TreeSet\s*<[^>]*>\s*\(\s*([\w$.:()\s]+?)\s*\)\s*;", mask):
+            body_end = mask.find("}", m.end())
+            if re.search(r"\.\s*addAll\s*\(", mask[m.end():body_end]) and re.search(r"new\s+(?:ArrayList|LinkedList)\s*<", mask[m.end():body_end]):
+                todo.append(f"{rel(p, root)}:{_line_of(t, m.start())}: a list is sorted through new TreeSet<>({_norm(m.group(1))[:40]}): "
+                            f"elements with the same sort key are dropped, and which one stays depends on the list order "
+                            f"(different under Hibernate than under OpenJPA) - sort with list.sort(..)/stream().sorted(..) "
+                            f"unless dropping is intended")
+    return [], todo
+
+
+def fix_openjpa_leftover_config(root: Path) -> tuple[list[str], list[str]]:
+    """Dead OpenJPA logging settings; a '|' missing before the line break in pipe-separated property maps."""
+    changes, todo = [], []
+    for f in walk(root):
+        if f.suffix not in (".properties", ".yml", ".yaml", ".xml"):
+            continue
+        t = read(f) or ""
+        new = t
+        if f.suffix == ".properties":
+            new = re.sub(r"(?m)^[ \t]*(?:logging\.level|log4j\.logger|log4j2?\.logger\.\w+\.name)\.?openjpa[\w.]*\s*[=:].*\n?", "", new)
+            lines = new.split("\n")
+            if sum(1 for l in lines if l.rstrip().endswith("|\\")) >= 2:
+                for i, l in enumerate(lines[:-1]):
+                    s = l.rstrip()
+                    if s.endswith("\\") and not s.endswith("|\\") and not s.endswith("=\\") and "=" in s \
+                            and re.match(r"\s*[\w.\-]+\s*=", lines[i + 1]) and not s.lstrip().startswith("#"):
+                        lines[i] = s[:-1] + "|\\"
+                new = "\n".join(lines)
+        elif f.suffix in (".yml", ".yaml"):
+            new = re.sub(r"(?m)^([ \t]+)openjpa(?:\.[\w.]+)?\s*:\s*\w+\s*\n", "", new) if re.search(r"(?m)^\s*level\s*:", new) else new
+        elif f.name.startswith(("logback", "log4j")):
+            new = re.sub(r"(?m)^[ \t]*<[lL]ogger\s+name=\"openjpa[\w.]*\"[^>]*/>\s*\n", "", new)
+        if write_if_changed(f, t, new):
+            changes.append(f"{rel(f, root)}: OpenJPA leftovers in the configuration fixed (logging for openjpa.* removed / "
+                           f"missing '|' between map entries added)")
+    return changes, todo
+
+
+def fix_openjpa_code_leftovers(root: Path) -> tuple[list[str], list[str]]:
+    """All the code-level fixes above, in order."""
+    changes, todo = [], []
+    for fn in (fix_entity_proxy_safety, fix_id_literal_types, fix_positional_collection_order, fix_provider_branches,
+               fix_openjpa_message_assertions, report_treeset_sorting, fix_openjpa_leftover_config):
+        c, t = fn(root)
+        changes += c
+        todo += t
     return changes, todo
 
 
