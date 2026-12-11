@@ -1517,7 +1517,7 @@ class STest {
         self.assertEqual(e.count("@OrderBy"), 2)
         s = pr["src/main/java/a/svc/S.java"]
         self.assertIn("em.find(TypS.class, (short) 10000)", s)
-        self.assertTrue(any("find(TypS.class, id)" in x and "shortValue()" in x for x in todo))
+        self.assertIn("em.find(TypS.class, id.shortValue())", s)                    # a Long variable: converted
         self.assertIn("Kind l = t.getSortiert().get(0);\n        em.flush();\n    }", s)       # both provider branches resolved
         self.assertNotIn("isHibernateJpaProvider", s)
         self.assertTrue(any("new TreeSet<>(cmp)" in x for x in todo))
@@ -1611,16 +1611,128 @@ class OpenJpaRuntimeSettingsTest(unittest.TestCase):
         pr = Project({"src/main/resources/application.properties": self.CONFIG.replace("openjpa.", "openjpa.") +
                       "jpaPropertyMap.additional=\\\nhibernate.dialect=x.D|\\\nhibernate.ejb.interceptor=x.I|\\\n"
                       "hibernate.check_nullability=false\\\nhibernate.ddl-auto=none|\\\n  org.hibernate.flushMode=COMMIT\n",
-                      "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {}\n"})
+                      "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {\n  @PostLoad void init() {}\n}\n"})
         changes, todo = sm.fix_openjpa_query_flush(pr.root)
         self.assertIn("org.hibernate.flushMode=COMMIT", pr["src/main/resources/hibernate.properties"])
-        self.assertTrue(any("PostLoadOnMerge" in t for t in todo))
+        self.assertTrue(any("PostLoadOnMerge" in t and "src/main/java/a/E.java" in t for t in todo))
         changes, todo = sm.fix_hibernate_legacy_settings(pr.root)
         props = pr["src/main/resources/application.properties"]
         self.assertIn("hibernate.session_factory.interceptor=x.I|", props)
         self.assertNotIn("hibernate.ejb.interceptor", props)
         self.assertTrue(any("misses the `|`" in t and "check_nullability=false" in t for t in todo), todo)
-        self.assertTrue(any("hibernate.ddl-auto" in t for t in todo))
+        sm.fix_openjpa_leftover_config(pr.root)                    # adds the missing | ...
+        changes, todo = sm.fix_hibernate_legacy_settings(pr.root)  # ... then the dead key is visible as an entry
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("hibernate.check_nullability=false|\\\nhibernate.hbm2ddl.auto=none|\\\n  org.hibernate.flushMode=COMMIT", props)
+        self.assertFalse([t for t in todo if "BLOCKING" in t], todo)
+        pr.close()
+
+    def test_no_postload_no_note(self):
+        pr = Project({"src/main/resources/application.properties": self.CONFIG,
+                      "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {}\n"})
+        changes, todo = sm.fix_openjpa_query_flush(pr.root)
+        self.assertFalse([t for t in todo if "PostLoadOnMerge" in t])
+        pr.close()
+
+    def test_pipe_map_translated_in_place(self):
+        cfg = (self.CONFIG.replace("openjpa.QueryCache=false|", "openjpa.QueryCache=false|openjpa.jdbc.Schema=URV|openjpa.InverseManager=true|")
+               + "openjpa.Log=DefaultLevel=WARN, SQL=TRACE\nopenjpa.ConnectionFactoryProperties=PrettyPrint=true\nopenjpa.x=1\n"
+               + "other.map={a=1|openjpa.LockTimeout=3000|b=2}\n")
+        pr = Project({"src/main/resources/application.properties": cfg,
+                      "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {}\n"})
+        before = sm.original_openjpa_settings(pr.root)
+        changes, todo = sm.openjpa_property_maps(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("jpaPropertyMap.base={hibernate.default_schema=URV|\\\n}", props)          # its trailing | style kept
+        self.assertIn("other.map={a=1|javax.persistence.lock.timeout=3000|b=2}", props)
+        self.assertIn("# spring-migrate: removed openjpa.InverseManager=true from jpaPropertyMap.base: OpenJPA kept both sides", props)
+        self.assertIn("# spring-migrate: removed openjpa.jdbc.DBDictionary=a.b.Db2ExtendedDictionary(appendWithUr=true", props)
+        self.assertTrue(any("InverseManager" in t for t in todo) and any("Db2ExtendedDictionary" in t for t in todo), todo)
+        self.assertFalse([t for t in todo if "FlushBeforeQueries" in t or "QueryCache" in t or "Log" in t], todo)
+        self.assertEqual(sm.openjpa_property_maps(pr.root), ([], []))       # idempotent
+        # the ${openjpa.Log} source keys are not read any more -> removed; SQL logging carried over
+        changes, todo = sm.openjpa_config_properties(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        self.assertNotIn("openjpa.Log", props)
+        self.assertNotIn("ConnectionFactoryProperties", props)
+        self.assertIn("logging.level.org.hibernate.SQL=DEBUG", props)
+        self.assertNotIn("openjpa.x", props.replace("${openjpa.x}", ""))   # only fed the removed dictionary entry
+        # the semantics captured before the translation still drive the flush mode
+        changes, todo = sm.fix_openjpa_query_flush(pr.root, before)
+        self.assertIn("org.hibernate.flushMode=COMMIT", pr["src/main/resources/hibernate.properties"])
+        pr.close()
+
+    def test_placeholder_source_key_kept(self):
+        pr = Project({"src/main/resources/application.properties": "openjpa.Log=SQL=TRACE\n",
+                      "src/main/java/a/LogCfg.java": "package a;\nclass LogCfg { @Value(\"${openjpa.Log}\") String l; }\n"})
+        sm.openjpa_config_properties(pr.root)
+        self.assertEqual(pr["src/main/resources/application.properties"], "openjpa.Log=SQL=TRACE\n")
+        pr.close()
+
+    def test_spring_xml_java_and_persistence_xml(self):
+        pr = Project({
+            "src/main/resources/jpa-context.xml":
+                '<beans>\n  <property name="jpaProperties">\n    <props>\n      <prop key="openjpa.Log">SQL=TRACE</prop>\n'
+                '      <prop key="openjpa.jdbc.Schema">URV</prop>\n      <prop key="openjpa.InverseManager">true</prop>\n'
+                '      <prop key="hibernate.x">1</prop>\n    </props>\n  </property>\n</beans>\n',
+            "src/main/java/a/JpaCfg.java":
+                "package a;\nclass JpaCfg {\n  void f(java.util.Map<String, Object> m, java.util.Properties p) {\n"
+                "    m.put(\"openjpa.Log\", \"DefaultLevel=WARN\");\n    p.setProperty(\"openjpa.jdbc.Schema\", \"URV\");\n"
+                "    java.util.Map<String, String> x = java.util.Map.of(\"openjpa.Multithreaded\", \"true\", \"a\", \"b\");\n  }\n}\n",
+            "src/main/resources/META-INF/persistence.xml":
+                '<persistence><persistence-unit name="u">\n'
+                '  <provider>org.apache.openjpa.persistence.PersistenceProviderImpl</provider>\n  <properties>\n'
+                '    <property name="openjpa.Log"\n              value="SQL=TRACE"/>\n'
+                "    <property value='buildSchema(ForeignKeys=true)' name='openjpa.jdbc.SynchronizeMappings'></property>\n"
+                '    <property name="openjpa.InverseManager" value="true"/>\n'
+                '  </properties>\n</persistence-unit></persistence>\n'})
+        c1, t1 = sm.openjpa_property_maps(pr.root)
+        xml = pr["src/main/resources/jpa-context.xml"]
+        self.assertNotIn('"openjpa.Log"', xml)
+        self.assertIn('<prop key="hibernate.default_schema">URV</prop>', xml)
+        self.assertIn("<!-- spring-migrate: removed openjpa.InverseManager=true:", xml)
+        self.assertIn('<prop key="hibernate.x">1</prop>', xml)
+        c2, t2 = sm.cm_openjpa_code_props(pr.root)
+        java = pr["src/main/java/a/JpaCfg.java"]
+        self.assertNotIn("openjpa.Log", java)                                   # only steered OpenJPA: statement removed
+        self.assertIn('p.setProperty("hibernate.default_schema", "URV");', java)
+        self.assertIn('java.util.Map.of("openjpa.Multithreaded", "true", "a", "b")', java)   # not a plain put: left, reported
+        self.assertTrue(any("not a plain put" in t for t in t2), t2)
+        c3, t3 = sm.openjpa_persistence_xml(pr.root)
+        px = pr["src/main/resources/META-INF/persistence.xml"]
+        self.assertNotIn("openjpa.Log", px)
+        self.assertIn('<property name="hibernate.hbm2ddl.auto" value="update"/>', px)
+        self.assertIn("TODO(spring-migrate): OpenJPA openjpa.InverseManager=true", px)
+        self.assertFalse([t for t in t3 if "non-standard layout" in t], t3)
+        pr.close()
+
+    def test_dead_ddl_auto(self):
+        pr = Project({"src/main/resources/application.properties":
+                          "spring.jpa.properties.hibernate.ddl-auto=none\nm={hibernate.ddl-auto=update|x=1}\n",
+                      "src/main/resources/application-dev.properties": "spring.jpa.properties.hibernate.ddl-auto=create-drop\n"})
+        sm.fix_hibernate_legacy_settings(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("spring.jpa.properties.hibernate.hbm2ddl.auto=none", props)
+        self.assertIn("m={x=1}", props)
+        self.assertIn("# spring-migrate: removed hibernate.ddl-auto=update from m - not a Hibernate setting", props)
+        dev = pr["src/main/resources/application-dev.properties"]
+        self.assertIn("# spring.jpa.properties.hibernate.ddl-auto=create-drop", dev)      # never switched on
+        pr.close()
+
+    def test_isolation_on_boot_hikari(self):
+        files = {"src/main/resources/application.properties": "spring.datasource.url=jdbc:db2://h/db\n"
+                                                              "jpaPropertyMap.base={openjpa.jdbc.TransactionIsolation=read-uncommitted}\n",
+                 "src/main/java/a/E.java": "package a;\n@Entity\npublic class E {}\n"}
+        pr = Project(dict(files))
+        changes, todo = sm.fix_openjpa_query_flush(pr.root)
+        self.assertIn("spring.datasource.hikari.transaction-isolation=TRANSACTION_READ_UNCOMMITTED", pr["src/main/resources/application.properties"])
+        self.assertFalse([t for t in todo if "TransactionIsolation" in t])
+        pr.close()
+        files["src/main/java/a/Ds.java"] = "package a;\nclass Ds {\n  @Bean public DataSource dataSource() { return null; }\n}\n"
+        pr = Project(files)
+        changes, todo = sm.fix_openjpa_query_flush(pr.root)
+        self.assertNotIn("hikari", pr["src/main/resources/application.properties"])
+        self.assertTrue(any("TransactionIsolation=read-uncommitted" in t for t in todo))
         pr.close()
 
 
@@ -2188,3 +2300,159 @@ class CompanyDependenciesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodeLeftoversTest(unittest.TestCase):
+    def test_lombok_equals_through_getters(self):
+        pr = Project({
+            "src/main/java/a/A.java": "package a;\nimport lombok.*;\n@Entity\n@Getter\n@EqualsAndHashCode(doNotUseGetters = true, callSuper = false)\n"
+                                      "public class A {\n  @Id private Long id;\n}\n",
+            "src/main/java/a/B.java": "package a;\nimport lombok.EqualsAndHashCode;\n@Entity\n@EqualsAndHashCode(of = {\"code\"})\npublic class B {\n"
+                                      "  @Id private Long id;\n  private String code;\n  public Long getId() { return id; }\n}\n",
+            "src/main/java/a/C.java": "package a;\nimport lombok.EqualsAndHashCode;\n@Entity\n@EqualsAndHashCode\npublic class C {\n"
+                                      "  @Id private Long id;\n  @EqualsAndHashCode.Exclude private String x;\n  public Long getId() { return id; }\n}\n"})
+        changes, todo = sm.fix_lombok_entity_equals(pr.root)
+        self.assertIn("@EqualsAndHashCode(callSuper = false)", pr["src/main/java/a/A.java"])
+        b = pr["src/main/java/a/B.java"]
+        self.assertIn("@Getter(AccessLevel.PROTECTED)", b)
+        self.assertIn("import lombok.AccessLevel;", b)
+        self.assertNotIn("@Getter", pr["src/main/java/a/C.java"])          # every equals field has a getter
+        self.assertEqual(sm.fix_lombok_entity_equals(pr.root), ([], []))
+        pr.close()
+
+    def test_long_ids_converted(self):
+        pr = Project({
+            "src/main/java/a/Typ.java": "package a;\n@Entity\npublic class Typ {\n  @Id private Short id;\n}\n",
+            "src/main/java/a/Dto.java": "package a;\n@Data\npublic class Dto {\n  private Long typId;\n}\n",
+            "src/main/java/a/S.java": "package a;\nclass S {\n"
+                                      "  Typ a(EntityManager em, Long id) { return em.find(Typ.class, id); }\n"
+                                      "  Typ b(EntityManager em, long id) { return em.getReference(Typ.class, id); }\n"
+                                      "  Typ c(EntityManager em, Dto d) { return em.find(Typ.class, d.getTypId()); }\n"
+                                      "  Typ d(EntityManager em, Short id) { return em.find(Typ.class, id); }\n"
+                                      "  void e(EntityManager em, List<Short> ids) { ids.forEach(id -> em.find(Typ.class, id)); }\n}\n"})
+        sm.fix_id_literal_types(pr.root)
+        s = pr["src/main/java/a/S.java"]
+        self.assertIn("em.find(Typ.class, id.shortValue())", s)
+        self.assertIn("em.getReference(Typ.class, (short) id)", s)
+        self.assertIn("em.find(Typ.class, d.getTypId().shortValue())", s)
+        self.assertIn("Typ d(EntityManager em, Short id) { return em.find(Typ.class, id); }", s)
+        self.assertIn("ids.forEach(id -> em.find(Typ.class, id))", s)          # lambda parameter: untouched
+        pr.close()
+
+    def test_provider_checks_reduced(self):
+        src = """package a;
+class T {
+  Object a(EntityManager em) {
+    if (JpaUtil.isHibernateJpaProvider(em)) {
+      return em.unwrap(Session.class);
+    }
+    Object o = openJpa(em);
+    return o;
+  }
+  void b(EntityManager em, boolean x) {
+    if (JpaUtil.isHibernateJpaProvider(em) && x)
+      em.flush();
+    if (!JpaUtil.isHibernateJpaProvider(em) || x) {
+      em.clear();
+    }
+    if (JpaUtil.isOpenJpaProvider(em)) em.detach(this); else em.refresh(this);
+    if (JpaUtil.isOpenJpaProvider(em)) {
+      a();
+    } else if (x) {
+      b();
+    }
+  }
+  String c(EntityManager em) {
+    String s = JpaUtil.isHibernateJpaProvider(em) ? "hib" : "oj";
+    return !JpaUtil.isHibernateJpaProvider(em) ? f(1, 2) : g(3, x ? 1 : 2);
+  }
+}
+"""
+        pr = Project({"src/test/java/a/T.java": src})
+        sm.fix_provider_branches(pr.root)
+        out = pr["src/test/java/a/T.java"]
+        self.assertIn("  Object a(EntityManager em) {\n    return em.unwrap(Session.class);\n  }", out)   # dead OpenJPA tail dropped
+        self.assertIn("    if (x)\n      em.flush();\n    if (x) {\n      em.clear();\n    }\n    em.refresh(this);\n"
+                      "    if (x) {\n      b();\n    }", out)
+        self.assertIn('String s = "hib";', out)
+        self.assertIn("return g(3, x ? 1 : 2);", out)
+        self.assertNotIn("JpaUtil", out)
+        self.assertEqual(sm.fix_provider_branches(pr.root), ([], []))
+        pr.close()
+
+    def test_dependent_on_many_to_one(self):
+        pr = Project({"src/main/java/a/E.java": """package a;
+import javax.persistence.*;
+import org.apache.openjpa.persistence.Dependent;
+import org.apache.openjpa.persistence.ElementDependent;
+@Entity
+public class E {
+  @Dependent
+  @ManyToOne(cascade = CascadeType.PERSIST)
+  private Adresse adresse;
+  @ElementDependent
+  @ManyToMany
+  private List<Tag> tags;
+}
+"""})
+        changes, todo = sm.cm_openjpa_annotations(pr.root)
+        e = pr["src/main/java/a/E.java"]
+        self.assertIn("@ManyToOne(cascade = {CascadeType.PERSIST, CascadeType.REMOVE})", e)
+        self.assertIn("@ManyToMany(cascade = CascadeType.REMOVE)", e)
+        self.assertNotIn("openjpa", e)
+        self.assertFalse([t for t in todo if "by hand" in t], todo)
+        pr.close()
+
+    def test_query_fetch_group_to_load_graph(self):
+        pr = Project({"src/main/java/a/R.java": """package a;
+import javax.persistence.*;
+import org.apache.openjpa.persistence.OpenJPAPersistence;
+class R {
+  @PersistenceContext EntityManager em;
+  List<Foo> b() {
+    TypedQuery<Foo> q = em.createNamedQuery("Foo.all", Foo.class);
+    OpenJPAPersistence.cast(q).getFetchPlan().addFetchGroup("detail");
+    return q.getResultList();
+  }
+}
+"""})
+        changes, todo = sm.cm_openjpa_api(pr.root)
+        r = pr["src/main/java/a/R.java"]
+        self.assertIn('q.setHint("javax.persistence.loadgraph", em.getEntityGraph("detail"));', r)
+        self.assertNotIn("openjpa", r)
+        self.assertEqual(todo, [])
+        pr.close()
+
+    def test_detached_lazy_assertions(self):
+        pr = Project({
+            "src/main/java/a/Basis.java": "package a;\n@MappedSuperclass\npublic abstract class Basis {\n"
+                                          "  @ManyToOne(fetch = FetchType.LAZY)\n  private Vollzug vollzug;\n}\n",
+            "src/main/java/a/Unternehmen.java": "package a;\n@Entity\npublic class Unternehmen extends Basis {\n  @Id private Long id;\n"
+                                                "  @OneToMany(mappedBy = \"u\")\n  private List<Adresse> adressen;\n  @ManyToOne\n  private Typ typ;\n}\n",
+            "src/test/java/a/UTest.java": """package a;
+import static org.junit.Assert.assertNull;
+class UTest {
+  void loaded() {
+    Unternehmen unt = repo.loadById(id);
+    entityManager.clear();
+    assertThat(unt.getAdressen()).isNull();
+    assertThat(unt.getVollzug()).as("lazy").isNull();
+    assertThat(unt.getTyp()).isNull();
+    assertNull("m", unt.getAdressen());
+  }
+  void stillManaged() {
+    Unternehmen unt = repo.loadById(id);
+    assertThat(unt.getAdressen()).isNull();
+  }
+}
+"""})
+        sm.fix_detached_lazy_assertions(pr.root)
+        t = pr["src/test/java/a/UTest.java"]
+        self.assertIn("assertThat(Hibernate.isInitialized(unt.getAdressen())).isFalse();", t)
+        self.assertIn('assertThat(unt.getVollzug() == null || !Hibernate.isInitialized(unt.getVollzug())).as("lazy").isTrue();', t)
+        self.assertIn("assertThat(unt.getTyp()).isNull();", t)                   # eager: OpenJPA loaded it too
+        self.assertIn('assertFalse("m", Hibernate.isInitialized(unt.getAdressen()));', t)
+        self.assertIn("import static org.junit.Assert.assertFalse;", t)
+        self.assertNotIn("import static org.junit.Assert.assertNull;", t)
+        self.assertIn("  void stillManaged() {\n    Unternehmen unt = repo.loadById(id);\n    assertThat(unt.getAdressen()).isNull();", t)
+        pr.close()
