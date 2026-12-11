@@ -2462,6 +2462,388 @@ def fix_native_scalar_queries(root: Path, hibernate5: bool) -> tuple[list[str], 
 
 
 
+# --------------------------------------------------------------------------- #
+# Early persist: persist()/save*() first, the entity filled afterwards. OpenJPA wrote the values it had at flush; Hibernate
+# takes the state at persist() (and rejects missing NOT NULL values right there). The Hibernate way is to persist a
+# filled entity - so the call is moved behind the code that fills it, where that is provably safe; the rest is reported.
+# --------------------------------------------------------------------------- #
+_PERSIST_OPS = ("persist", "save", "saveAndFlush", "saveAll", "saveAllAndFlush")
+_FLUSHING_OPS = ("saveAndFlush", "saveAllAndFlush")
+_STMT_KEYWORDS = ("if", "for", "while", "switch", "try", "synchronized", "do")
+
+
+def java_code_mask(text: str) -> str:
+    """The source with string/char literals, text blocks and comments blanked out (same length, newlines kept)."""
+    out, i = [], 0
+    while i < len(text):
+        j = _nq_skip_literal(text, i)
+        if j != i:
+            out.append("".join(c if c == "\n" else " " for c in text[i:j]))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _match_close(mask: str, i: int) -> int:
+    """Index of the bracket closing the one at i ('(', '[' or '{'), in masked source."""
+    opening, closing = mask[i], {"(": ")", "[": "]", "{": "}"}[mask[i]]
+    depth = 0
+    for j in range(i, len(mask)):
+        if mask[j] == opening:
+            depth += 1
+        elif mask[j] == closing:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(mask) - 1
+
+
+def _skip_ws(mask: str, i: int, end: int) -> int:
+    while i < end and mask[i].isspace():
+        i += 1
+    return i
+
+
+def _word_at(mask: str, i: int) -> str:
+    m = re.match(r"[A-Za-z_$][\w$]*", mask[i:i + 40])
+    return m.group(0) if m and (i == 0 or not (mask[i - 1].isalnum() or mask[i - 1] in "_$.")) else ""
+
+
+def _statement_end(mask: str, i: int, end: int) -> int:
+    """End (exclusive) of the Java statement starting at i."""
+    if mask[i] == "{":
+        return _match_close(mask, i) + 1
+    kw = _word_at(mask, i)
+    if kw in _STMT_KEYWORDS:
+        j = _skip_ws(mask, i + len(kw), end)
+        if kw == "do":
+            j = _skip_ws(mask, _statement_end(mask, j, end), end)          # body, then while (...);
+            j = _skip_ws(mask, j + len("while"), end)
+            j = _match_close(mask, j) + 1
+            return mask.find(";", j, end) + 1 or end
+        if kw == "try":
+            if j < end and mask[j] == "(":
+                j = _skip_ws(mask, _match_close(mask, j) + 1, end)
+            j = _match_close(mask, j) + 1
+            while True:
+                k = _skip_ws(mask, j, end)
+                w = _word_at(mask, k)
+                if w == "catch":
+                    k = _skip_ws(mask, k + 5, end)
+                    k = _skip_ws(mask, _match_close(mask, k) + 1, end)
+                    j = _match_close(mask, k) + 1
+                elif w == "finally":
+                    k = _skip_ws(mask, k + 7, end)
+                    j = _match_close(mask, k) + 1
+                else:
+                    return j
+        if j < end and mask[j] == "(":
+            j = _skip_ws(mask, _match_close(mask, j) + 1, end)
+        if kw == "switch":
+            return _match_close(mask, j) + 1
+        j = _statement_end(mask, j, end) if j < end else end
+        if kw == "if":
+            k = _skip_ws(mask, j, end)
+            if _word_at(mask, k) == "else":
+                k = _skip_ws(mask, k + 4, end)
+                return _statement_end(mask, k, end)
+        return j
+    depth = 0
+    for j in range(i, end):
+        c = mask[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == ";" and depth == 0:
+            return j + 1
+    return end
+
+
+def _compound_parts(mask: str, s: int, e: int):
+    """Headers (conditions, catch clauses, ...) and bodies (block or single statement) of a compound statement."""
+    heads, bodies = [], []
+    i = s
+    while i < e:
+        i = _skip_ws(mask, i, e)
+        if i >= e:
+            break
+        if mask[i] == "{":
+            c = _match_close(mask, i)
+            bodies.append((i, c, True))
+            i = c + 1
+            continue
+        w = _word_at(mask, i)
+        if w in _STMT_KEYWORDS or w in ("else", "catch", "finally"):
+            h0 = i
+            i = _skip_ws(mask, i + len(w), e)
+            if w == "else" and _word_at(mask, i) == "if":
+                i = _skip_ws(mask, i + 2, e)
+            if i < e and mask[i] == "(":
+                i = _match_close(mask, i) + 1
+            heads.append((h0, i))
+            i = _skip_ws(mask, i, e)
+            if i < e and mask[i] != "{" and _word_at(mask, i) not in _STMT_KEYWORDS:
+                j = _statement_end(mask, i, e)
+                bodies.append((i, j, False))
+                i = j
+            elif i < e and _word_at(mask, i) in _STMT_KEYWORDS:
+                j = _statement_end(mask, i, e)
+                bodies.append((i, j, False))
+                i = j
+            continue
+        if w == "while":                                  # do { } while (...);
+            h0 = i
+            i = _skip_ws(mask, i + 5, e)
+            if i < e and mask[i] == "(":
+                i = _match_close(mask, i) + 1
+            heads.append((h0, i))
+            continue
+        i += 1
+    return heads, bodies
+
+
+def _block_statements(mask: str, start: int, end: int) -> list[tuple[int, int]]:
+    out, i = [], _skip_ws(mask, start, end)
+    while i < end:
+        e = max(_statement_end(mask, i, end), i + 1)
+        out.append((i, e))
+        i = _skip_ws(mask, e, end)
+    return out
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _repo_receiver(text_mask: str, recv: str) -> bool:
+    name = re.sub(r"^this\s*\.\s*|\s*\(\s*\)$", "", recv)
+    if re.search(r"repo|dao|entitymanager|^em$|session", name, re.I):
+        return True
+    decl = re.search(rf"\b([\w.]+)(?:<[^;=()]*>)?\s+{re.escape(name)}\s*[;=,)]", text_mask)
+    return bool(decl and re.search(r"(?:Repository|Repo|Dao|EntityManager|Session)$", decl.group(1)))
+
+
+_PERSIST_STMT = re.compile(
+    r"^(?:(?P<decl>(?:final )?[\w.]+(?:<.*>)?(?:\[\])? )?(?P<lhs>[\w$]+) ?= ?)?"
+    r"(?P<recv>(?:this ?\. ?)?[\w$]+(?: ?\( ?\))?) ?\. ?(?P<op>" + "|".join(_PERSIST_OPS) + r") ?\( ?(?P<arg>[\w$]+) ?\) ?;$")
+_GUARDED_PERSIST = re.compile(r"^if ?\( ?(?P<v>[\w$]+) ?\. ?getId ?\( ?\) ?== ?null ?\) ?(?:\{ ?(?P<a>.*;) ?\}|(?P<b>.*;))$")
+
+
+def _persist_unit(stmt_norm: str, file_mask: str):
+    """(var, alias, op, kind) when the statement persists one variable (also 'if (x.getId() == null) repo.save(x);')."""
+    inner, kind = stmt_norm, "plain"
+    g = _GUARDED_PERSIST.match(stmt_norm)
+    if g:
+        inner, kind = (g.group("a") or g.group("b")).strip(), "guarded"
+    m = _PERSIST_STMT.match(inner)
+    if not m or (kind == "guarded" and m.group("arg") != g.group("v")):
+        return None
+    if m.group("op") != "persist" and not _repo_receiver(file_mask, m.group("recv")):
+        return None
+    return m.group("arg"), m.group("lhs"), m.group("op"), kind, bool(m.group("decl"))
+
+
+def _uses(code: str, v: str) -> bool:
+    return bool(re.search(rf"(?<![\w$.]){re.escape(v)}\b", code)) or bool(re.search(rf"\bthis\s*\.\s*{re.escape(v)}\b", code))
+
+
+_BARRIER = re.compile(r"\.\s*(?:flush|saveAndFlush|saveAllAndFlush|executeUpdate|persist|merge|save|saveAll|remove|delete"
+                      r"|deleteAll|deleteById|refresh|lock|detach|clear)\s*\(|^(?:return|throw|break|continue)\b")
+_QUERY = re.compile(r"\.\s*(?:createQuery|createNativeQuery|createNamedQuery|find\w*|get\w*By\w*|load\w*By\w*|query\w*|count\w*"
+                    r"|exists\w*|getReference\w*|getById)\s*\(")
+
+
+def _classify(mask: str, s: int, e: int, vs: set[str], flushing: bool) -> tuple[str, str]:
+    """('neutral'|'mutation'|'read'|'barrier'|'stop', reason) for one statement after the persist of vs."""
+    code = mask[s:e]
+    norm = _norm(code)
+    hit = [v for v in vs if _uses(code, v)]
+    kw = _word_at(mask, s)
+    if not hit:
+        if _BARRIER.search(norm):
+            return "barrier", norm[:80]
+        if flushing and _QUERY.search(norm):
+            return "barrier", "query after " + "saveAndFlush: " + norm[:60]
+        return "neutral", ""
+    for v in hit:
+        if re.search(rf"\b{re.escape(v)}\s*\.\s*getId\s*\(", code):
+            return "stop", f"{v}.getId() is read"
+    if mask[s] == "{" or kw in _STMT_KEYWORDS:
+        heads, bodies = _compound_parts(mask, s, e)
+        for h0, h1 in heads:
+            head = mask[h0:h1]
+            used = [v for v in hit if _uses(head, v)]
+            reads_only = all(not _uses(re.sub(rf"\b{re.escape(v)}\s*\.\s*(?:get|is|has)(?!Id\b)\w*\s*\(", "", head), v) for v in used)
+            if used and not reads_only:
+                return "stop", _norm(head)[:80]
+        kinds = set()
+        for b0, b1, block in bodies:
+            parts = _block_statements(mask, b0 + 1, b1) if block else [(b0, b1)]
+            for (x, y) in parts:
+                k, why = _classify(mask, x, y, vs, flushing)
+                if k in ("stop", "barrier"):
+                    return "stop", why
+                kinds.add(k)
+        return ("mutation" if "mutation" in kinds else "read"), ""
+    for v in hit:
+        ve = re.escape(v)
+        if re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:set|add|remove|put|clear)\w* ?\(.*\) ?;$", norm) \
+                or re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:get|is)\w+ ?\( ?\) ?\. ?(?:add|addAll|put|putAll|remove|removeAll|removeIf|set|clear) ?\(.*\) ?;$", norm) \
+                or re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?[\w$]+ ?= ?[^=].*;$", norm):
+            rest = re.sub(rf"^(?:this ?\. ?)?{ve} ?\.", "", norm)
+            if any(_uses(rest, w) and not re.search(rf"\b{re.escape(w)} ?\. ?(?:get|is|has)\w* ?\(", rest) for w in vs):
+                return "stop", f"{v} passed on: {norm[:70]}"
+            return "mutation", ""
+    if re.match(r"^[\w$]+(?: ?\. ?get\w+ ?\( ?\))? ?\. ?(?:set|add)\w* ?\( ?[\w$]+ ?\) ?;$", norm) and \
+            any(re.search(rf"\( ?{re.escape(v)} ?\) ?;$", norm) for v in hit):
+        return "read", ""                                  # association: another object now references the entity
+    others = re.sub(r"\b([\w$]+) ?\. ?(?:get|is|has)(?!Id\b)\w* ?\(", lambda m: "" if m.group(1) in vs else m.group(0), norm)
+    if not any(_uses(others, v) for v in hit):
+        return "read", ""                                  # only reads its getters
+    return "stop", f"{hit[0]} passed on: {norm[:70]}"
+
+
+def _saveall_elements(mask: str, stmts, k: int, lst: str) -> set[str]:
+    els = set()
+    for (s, e) in stmts[:k]:
+        n = _norm(mask[s:e])
+        m = re.match(rf"^{re.escape(lst)} ?\. ?add ?\( ?([\w$]+) ?\) ?;$", n)
+        if m:
+            els.add(m.group(1))
+        m = re.match(rf"^(?:final )?[\w.<>?, ]+ {re.escape(lst)} ?= ?(?:new [\w.<>]+ ?\( ?)?(?:List\.of|Arrays\.asList|Set\.of) ?\((.*)\)(?: ?\))? ?;$", n)
+        if m:
+            els |= set(re.findall(r"\b([a-z_$][\w$]*)\b", m.group(1)))
+    return els
+
+
+def analyze_early_persists(text: str, file_mask: str | None = None):
+    """[(kind, start, end, var, op, detail, move_after)] for one Java file: 'fix' units that can move behind position
+    move_after, and 'report' units whose filling continues past something that needs the persisted entity."""
+    mask = java_code_mask(text)
+    found = []
+    for bm in re.finditer(r"\{", mask):
+        b0 = bm.start()
+        b1 = _match_close(mask, b0)
+        stmts = _block_statements(mask, b0 + 1, b1)
+        for k, (s, e) in enumerate(stmts):
+            unit = _persist_unit(_norm(mask[s:e]), file_mask or mask)
+            if not unit:
+                continue
+            v, lhs, op, kind, decl = unit
+            vs = {v} | ({lhs} if lhs else set())
+            if op in ("saveAll", "saveAllAndFlush"):
+                vs |= _saveall_elements(mask, stmts, k, v)
+            flushing = op in _FLUSHING_OPS
+            last_mut, stop, later_mut = None, None, False
+            for j in range(k + 1, len(stmts)):
+                x, y = stmts[j]
+                cls, why = _classify(mask, x, y, vs, flushing)
+                if stop is None:
+                    if cls == "mutation":
+                        last_mut = j
+                    elif cls in ("stop", "barrier"):
+                        stop = (j, why)
+                elif any(re.search(rf"\b{re.escape(w)}\s*\.\s*(?:set\w+|get\w+\s*\(\s*\)\s*\.\s*(?:add|addAll|put|set|remove)\w*)\s*\(",
+                                   mask[x:y]) for w in vs):
+                    later_mut = True
+            if last_mut is None and not later_mut:
+                continue
+            if lhs and decl and lhs != v and last_mut is not None and any(
+                    _uses(mask[stmts[j][0]:stmts[j][1]], lhs) for j in range(k + 1, last_mut + 1)):
+                found.append(("report", s, e, v, op, f"the result of {op}() ({lhs}) is used while {v} is still being filled", None))
+                continue
+            if last_mut is not None:
+                found.append(("fix", s, e, v, op, kind, stmts[last_mut][1]))
+            if later_mut and stop:
+                found.append(("report", s, e, v, op, f"{v} is filled further after: {stop[1]}", None))
+    return found
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _move_statement(text: str, s: int, e: int, after: int) -> str:
+    """Move text[s:e] (a statement, with its own line) to a new line after position 'after' (end of a later statement)."""
+    line_start = text.rfind("\n", 0, s) + 1
+    indent = text[line_start:s] if not text[line_start:s].strip() else ""
+    stmt = text[s:e]
+    cut_from = line_start if not text[line_start:s].strip() else s
+    cut_to = e
+    nl = text.find("\n", e)
+    if nl >= 0 and not text[e:nl].strip():
+        cut_to = nl + 1
+    insert = "\n" + indent + stmt
+    head, tail = text[:cut_from], text[cut_to:]
+    after -= cut_to - cut_from
+    return head + tail[:after - len(head)] + insert + tail[after - len(head):]
+
+
+def fix_early_persists(root: Path) -> tuple[list[str], list[str]]:
+    """Move persist()/save*() behind the code that fills the entity, where nothing in between needs it persisted; report
+    the others. Also reports factory methods that persist and return an entity their callers fill afterwards."""
+    changes, todo = [], []
+    factories: dict[str, str] = {}
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*(?:" + "|".join(_PERSIST_OPS) + r")\s*\(", t):
+            continue
+        moved = 0
+        for _ in range(50):                                    # one move per round; positions change after each
+            fixes = [f for f in analyze_early_persists(t) if f[0] == "fix"]
+            if not fixes:
+                break
+            _, s, e, v, op, kind, after = fixes[0]
+            t2 = _move_statement(t, s, e, after)
+            if t2 == t:
+                break
+            changes.append(f"{rel(p, root)}:{_line_of(t, s)}: {op}({v}) moved behind the code that fills {v} (Hibernate "
+                           f"inserts the state at {op}(), OpenJPA the state at flush)")
+            t, moved = t2, moved + 1
+        if moved:
+            write_file(p, t)
+        mask = java_code_mask(t)
+        for kind_, s, e, v, op, detail, _ in analyze_early_persists(t, mask):
+            if kind_ == "report":
+                todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {detail}. Hibernate writes the state of "
+                            f"{op}(): fill {v} before {op}() (or set the values it needs first)")
+        for m in re.finditer(r"\b([\w$]+)\s*\([^;{)]*\)\s*(?:throws\s+[\w.,\s]+)?\{", mask):
+            name = m.group(1)
+            if name in ("if", "for", "while", "switch", "catch", "synchronized"):
+                continue
+            b0 = m.end() - 1
+            body = mask[b0:_match_close(mask, b0)]
+            for pm in re.finditer(r"(?:^|[;{}]\s*)(?:[\w.<>?, ]+\s+)?([\w$]+\s*=\s*)?[\w$.()]+\s*\.\s*(?:persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
+                v = pm.group(2)
+                if re.search(rf"\breturn\s+{re.escape(v)}\s*;", body[pm.end():]):
+                    factories[name] = f"{rel(p, root)}:{_line_of(t, b0 + pm.start())}"
+    if factories:
+        rx = re.compile(r"(?:[\w.<>?\[\], ]+\s+)?([\w$]+)\s*=\s*(?:[\w$.()]+\s*\.\s*)?(" + "|".join(map(re.escape, factories)) + r")\s*\(")
+        for p in java_sources(root):
+            t = read(p) or ""
+            if not any(f in t for f in factories):
+                continue
+            mask = java_code_mask(t)
+            for bm in re.finditer(r"\{", mask):
+                b0 = bm.start()
+                stmts = _block_statements(mask, b0 + 1, _match_close(mask, b0))
+                for k, (s, e) in enumerate(stmts):
+                    m = rx.match(_norm(mask[s:e]))
+                    if not m:
+                        continue
+                    w = m.group(1)
+                    for (x, y) in stmts[k + 1:]:
+                        if _classify(mask, x, y, {w}, False)[0] == "mutation":
+                            todo.append(f"{rel(p, root)}:{_line_of(t, x)}: {w} comes from {m.group(2)}() which already persisted "
+                                        f"it ({factories[m.group(2)]}) and is filled afterwards - Hibernate writes the state of "
+                                        f"persist(): fill it before {m.group(2)}() persists it, or persist it here after filling")
+                            break
+    return changes, todo
+
+
 def fix_openjpa_query_flush(root: Path) -> tuple[list[str], list[str]]:
     """OpenJPA's FlushBeforeQueries=false / IgnoreChanges=true: queries never flush pending changes (code may persist,
     query, and fill the entity afterwards). Hibernate's equivalent: flush mode COMMIT (verified on Hibernate 6.6/7.4)."""
