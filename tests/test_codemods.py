@@ -1341,11 +1341,107 @@ class S {
         integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
         self.assertNotIn("setCheckNullability", integrator)
         self.assertNotIn("EventType.PRE_INSERT, listener", integrator)
-        self.assertFalse(pr.exists("core/src/main/resources/hibernate.properties"))
+        hp = pr["core/src/main/resources/hibernate.properties"]
+        self.assertNotIn("check_nullability", hp)
+        self.assertIn("hibernate.event.merge.entity_copy_observer=allow", hp)      # no merge listener: Hibernate's setting
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5", compat="code"), ([], []))
         changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")      # back to the emulation
         self.assertTrue(pr.exists(base + "OpenJpaInsertStateListener.java"))
         self.assertIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        pr.close()
+
+
+class RedundantMergeTest(unittest.TestCase):
+    MODEL = {
+        "src/main/java/a/model/Unternehmen.java": "package a.model;\n@Entity\npublic class Unternehmen {\n"
+            "    @OneToMany(mappedBy = \"u\", cascade = {CascadeType.MERGE, CascadeType.PERSIST}) List<ExtKey> extKeys;\n}\n",
+        "src/main/java/a/model/ExtKey.java": "package a.model;\n@Entity\npublic class ExtKey { @ManyToOne Unternehmen u; }\n",
+        "src/main/java/a/model/Nur.java": "package a.model;\n@Entity\npublic class Nur { @OneToMany(cascade = CascadeType.MERGE) List<ExtKey> k; }\n",
+    }
+    SRC = """package a.svc;
+
+@Service
+public class S {
+    @Transactional
+    public void move(Long m, Long s) {
+        Unternehmen master = unternehmenRepository.findById(m).orElseThrow();
+        Unternehmen slave = unternehmenRepository.getById(s);
+        for (ExtKey ek : slave.getExtKeys()) {
+            ek.setU(master);
+            unternehmenRepository.saveAndFlush(master);
+        }
+        unternehmenRepository.save(slave);
+    }
+
+    @Transactional
+    public Unternehmen ret(Long id) {
+        Unternehmen u = em.find(Unternehmen.class, id);
+        return unternehmenRepository.save(u);
+    }
+
+    public void noTx(Long id) {
+        Unternehmen u = unternehmenRepository.findById(id).get();
+        unternehmenRepository.save(u);
+    }
+
+    @Transactional(readOnly = true)
+    public void readOnly(Long id) {
+        Unternehmen u = em.find(Unternehmen.class, id);
+        em.merge(u);
+    }
+
+    @Transactional
+    public void mergeNew() {
+        ExtKey k = new ExtKey();
+        em.merge(k);
+    }
+
+    @Transactional
+    public void mergeOnlyCascade(Long id) {
+        Nur n = em.find(Nur.class, id);
+        nurRepository.save(n);
+    }
+
+    @Transactional
+    public void param(Unternehmen u) {
+        for (ExtKey ek : u.getExtKeys()) {
+            unternehmenRepository.save(u);
+        }
+    }
+}
+"""
+
+    def test_loaded_entities_need_no_save(self):
+        pr = Project({**self.MODEL, "src/main/java/a/svc/S.java": self.SRC})
+        changes, todo = sm.fix_redundant_merges(pr.root)
+        s = pr["src/main/java/a/svc/S.java"]
+        self.assertIn("ek.setU(master);\n            unternehmenRepository.flush();\n        }\n    }", s)   # save(slave) gone too
+        self.assertIn("return u;", s)
+        self.assertIn("Unternehmen u = unternehmenRepository.findById(id).get();\n        unternehmenRepository.save(u);", s)  # no tx
+        self.assertIn("em.merge(u);", s)                                                         # read-only tx
+        self.assertIn("em.persist(k);", s)
+        self.assertIn("nurRepository.save(n);", s)                                               # MERGE-only cascade
+        self.assertIn("for (ExtKey ek : u.getExtKeys()) {\n            unternehmenRepository.save(u);", s)
+        self.assertTrue(any("inside a loop over u.getExtKeys()" in x for x in todo))
+        self.assertEqual(len(changes), 4)
+        self.assertEqual(sm.fix_redundant_merges(pr.root)[0], [])
+        pr.close()
+
+    def test_merge_listener_only_while_needed(self):
+        files = dict(OpenJpaSemanticsTest.FILES)
+        files["web/src/main/java/at/x/web/S.java"] = ("package at.x.web;\n@Transactional\nclass S {\n  void a(Firma f) {\n"
+                                                     "    for (Kind k : f.getKinder()) {\n      firmaRepository.save(f);\n    }\n  }\n}\n")
+        pr = Project(files)
+        base = "core/src/main/java/at/x/core/model/hibernate/"
+        sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
+        self.assertTrue(pr.exists(base + "OpenJpaMergeEventListener.java"))
+        self.assertIn("replaceDefaultMerge(registry);", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        (pr.root / "web/src/main/java/at/x/web/S.java").write_text("package at.x.web;\nclass S {}\n")
+        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
+        self.assertFalse(pr.exists(base + "OpenJpaMergeEventListener.java"))
+        integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
+        self.assertNotIn("MergeEventListener", integrator)
+        self.assertIn("hibernate.event.merge.entity_copy_observer=allow", pr["core/src/main/resources/hibernate.properties"])
         pr.close()
 
 

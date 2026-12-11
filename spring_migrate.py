@@ -35,11 +35,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.6.0"
+__version__ = "2.6.1"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.6.1", "Code first, merge(): save()/saveAndFlush()/merge() of an entity loaded in the same transactional method is "
+              "removed (saveAndFlush -> flush(); no MERGE-only cascades), merge() of a new entity -> persist(); "
+              "OpenJpaMergeEventListener is only generated while risky calls remain (reported: save in a loop over an "
+              "entity's collection, merge after adding to its collections), otherwise Hibernate's documented "
+              "hibernate.event.merge.entity_copy_observer=allow covers several copies of a row in one merge()"),
     ("2.6.0", "OpenJPA -> Hibernate code first (--openjpa-compat code, the default): early persist()/save*()/saveAll*() are "
               "moved behind the code that fills the entity (the rest is reported with the reason), @DynamicUpdate goes on "
               "the entities that bulk UPDATEs change instead of a global setting, the early-persist emulation and "
@@ -590,6 +595,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
                 ec_, et_ = fix_early_persists(root)
                 changes += ec_
                 todo_extra += et_
+                mc_, mt_ = fix_redundant_merges(root)
+                changes += mc_
+                todo_extra += mt_
             sc_, st_ = fix_openjpa_semantics(root, boot_line, missing_refs, compat)
             changes += sc_
             todo_extra += st_
@@ -951,6 +959,9 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     compat = compat or read_state(root).get("openjpa_compat") or "code"
     if compat != "listeners":
         c, t = fix_early_persists(root)
+        changes += c
+        todo += t
+        c, t = fix_redundant_merges(root)
         changes += c
         todo += t
     if semantics:
@@ -1923,7 +1934,7 @@ def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hiberna
 
 
 def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = False, deferred: bool = True,
-                       global_dynamic: bool = True) -> dict:
+                       global_dynamic: bool = True, merge_listener: bool = True) -> dict:
     """The generated classes. deferred: early persist() emulation (insert state at flush, check_nullability off);
     global_dynamic: dynamic-update for every entity. Both off in --openjpa-compat code once the code no longer needs them."""
     if hibernate5:
@@ -1965,6 +1976,12 @@ def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = Fal
             integ = _cut_part(integ, f"        registry.prependListeners(EventType.{t}, listener);\n", "")
             integ = _cut_part(integ, f"                ensure(registry, EventType.{t}, listener);\n", "")
         integ = integ.replace("OpenJpaInsertStateListener", "OpenJpaDeleteReferencesListener")
+    if not merge_listener:
+        del raw["OpenJpaMergeEventListener.java"]
+        integ = _cut_part(integ, "                replaceDefaultMerge(registry);\n", "")
+        integ = re.sub(r"    /\*\* merge\(\) of managed entities like OpenJPA.*?\n    }\n\n", "", integ, count=1, flags=re.S)
+        integ = _cut_part(integ, "import org.hibernate.event.internal.DefaultMergeEventListener;\n", "")
+        integ = _cut_part(integ, "import org.hibernate.event.spi.MergeEventListener;\n", "")
     raw["OpenJpaSemanticsIntegrator.java"] = integ
     return {k: organize_imports(v) for k, v in raw.items()}
 
@@ -2081,13 +2098,15 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         if missing_refs is None else missing_refs == "null"
     compat = compat or read_state(root).get("openjpa_compat") or "code"
     if compat == "listeners":
-        deferred, global_dynamic, early = True, True, []
+        deferred, global_dynamic, early, merges = True, True, [], []
     else:
         early = fix_early_persists(root, apply=False)[1]
+        merges = fix_redundant_merges(root, apply=False)[1]
         deferred, global_dynamic = bool(early), False
-    variants = [_semantics_sources(pkg, h5, rn, d, g) for h5 in (True, False) for rn in (True, False)
-                for d in (True, False) for g in (True, False)]
-    generated = _semantics_sources(pkg, hibernate5, refs_null, deferred, global_dynamic)
+    merge_listener = compat == "listeners" or bool(merges)
+    variants = [_semantics_sources(pkg, h5, rn, d, g, ml) for h5 in (True, False) for rn in (True, False)
+                for d in (True, False) for g in (True, False) for ml in (True, False)]
+    generated = _semantics_sources(pkg, hibernate5, refs_null, deferred, global_dynamic, merge_listener)
     for name, text in generated.items():
         c_, t_ = write_generated(src_dir / name, text, root, f"OpenJPA semantics for Hibernate {'5.6' if hibernate5 else '6/7'}",
                                  SEMANTICS_FEATURES.get(name, []), tuple(v[name] for v in variants if name in v))
@@ -2102,13 +2121,17 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         if early:
             todo.append(f"{len(early)} early persist(s) could not be rewritten automatically (listed above) - until they are fixed, "
                         f"OpenJpaInsertStateListener and hibernate.check_nullability=false stay generated and emulate OpenJPA for them")
+        if merges:
+            todo.append(f"{len(merges)} save()/merge() call(s) that may hit an already loaded entity (listed above) - until they are "
+                        f"resolved, OpenJpaMergeEventListener stays generated (merge() of a loaded entity only cascades, as in OpenJPA)")
         bc_, bt_ = fix_bulk_update_entities(root)
         changes += bc_
         todo += bt_
         if changes:
             todo.append("OpenJPA compatibility that is still generated, because no code change can replace it safely: "
                         "OpenJpaDeleteReferencesListener (delete without nulling NOT NULL references, no foreign keys in the "
-                        "database), OpenJpaMergeEventListener (merge() of managed entities only cascades), OpenJpaPersistEventListener "
+                        "database), " + ("OpenJpaMergeEventListener (merge() of managed entities only cascades), " if merge_listener else "")
+                        + "OpenJpaPersistEventListener "
                         "(persist cascade onto detached entities), OpenJpaLoadEventListener (objects already in the session win)"
                         + (", not-found=ignore on references (--openjpa-missing-references null)" if refs_null else ""))
     pc_, pt_ = fix_proxy_validation(root, mod, pkg, src_dir, hibernate5)
@@ -2149,6 +2172,22 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         hp.parent.mkdir(parents=True, exist_ok=True)
         write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "") + add)
         changes.append(f"{rel(hp, root)}: hibernate.check_nullability=false (NOT NULL checked by the database at INSERT, like OpenJPA)")
+    hpt = read(hp) or "" if hp.exists() else ""
+    copies = re.compile(r"(?m)^# spring-migrate: several copies of the same row in one merge\(\).*\n(?:#.*\n)*"
+                        r"hibernate\.event\.merge\.entity_copy_observer=allow\n?")
+    if not merge_listener and not re.search(r"(?m)^\s*hibernate\.event\.merge\.entity_copy_observer\s*[=:]", hpt):
+        add = ("# spring-migrate: several copies of the same row in one merge() (a detached graph that reaches a row twice) are\n"
+               "# merged, as OpenJPA did - Hibernate's documented setting for it (default: exception)\n"
+               "hibernate.event.merge.entity_copy_observer=allow\n")
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "") + add)
+        changes.append(f"{rel(hp, root)}: hibernate.event.merge.entity_copy_observer=allow (several copies of a row in one merge())")
+    elif merge_listener and copies.search(hpt):
+        new = copies.sub("", hpt).strip("\n")
+        if new:
+            write_file(hp, new + "\n")
+        else:
+            hp.unlink()
     # an explicit setting elsewhere overrides hibernate.properties
     for f in (config_files(root, include_test=False) + [x for x in walk(root) if x.name == "persistence.xml" and "/src/main/" in x.as_posix()]
               if deferred else []):
@@ -3134,6 +3173,182 @@ def fix_bulk_update_entities(root: Path) -> tuple[list[str], list[str]]:
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: @DynamicUpdate - bulk UPDATEs change this entity ({', '.join(sorted(where)[:3])}); "
                            f"Hibernate would overwrite their columns with the loaded values, OpenJPA wrote only changed columns")
+    return changes, todo
+
+
+# --------------------------------------------------------------------------- #
+# save()/saveAndFlush()/merge() of an entity that is already managed: redundant in JPA (the change is flushed anyway),
+# but Hibernate copies the entity onto itself and rebuilds its collections - a loop over one of them then fails with a
+# ConcurrentModificationException, new children can be inserted twice. OpenJPA only cascaded. The Hibernate way is not
+# to call it: removed where the entity is provably managed. merge() of a new entity becomes persist().
+# --------------------------------------------------------------------------- #
+_LOAD_EXPR = re.compile(r"\.\s*(?:findById\s*\(.*\)\s*\.\s*(?:get|orElseThrow|orElseGet|orElse)|getById|getReferenceById|getOne"
+                        r"|getReference|find|load\w*|find\w*By\w*|get\w*By\w*|getSingleResult|merge)\s*\(")
+_METHOD_RX = re.compile(r"(?P<pre>(?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:(?:public|protected|private|static|final|"
+                        r"synchronized|abstract|default)\s+)*(?:<[^>]+>\s+)?[\w.<>\[\],? ]+?\s+(?P<name>\w+)\s*\((?P<params>[^;{}]*)\)"
+                        r"\s*(?:throws\s+[\w.,\s]+)?\{")
+_SAVE_STMT = re.compile(r"(?:(?P<decl>[A-Z][\w.<>]*\s+)?(?P<lhs>[\w$]+)\s*=\s*|(?P<ret>return\s+))?(?P<recv>(?:this\s*\.\s*)?[\w$]+"
+                        r"(?:\s*\(\s*\))?)\s*\.\s*(?P<op>save|saveAndFlush|merge)\s*\(\s*(?P<var>[\w$]+)\s*\)\s*;")
+
+
+def _tx_ok(annotations: str) -> bool | None:
+    """True/False when the annotations say (not) transactional, None when they say nothing."""
+    m = re.search(r"@(?:[\w.]+\.)?(?:Transactional|DataJpaTest)\b(\s*\((?:[^()]|\([^()]*\))*\))?", annotations)
+    if not m:
+        return None
+    args = m.group(1) or ""
+    return not re.search(r"readOnly\s*=\s*true|Propagation\.(?:NEVER|NOT_SUPPORTED|SUPPORTS)", args)
+
+
+def _entity_mappings(root: Path):
+    files, parents, entities = {}, {}, set()
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
+            continue
+        cm = re.search(r"\bclass\s+(\w+)(?:<[^>]*>)?(?:\s+extends\s+([\w.]+))?", t)
+        if cm:
+            files[cm.group(1)] = p
+            parents[cm.group(1)] = cm.group(2).rsplit(".", 1)[-1] if cm.group(2) else None
+            if re.search(r"@(?:[\w.]+\.)?Entity\b", t):
+                entities.add(cm.group(1))
+    return files, parents, entities
+
+
+def _merge_only_cascade(name: str, files: dict, parents: dict) -> bool:
+    """A relationship cascades MERGE but not PERSIST: without the save() its new children would not be written."""
+    seen = set()
+    while name and name in files and name not in seen:
+        seen.add(name)
+        code = java_code_mask(read(files[name]) or "")
+        for m in re.finditer(r"cascade\s*=\s*(\{[^}]*\}|[\w.]+)", code):
+            if "MERGE" in m.group(1) and not re.search(r"\b(?:PERSIST|ALL)\b", m.group(1)):
+                return True
+        name = parents.get(name)
+    return False
+
+
+def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dict, root: Path | None = None):
+    """[('remove'|'flush'|'alias'|'return'|'persist'|'risk', start, end, var, op, replacement_or_reason)] for one file."""
+    mask = java_code_mask(text)
+    out = []
+    class_tx = None
+    for cm in re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)+)(?:(?:public|final|abstract)\s+)*class\s+\w+", mask):
+        class_tx = class_tx or _tx_ok(cm.group(1))
+    for mm in _METHOD_RX.finditer(mask):
+        if mm.group("name") in ("if", "for", "while", "switch", "catch", "synchronized", "return", "new"):
+            continue
+        b0 = mm.end() - 1
+        b1 = _match_close(mask, b0)
+        body = mask[b0:b1]
+        tx = _tx_ok(mm.group("pre"))
+        tx = class_tx if tx is None else tx
+        managed: dict[str, int] = {}
+        fresh: dict[str, int] = {}
+        loops = []
+        for d in re.finditer(r"(?<![\w.$])(?P<type>[A-Z]\w*)\s+(?P<var>[\w$]+)\s*=\s*(?P<expr>[^;]+);", body):
+            if d.group("type") in entities and re.match(r"new\s", d.group("expr").strip()):
+                fresh[d.group("var")] = d.start()
+            elif d.group("type") in entities and _LOAD_EXPR.search(d.group("expr")) and "new " not in d.group("expr"):
+                managed[d.group("var")] = d.start()
+        for f in re.finditer(r"\bfor\s*\(\s*(?:final\s+)?(?P<type>[A-Z][\w.<>]*)\s+(?P<var>[\w$]+)\s*:", body):
+            head_end = _match_close(body, body.index("(", f.start()))
+            it = body[f.end():head_end]
+            after = _statement_end(body, head_end + 1, len(body)) if head_end + 1 < len(body) else len(body)
+            loops.append((f.start(), after, it))
+            if f.group("type") in entities and (_LOAD_EXPR.search(it) or re.search(r"getResultList|findAll", it) or any(
+                    re.search(rf"\b{re.escape(v)}\s*\.\s*get\w+\s*\(", it) for v in managed)):
+                managed[f.group("var")] = f.start()
+        for v in list(managed) + list(fresh):
+            for a in re.finditer(rf"(?<![\w.$]){re.escape(v)}\s*=[^=]", body):
+                stmt_start = max(body.rfind(";", 0, a.start()), body.rfind("{", 0, a.start()), body.rfind("}", 0, a.start()))
+                stmt = body[stmt_start + 1: body.find(";", a.start()) + 1]
+                if (managed.get(v, fresh.get(v)) or 0) >= a.start() - len(v) - 40 and re.search(r"[A-Z]\w*\s+" + re.escape(v) + r"\s*=", stmt):
+                    continue                         # the declaration itself
+                if re.search(rf"^\s*{re.escape(v)}\s*=\s*[\w$.()]+\s*\.\s*(?:save|saveAndFlush|merge)\s*\(\s*{re.escape(v)}\s*\)\s*;", stmt):
+                    continue
+                managed.pop(v, None)
+                fresh.pop(v, None)
+        for sm_ in _SAVE_STMT.finditer(body):
+            lead = body[:sm_.start()].rstrip()
+            if lead and lead[-1] not in ";{}":
+                continue
+            v, op, recv = sm_.group("var"), sm_.group("op"), sm_.group("recv")
+            if op == "merge" and not re.search(r"em\b|entityManager|session", recv, re.I) and not _repo_receiver(mask, recv):
+                continue
+            if op != "merge" and not _repo_receiver(mask, recv):
+                continue
+            s, e = b0 + sm_.start(), b0 + sm_.end()
+            decl_t = next((d.group(1) for d in re.finditer(rf"(?<![\w.$])([A-Z]\w*)\s+{re.escape(v)}\s*[=:;,)]",
+                                                         mm.group("params") + ")" + body)), None)
+            if v in managed and managed[v] < sm_.start() and tx and decl_t in entities and not _merge_only_cascade(decl_t, files, parents):
+                if sm_.group("ret"):
+                    out.append(("return", s, e, v, op, f"return {v};"))
+                elif sm_.group("decl") and sm_.group("lhs") != v:
+                    out.append(("alias", s, e, v, op, f"{sm_.group('decl').strip()} {sm_.group('lhs')} = {v};"))
+                elif sm_.group("lhs") and sm_.group("lhs") != v:
+                    out.append(("alias", s, e, v, op, f"{sm_.group('lhs')} = {v};"))
+                elif op == "saveAndFlush":
+                    out.append(("flush", s, e, v, op, f"{recv.strip()}.flush();"))
+                else:
+                    out.append(("remove", s, e, v, op, ""))
+                continue
+            if op == "merge" and v in fresh and fresh[v] < sm_.start() and not sm_.group("lhs") and not sm_.group("ret") \
+                    and not re.search(rf"\.\s*(?:persist|save\w*|merge)\s*\(\s*{re.escape(v)}\s*\)", body[fresh[v]:sm_.start()]):
+                out.append(("persist", s, e, v, op, f"{recv.strip()}.persist({v});"))
+                continue
+            if v in fresh:
+                continue
+            for (l0, l1, it) in loops:
+                if l0 < sm_.start() < l1 and re.search(r"\.\s*get\w+\s*\(\s*\)", it):
+                    out.append(("risk", s, e, v, op, f"{op}({v}) inside a loop over {_norm(it)[:50]} - if {v} is already loaded, "
+                                f"Hibernate rebuilds its collections and the loop can fail (ConcurrentModificationException); "
+                                f"a loaded entity needs no {op}()"))
+                    break
+            else:
+                if op == "merge" and re.search(rf"\b{re.escape(v)}\s*\.\s*(?:get\w+\s*\(\s*\)\s*\.\s*add|add\w+)\s*\(", body[:sm_.start()]):
+                    out.append(("risk", s, e, v, op, f"merge({v}) after adding to its collections - if {v} is already loaded, "
+                                f"the new elements can be inserted twice; a loaded entity needs no merge()"))
+    return out
+
+
+def fix_redundant_merges(root: Path, apply: bool = True) -> tuple[list[str], list[str]]:
+    """Remove save()/saveAndFlush()/merge() of entities that are provably managed (loaded in the same transactional method,
+    no MERGE-only cascade); merge() of a new entity -> persist(); report the risky rest. apply=False: report only."""
+    changes, todo = [], []
+    files, parents, entities = _entity_mappings(root)
+    if not entities:
+        return changes, todo
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*(?:save|saveAndFlush|merge)\s*\(", t):
+            continue
+        found = analyze_redundant_merges(t, entities, files, parents)
+        new = t
+        for kind, s, e, v, op, repl in sorted(found, key=lambda f: -f[1]):
+            where = f"{rel(p, root)}:{_line_of(t, s)}"
+            if kind == "risk":
+                todo.append(f"{where}: {repl}")
+                continue
+            if not apply:
+                todo.append(f"{where}: {op}({v}) of a {'new' if kind == 'persist' else 'loaded'} entity")
+                continue
+            ls = new.rfind("\n", 0, s) + 1
+            nl = new.find("\n", e)
+            nl = len(new) if nl < 0 else nl
+            if kind == "remove" and not new[ls:s].strip() and not new[e:nl].strip():
+                new = new[:ls] + new[nl + 1:]
+            else:
+                new = new[:s] + repl + new[e:]
+            changes.append(f"{where}: " + {
+                "remove": f"{op}({v}) removed - {v} is loaded in this transaction, its changes are written at flush "
+                          f"(Hibernate's merge() would rebuild its collections)",
+                "flush": f"saveAndFlush({v}) -> flush() - {v} is loaded in this transaction",
+                "alias": f"{op}({v}) of a loaded entity replaced by {v} itself",
+                "return": f"{op}({v}) of a loaded entity replaced by {v} itself",
+                "persist": f"merge({v}) of a new entity -> persist({v}) (merge() would insert a copy)"}[kind])
+        if apply and new != t:
+            write_file(p, new)
     return changes, todo
 
 

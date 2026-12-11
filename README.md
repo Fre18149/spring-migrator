@@ -328,14 +328,22 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   their caller fills afterwards are reported too. Collection changes after the call are fine (Hibernate writes
   collections at flush). Once no early persist is left, `OpenJpaInsertStateListener` and
   `hibernate.check_nullability=false` are removed.
+- *`save()` / `merge()` of a loaded entity* - redundant in JPA (the change is written at flush), but Hibernate copies the
+  entity onto itself and rebuilds its collections: a loop over one of them fails with a ConcurrentModificationException
+  (OpenJPA only cascaded). Removed where the entity is provably loaded in the same transactional method and no relation
+  cascades MERGE without PERSIST: `save(x)`/`merge(x)` disappear, `saveAndFlush(x)` becomes `flush()`, `return
+  repo.save(x)` becomes `return x`; `merge()` of a new entity becomes `persist()`. Calls where that is not provable but
+  risky (in a loop over an entity's collection, `merge()` after adding to its collections) are reported, and only while
+  they exist `OpenJpaMergeEventListener` stays generated; otherwise Hibernate's documented
+  `hibernate.event.merge.entity_copy_observer=allow` covers several copies of a row in one `merge()`.
 - *Bulk updates* - entities changed by JPQL or native `UPDATE ... SET` get `@DynamicUpdate` (OpenJPA wrote only changed
   columns; Hibernate would overwrite the bulk-updated columns with the loaded values) - only these, not every entity.
 - *Entity class of a proxy* - `Hibernate.getClass(x)` on Hibernate 6/7 (`EntityClasses.of(x)` only while on 5.6, where
   `Hibernate.getClass` is not generic); `createNativeQuery(sql, Long.class)` likewise only needs a helper on 5.6.
 
 Still generated, because no code change replaces them safely, and listed in the report: deleting without nulling NOT NULL
-references (no foreign keys in the database), `merge()` of managed entities only cascading, a persist cascade onto
-detached entities, objects already in the session winning for references to missing rows. `--openjpa-compat listeners`
+references (no foreign keys in the database), a persist cascade onto detached entities, objects already in the session
+winning for references to missing rows. `--openjpa-compat listeners`
 keeps the code unchanged and emulates OpenJPA as described below.
 
 **OpenJPA's `persist()` semantics on Hibernate** (on by default, `--no-openjpa-semantics` to opt out). OpenJPA writes a
