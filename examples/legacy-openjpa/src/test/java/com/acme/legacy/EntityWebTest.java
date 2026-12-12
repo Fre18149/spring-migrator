@@ -43,7 +43,9 @@ class EntityWebTest {
             {"/dirty/1", "200 p1"},
             {"/distinct", "200 [p1, p2] [1]"},
             {"/holidays", "200 2,1,1"},
-            {"/averages", "200 2,3,1"}
+            {"/averages", "200 2,3,1"},
+            {"/fetch", "200 1,2,2,1/2"},
+            {"/bulk", "200 2"}
         };
         for (String[] c : cases) {
             HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + c[0])).build(),

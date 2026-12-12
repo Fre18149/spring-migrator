@@ -2878,7 +2878,7 @@ class BuilderTest(unittest.TestCase):
     def capture(self, **kw):
         seen = []
         old = sm.run
-        sm.run = lambda cmd, cwd, log, env: seen.append(cmd) or 0
+        sm.run = lambda cmd, cwd, log, env, **kw: seen.append(cmd) or 0
         try:
             b = sm.Builder(Path("."), "maven", {}, Path(tempfile.mkdtemp()), ["-s", "corp.xml"], None, **kw)
             b.rewrite("s", ["R"], ["a:b:1"], dry=False)
@@ -2903,7 +2903,7 @@ class BuilderTest(unittest.TestCase):
     def test_strict_gate_keeps_every_check(self):
         seen = []
         old = sm.run
-        sm.run = lambda cmd, cwd, log, env: seen.append(cmd) or 0
+        sm.run = lambda cmd, cwd, log, env, **kw: seen.append(cmd) or 0
         try:
             b = sm.Builder(Path("."), "maven", {}, Path(tempfile.mkdtemp()), ["-s", "corp.xml"], None)
             ok, _, _, _ = sm.run_strict_gate(Path("."), b, "s", ["ci", "strict"], True, Path("."))
@@ -2926,7 +2926,7 @@ class BuilderTest(unittest.TestCase):
         seen = []
         old = sm.run
         log_dir = Path(tempfile.mkdtemp())
-        def fake(cmd, cwd, log, env):
+        def fake(cmd, cwd, log, env, **kw):
             seen.append(cmd)
             log.write_text("[ERROR] No plugin found for prefix 'spotless' in the current project" if len(seen) > 1 else "ok")
             return 0 if len(seen) == 1 else 1
@@ -3709,6 +3709,305 @@ class JpqlAvgTypesTest(unittest.TestCase):
         pr.close()
 
 
+
+class FetchJoinTest(unittest.TestCase):
+    PA = """
+        package a;
+
+        import java.util.List;
+        import javax.persistence.*;
+
+        @Entity
+        @NamedQuery(name = "Pa.withChildren", query = "select p from Pa p left join fetch p.chs where p.name = :n")
+        public class Pa {
+            @Id private Long id;
+            private String name;
+            @OneToMany(mappedBy = "pa") private List<Ch> chs;
+            @ManyToOne private Owner owner;
+        }
+        """
+    CH = """
+        package a;
+
+        import javax.persistence.*;
+
+        @Entity
+        public class Ch {
+            @Id private Long id;
+            private String name;
+            @ManyToOne private Pa pa;
+        }
+        """
+    OWNER = """
+        package a;
+
+        import javax.persistence.*;
+
+        @Entity
+        public class Owner {
+            @Id private Long id;
+            private String name;
+        }
+        """
+    PAIR = """
+        package a;
+
+        import javax.persistence.*;
+
+        @Entity
+        public class Pair {
+            @EmbeddedId private PairId id;
+            @ManyToOne private Pa pa;
+        }
+        """
+    REPO = """
+        package a;
+
+        import java.util.List;
+        import org.springframework.data.domain.Page;
+        import org.springframework.data.domain.Pageable;
+        import org.springframework.data.jpa.repository.JpaRepository;
+        import org.springframework.data.jpa.repository.Query;
+        import org.springframework.data.jpa.repository.QueryHints;
+        import javax.persistence.QueryHint;
+
+        public interface PaRepository extends JpaRepository<Pa, Long> {
+            @Query("select p from Pa p left join fetch p.chs order by p.name")
+            Page<Pa> page(Pageable pageable);
+
+            @Query(value = "select p from Pa p left join fetch p.chs c where c.name = ?1", countQuery = "select count(p) from Pa p left join fetch p.chs")
+            Page<Pa> pageCounted(String name, Pageable pageable);
+
+            @Query("select p from Pa p left join fetch p.chs c where c.name like ?1 order by c.name")
+            Page<Pa> pageByChild(String name, Pageable pageable);
+
+            @Query("select count(p) from Pa p left join fetch p.chs")
+            long countAll();
+
+            @Query("select p from Pa p join fetch p.chs where p.name = ?1")
+            List<Pa> byName(String name);
+
+            @QueryHints({@QueryHint(name = "org.hibernate.readOnly", value = "true")})
+            @Query("select p from Pa p join fetch p.chs")
+            List<Pa> readOnly();
+
+            @Query("select p from Pa p join fetch p.owner")
+            List<Pa> withOwner();
+
+            @Query("select distinct p from Pa p join fetch p.chs")
+            List<Pa> distinctAlready();
+
+            @Query(value = "select * from pa p join ch c on c.pa_id = p.id", nativeQuery = true)
+            List<Pa> nat();
+        }
+        """
+    DAO = """
+        package a;
+
+        import java.util.List;
+        import javax.persistence.EntityManager;
+        import javax.persistence.TypedQuery;
+
+        public class PaDao {
+            private static final String ALL = "select p from Pa p join fetch p.chs";
+            private EntityManager em;
+
+            List<Pa> a() { return em.createQuery("select p from Pa p join fetch p.chs order by p.name", Pa.class).getResultList(); }
+            Object b() { return em.createQuery("select count(p) from Pa p join fetch p.chs where p.name = :n").setParameter("n", "x").getSingleResult(); }
+            List<?> c() { return em.createQuery("select c.name, c.pa.name from Ch c left join fetch c.pa").getResultList(); }
+            Object d() { return em.createQuery("select count(c) from Pa p join fetch p.chs c").getSingleResult(); }
+            List<Pa> e(int first) { return em.createQuery("select p from Pa p left join fetch p.chs", Pa.class).setFirstResult(first).setMaxResults(10).getResultList(); }
+            List<Pa> f() {
+                TypedQuery<Pa> q = em.createQuery("select p from Pa p left join fetch p.chs where p.id > 0", Pa.class);
+                q.setMaxResults(5);
+                return q.getResultList();
+            }
+            List<Pa> g() { return em.createNamedQuery("Pa.withChildren", Pa.class).setParameter("n", "x").setMaxResults(3).getResultList(); }
+            List<Pa> h() { return em.createQuery(ALL, Pa.class).getResultList(); }
+            int i() { return em.createQuery("update Ch c set c.name = 'x' where c.pa.name = :n and c.name <> 'y'").setParameter("n", "p").executeUpdate(); }
+            int j() { return em.createQuery("delete from Ch c where c.pa.owner.name = ?1").setParameter(1, "o").executeUpdate(); }
+            int k() { return em.createQuery("delete from Ch c where c.pa.id = ?1").setParameter(1, 1L).executeUpdate(); }
+            int l() { return em.createQuery("delete from Pair x where x.pa.name = ?1").setParameter(1, "p").executeUpdate(); }
+            int m() { return em.createQuery("update Ch c set c.name = 'x'").executeUpdate(); }
+        }
+        """
+    ORM = ('<entity-mappings>\n'
+           '  <named-query name="Pa.xmlAll">\n    <query>select p from Pa p join fetch p.chs</query>\n  </named-query>\n'
+           '  <named-query name="Ch.xmlDelete">\n    <query><![CDATA[delete from Ch c where c.pa.name = :n]]></query>\n'
+           '  </named-query>\n'
+           '  <named-query name="Pa.xmlCount">\n    <query>select count(p) from Pa p left join fetch p.chs</query>\n'
+           '  </named-query>\n</entity-mappings>\n')
+
+    def project(self):
+        return Project({"src/main/java/a/Pa.java": self.PA, "src/main/java/a/Ch.java": self.CH,
+                        "src/main/java/a/Owner.java": self.OWNER, "src/main/java/a/Pair.java": self.PAIR,
+                        "src/main/java/a/PaRepository.java": self.REPO, "src/main/java/a/PaDao.java": self.DAO,
+                        "src/main/resources/META-INF/orm.xml": self.ORM})
+
+    def files(self, pr):
+        return {f: pr[f] for f in ("src/main/java/a/Pa.java", "src/main/java/a/PaRepository.java",
+                                   "src/main/java/a/PaDao.java", "src/main/resources/META-INF/orm.xml")}
+
+    def test_fetch_join_without_its_owner(self):
+        pr = self.project()
+        changes, todo = sm.fix_fetch_joins(pr.root, count_queries=True)
+        repo, dao, orm = pr["src/main/java/a/PaRepository.java"], pr["src/main/java/a/PaDao.java"], pr["src/main/resources/META-INF/orm.xml"]
+        # OpenJPA left the fetch join out of the SQL: the whole join goes
+        self.assertIn('@Query("select count(p) from Pa p")\n    long countAll();', repo)
+        self.assertIn('"select count(p) from Pa p where p.name = :n"', dao)
+        self.assertIn('"select c.name, c.pa.name from Ch c"', dao)
+        self.assertIn('"select count(c) from Pa p join p.chs c"', dao)           # its alias is used: only fetch goes
+        self.assertIn("<query>select count(p) from Pa p</query>", orm)
+        self.assertIn('countQuery = "select count(p) from Pa p")\n    Page<Pa> pageCounted', repo)
+        # Spring Data 2.7 derives the count of a Page query with its fetch joins: OpenJPA's count instead
+        self.assertIn('@Query(value = "select p from Pa p left join fetch p.chs order by p.name", '
+                      'countQuery = "select count(p) from Pa p")\n    Page<Pa> page(', repo)
+        self.assertIn('@Query(value = "select p from Pa p left join fetch p.chs c where c.name like ?1 order by c.name", '
+                      'countQuery = "select count(distinct p) from Pa p left join p.chs c where c.name like ?1")', repo)
+        self.assertIn('"select p from Pa p join fetch p.chs order by p.name", Pa.class', dao)   # selected: kept
+        self.assertIn('@Query("select p from Pa p join fetch p.owner")', repo)
+        self.assertEqual(len(changes), 8, changes)
+        self.assertEqual(todo, [])
+        before = self.files(pr)
+        self.assertEqual(sm.fix_fetch_joins(pr.root, count_queries=True), ([], []))       # idempotent
+        self.assertEqual(before, self.files(pr))
+        pr.close()
+
+    def test_count_query_only_for_spring_data_2(self):
+        pr = self.project()
+        changes, _ = sm.fix_fetch_joins(pr.root)
+        self.assertIn('@Query("select p from Pa p left join fetch p.chs order by p.name")\n    Page<Pa> page(',
+                      pr["src/main/java/a/PaRepository.java"])
+        self.assertEqual(len(changes), 6, changes)
+        pr.close()
+
+    def test_collection_fetch_once_per_entity_on_hibernate5(self):
+        pr = self.project()
+        sm.fix_fetch_joins(pr.root, count_queries=True)
+        after_a = self.files(pr)
+        changes, todo = sm.fix_fetch_join_duplicates(pr.root)
+        repo, dao, orm, pa = (pr["src/main/java/a/PaRepository.java"], pr["src/main/java/a/PaDao.java"],
+                              pr["src/main/resources/META-INF/orm.xml"], pr["src/main/java/a/Pa.java"])
+        hint = '@QueryHint(name = "hibernate.query.passDistinctThrough", value = "false")'
+        self.assertIn(f'@QueryHints({hint})\n    @Query(value = "select distinct p from Pa p left join fetch p.chs order by p.name"', repo)
+        self.assertIn(f'@QueryHints({hint})\n    @Query("select distinct p from Pa p join fetch p.chs where p.name = ?1")', repo)
+        self.assertIn('@QueryHints({@QueryHint(name = "org.hibernate.readOnly", value = "true"), ' + hint + '})\n'
+                      '    @Query("select distinct p from Pa p join fetch p.chs")\n    List<Pa> readOnly', repo)
+        self.assertIn('@Query("select p from Pa p join fetch p.owner")', repo)              # to-one: one row per p
+        self.assertIn('@Query("select distinct p from Pa p join fetch p.chs")\n    List<Pa> distinctAlready', repo)
+        self.assertIn('"select distinct p from Pa p join fetch p.chs order by p.name", Pa.class)'
+                      '.setHint("hibernate.query.passDistinctThrough", false).getResultList()', dao)
+        self.assertIn('TypedQuery<Pa> q = em.createQuery("select distinct p from Pa p left join fetch p.chs where p.id > 0", '
+                      'Pa.class).setHint("hibernate.query.passDistinctThrough", false);', dao)
+        self.assertIn('query = "select distinct p from Pa p left join fetch p.chs where p.name = :n", hints = ' + hint + ')', pa)
+        self.assertIn('<query>select distinct p from Pa p join fetch p.chs</query>\n'
+                      '    <hint name="hibernate.query.passDistinctThrough" value="false"/>\n  </named-query>', orm)
+        self.assertEqual(len(changes), 10, changes)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("ALL fetches a collection", todo[0])
+        before = self.files(pr)
+        self.assertEqual(sm.fix_fetch_join_duplicates(pr.root)[0], [])                         # idempotent
+        self.assertEqual(before, self.files(pr))
+        # Hibernate 6 returns each entity once by itself: distinct and hint go again
+        changes, _ = sm.fix_fetch_join_distinct(pr.root)
+        self.assertEqual(len(changes), 10, changes)
+        self.assertEqual(after_a, self.files(pr))
+        pr.close()
+
+    def test_paged_collection_fetch_on_hibernate74(self):
+        pr = self.project()
+        sm.fix_fetch_joins(pr.root)
+        changes, _ = sm.fix_paged_fetch_plan_cache(pr.root)
+        repo, dao = pr["src/main/java/a/PaRepository.java"], pr["src/main/java/a/PaDao.java"]
+        hint = '@QueryHint(name = "hibernate.query.plan.cacheable", value = "false")'
+        self.assertIn(f'@QueryHints({hint})\n    @Query("select p from Pa p left join fetch p.chs order by p.name")\n'
+                      '    Page<Pa> page(', repo)
+        self.assertIn(f'@QueryHints({hint})\n    @Query("select p from Pa p left join fetch p.chs c where c.name like ?1', repo)
+        self.assertIn('@Query("select p from Pa p join fetch p.chs where p.name = ?1")\n    List<Pa> byName', repo)
+        self.assertIn('"select p from Pa p left join fetch p.chs", Pa.class).setHint("hibernate.query.plan.cacheable", false)'
+                      '.setFirstResult(first)', dao)
+        self.assertIn('"select p from Pa p left join fetch p.chs where p.id > 0", Pa.class).setHint('
+                      '"hibernate.query.plan.cacheable", false);', dao)
+        self.assertIn('em.createNamedQuery("Pa.withChildren", Pa.class).setHint("hibernate.query.plan.cacheable", false)', dao)
+        self.assertIn('"select p from Pa p join fetch p.chs order by p.name", Pa.class).getResultList()', dao)  # not paged
+        self.assertEqual(len(changes), 6, changes)
+        before = self.files(pr)
+        self.assertEqual(sm.fix_paged_fetch_plan_cache(pr.root), ([], []))                     # idempotent
+        self.assertEqual(before, self.files(pr))
+        pr.close()
+
+    def test_bulk_statements_through_associations(self):
+        pr = self.project()
+        changes, todo = sm.fix_bulk_implicit_joins(pr.root)
+        dao, orm = pr["src/main/java/a/PaDao.java"], pr["src/main/resources/META-INF/orm.xml"]
+        self.assertIn('"update Ch c set c.name = \'x\' where c.id in (select c2.id from Ch c2 where c2.pa.name = :n and '
+                      'c2.name <> \'y\')"', dao)
+        self.assertIn('"delete from Ch c where c.id in (select c2.id from Ch c2 where c2.pa.owner.name = ?1)"', dao)
+        self.assertIn('"delete from Ch c where c.pa.id = ?1"', dao)                     # the foreign key: no join
+        self.assertIn('"update Ch c set c.name = \'x\'"', dao)
+        self.assertIn("<![CDATA[delete from Ch c where c.id in (select c2.id from Ch c2 where c2.pa.name = :n)]]>", orm)
+        self.assertEqual(len(changes), 3, changes)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("x.pa.name", todo[0])                                             # @EmbeddedId
+        before = self.files(pr)
+        self.assertEqual(sm.fix_bulk_implicit_joins(pr.root)[0], [])                    # idempotent
+        self.assertEqual(before, self.files(pr))
+        pr.close()
+
+    def test_hibernate5_distinct_hint_constants(self):
+        repo = """
+            package a;
+
+            import java.util.List;
+            import javax.persistence.QueryHint;
+            import org.hibernate.jpa.QueryHints;
+            import org.springframework.data.jpa.repository.Query;
+
+            public interface PaRepository extends org.springframework.data.jpa.repository.JpaRepository<Pa, Long> {
+                @org.springframework.data.jpa.repository.QueryHints(@QueryHint(name = QueryHints.HINT_PASS_DISTINCT_THROUGH, value = "false"))
+                @Query("select distinct p from Pa p left join fetch p.chs")
+                List<Pa> all();
+            }
+            """
+        dao = """
+            package a;
+
+            import java.util.List;
+            import javax.persistence.EntityManager;
+            import javax.persistence.TypedQuery;
+            import org.hibernate.jpa.QueryHints;
+
+            public class PaDao {
+                private EntityManager em;
+
+                List<Pa> a() {
+                    return em.createQuery("select distinct p from Pa p join fetch p.chs", Pa.class).setHint(QueryHints.HINT_PASS_DISTINCT_THROUGH, false).getResultList();
+                }
+                List<Pa> b() {
+                    TypedQuery<Pa> q = em.createQuery("select distinct p from Pa p join p.chs c where c.name = 'x'", Pa.class);
+                    q.setHint(QueryHints.HINT_PASS_DISTINCT_THROUGH, false);
+                    return q.setHint(QueryHints.HINT_FETCH_SIZE, 50).setHint(org.hibernate.annotations.QueryHints.PASS_DISTINCT_THROUGH, Boolean.FALSE).getResultList();
+                }
+            }
+            """
+        pr = Project({"src/main/java/a/Pa.java": self.PA, "src/main/java/a/Ch.java": self.CH,
+                      "src/main/java/a/Owner.java": self.OWNER, "src/main/java/a/PaRepository.java": repo,
+                      "src/main/java/a/PaDao.java": dao})
+        changes, todo = sm.fix_fetch_join_distinct(pr.root)
+        r, d = pr["src/main/java/a/PaRepository.java"], pr["src/main/java/a/PaDao.java"]
+        self.assertIn('{\n    @Query("select p from Pa p left join fetch p.chs")\n    List<Pa> all();', r)
+        self.assertNotIn("QueryHint", r)
+        self.assertIn('em.createQuery("select p from Pa p join fetch p.chs", Pa.class).getResultList();', d)
+        # not a fetch join: DISTINCT stays (Hibernate 6 sends it, as the query says), the constants go
+        self.assertIn('Pa.class);\n        return q.setHint(QueryHints.HINT_FETCH_SIZE, 50).getResultList();', d)
+        self.assertIn("import org.hibernate.jpa.QueryHints;", d)                    # HINT_FETCH_SIZE still uses it
+        self.assertEqual(len(changes), 3, changes)
+        self.assertEqual(todo, [])
+        model = sm.EntityModel(pr.root)                                             # fetched columns are selected
+        self.assertEqual(sm._distinct_order_by_fix("select distinct p from Pa p left join fetch p.chs c order by c.name",
+                                                   model), (None, None))
+        pr.close()
+
 class NativeQueryValuesTest(unittest.TestCase):
     DAO = """
         package a;
@@ -4025,3 +4324,230 @@ class EntityJsonTest(unittest.TestCase):
                       "src/main/java/a/App.java": self.APP, "src/main/java/a/model/Parent.java": self.PARENT})
         self.assertEqual(([], []), sm.fix_entity_json(pr.root, 5, from_openjpa=True))
         pr.close()
+
+
+class HangGuardTest(unittest.TestCase):
+    """A migration must end: no endless parsing loops, no build that waits forever, no network lookup that blocks."""
+
+    def quiet(self, fn, *a, **k):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = fn(*a, **k)
+        return r, out.getvalue()
+
+    def test_field_after_unbalanced_annotation_ends(self):
+        import threading
+        box = {}
+        t = threading.Thread(target=lambda: box.setdefault("r", sm.field_after('class A {\n  @Column(name = "x"\n  private int a;\n// end', 10)),
+                             daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "field_after loops on an unterminated annotation")
+        self.assertIsNone(box["r"])
+        self.assertEqual(sm.field_after('class A {\n  @Column(name = "x")\n  private int a;\n}', 10)[:2], ("int", "a"))
+
+    def test_walk_sees_changes_and_skips_tool_dirs(self):
+        pr = Project({"src/main/java/a/A.java": "class A {}", ".history/src/A_2024.java": "class A {}",
+                      "front/node_modules/x/y.js": "", ".m2/repository/p.pom": "", "target/gen/G.java": ""})
+        names = lambda: sorted(p.relative_to(pr.root).as_posix() for p in sm.walk(pr.root))
+        self.assertEqual(["src/main/java/a/A.java"], names())
+        (pr.root / "src/main/java/a/B.java").write_text("class B {}")
+        (pr.root / "src/main/java/b").mkdir()
+        (pr.root / "src/main/java/b/C.java").write_text("class C {}")
+        self.assertEqual(["src/main/java/a/A.java", "src/main/java/a/B.java", "src/main/java/b/C.java"], names())
+        (pr.root / "src/main/java/a/A.java").unlink()
+        self.assertEqual(["src/main/java/a/B.java", "src/main/java/b/C.java"], names())
+        pr.close()
+
+    def test_module_of_follows_new_build_files(self):
+        pr = Project({"pom.xml": "<project/>", "web/src/main/java/a/A.java": "class A {}"})
+        java = pr.root / "web/src/main/java/a/A.java"
+        self.assertEqual(pr.root, sm.module_of(java, pr.root))
+        sm.write_file(pr.root / "web/pom.xml", "<project/>")
+        self.assertEqual(pr.root / "web", sm.module_of(java, pr.root))
+        pr.close()
+
+    def test_silent_build_is_stopped_with_its_children(self):
+        import os
+        old = sm.IDLE_TIMEOUT
+        sm.IDLE_TIMEOUT = 3
+        log = Path(tempfile.mkdtemp()) / "x.log"
+        try:
+            # a parent that prints once and waits on a child that hangs: both must be gone afterwards
+            code, out = self.quiet(sm.run, [sys.executable, "-c",
+                                            "import subprocess, sys, time; print('started', flush=True); "
+                                            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); "
+                                            "print('child', c.pid, flush=True); c.wait()"], Path("."), log, dict(os.environ))
+        finally:
+            sm.IDLE_TIMEOUT = old
+        self.assertEqual(sm.TIMEOUT_EXIT, code)
+        text = log.read_text()
+        self.assertIn("STOPPED: no output", text)
+        self.assertIn("STOPPED", out)
+        child = int(re.search(r"child (\d+)", text).group(1))
+        if os.name != "nt":
+            import time
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except OSError:
+                    break
+                try:                                    # reaped by init only when it is a zombie of ours: check its state
+                    if Path(f"/proc/{child}/stat").read_text().split(")")[-1].split()[0] == "Z":
+                        break
+                except OSError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the hanging child process of the build is still running")
+
+    def test_finished_build_returns_its_exit_code(self):
+        import os
+        log = Path(tempfile.mkdtemp()) / "x.log"
+        code, out = self.quiet(sm.run, [sys.executable, "-c", "print('[INFO] Building a 1'); raise SystemExit(3)"],
+                               Path("."), log, dict(os.environ))
+        self.assertEqual(3, code)
+        self.assertIn("[INFO] Building a 1", log.read_text())
+        self.assertEqual("[INFO] Building a 1", sm._log_activity(log))
+        self.assertEqual("", out)
+
+    def test_progress_lines_while_a_build_runs(self):
+        import os
+        old = sm.HEARTBEAT
+        sm.HEARTBEAT = 1
+        log = Path(tempfile.mkdtemp()) / "x.log"
+        try:
+            code, out = self.quiet(sm.run, [sys.executable, "-c", "import time; print('[INFO] Running com.acme.SlowTest', flush=True); "
+                                                                  "time.sleep(5)"], Path("."), log, dict(os.environ), label="tests")
+        finally:
+            sm.HEARTBEAT = old
+        self.assertEqual(0, code)
+        self.assertIn("... tests: ", out)
+        self.assertIn("[INFO] Running com.acme.SlowTest", out)
+
+    def test_unreachable_host_is_asked_once(self):
+        import socket
+        import time
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)                       # accepts connections, never answers
+        url = f"http://127.0.0.1:{srv.getsockname()[1]}/maven-metadata.xml"
+        old = sm.OFFLINE
+        sm.OFFLINE = False
+        try:
+            t0 = time.time()
+            r, out = self.quiet(sm.http_get, url, timeout=1)
+            self.assertIsNone(r)
+            self.assertIn("not reachable", out)
+            t1 = time.time()
+            r, out = self.quiet(sm.http_get, url + "?2", timeout=1)
+            self.assertIsNone(r)
+            self.assertLess(time.time() - t1, 0.5)          # not asked again
+            self.assertLess(t1 - t0, 12)
+        finally:
+            sm.OFFLINE = old
+            sm._HOSTS_DOWN.clear()
+            srv.close()
+
+    def test_checkpoint_commits_skip_hooks_and_signing(self):
+        import os
+        import shutil
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+        pr = Project({"a.txt": "a"})
+        g = lambda *a: subprocess.run(["git", *a], cwd=pr.root, capture_output=True, text=True)
+        g("init", "-q")
+        g("config", "user.email", "t@example.invalid")
+        g("config", "user.name", "t")
+        g("config", "commit.gpgsign", "true")
+        g("config", "gpg.program", "false")            # signing would fail (or prompt for a passphrase)
+        hook = pr.root / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        sm.git(pr.root, "add", "-A")
+        sm.git(pr.root, "commit", "-q", "-m", "chore(migration): x")
+        self.assertIn("chore(migration): x", g("log", "--format=%s").stdout)
+        pr.close()
+
+    def test_sigterm_stops_the_running_build_too(self):
+        import os
+        import signal
+        import subprocess
+        import time
+        if os.name == "nt":
+            self.skipTest("POSIX signals")
+        tmp = Path(tempfile.mkdtemp())
+        log = tmp / "b.log"
+        script = (f"import os, sys; sys.path.insert(0, {str(Path(sm.__file__).parent)!r}); import spring_migrate as sm; "
+                  f"from pathlib import Path; sm._interrupt_on_signals()\n"
+                  f"try:\n    sm.run([sys.executable, '-c', 'import os, time; print(\"pid\", os.getpid(), flush=True); time.sleep(600)'], "
+                  f"Path('.'), Path({str(log)!r}), dict(os.environ))\n"
+                  f"except KeyboardInterrupt:\n    print('stopped', flush=True)\n")
+        cli = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        for _ in range(100):
+            m = re.search(r"pid (\d+)", log.read_text() if log.exists() else "")
+            if m:
+                break
+            time.sleep(0.1)
+        self.assertTrue(m, "the build did not start")
+        cli.send_signal(signal.SIGTERM)
+        out, _ = cli.communicate(timeout=60)
+        self.assertIn("stopped", out)
+        build = int(m.group(1))
+        for _ in range(50):
+            try:
+                os.kill(build, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the build kept running after the CLI was terminated")
+
+    def test_stalled_python_step_leaves_its_stack(self):
+        import time
+        f = (Path(tempfile.mkdtemp()) / "stacks.log").open("w+", encoding="utf-8")
+        old = sm.PY_STALL, sm._STALL["file"]
+        sm.PY_STALL, sm._STALL["file"] = 1, f
+        try:
+            sm._stall_watch(True)
+            t0 = time.time()
+            while time.time() - t0 < 2.5:          # a step that does not come back
+                pass
+        finally:
+            sm._stall_watch(False)
+            sm.PY_STALL, sm._STALL["file"] = old
+        f.seek(0)
+        dump = f.read()
+        f.close()
+        self.assertIn("test_stalled_python_step_leaves_its_stack", dump)
+        self.assertIn("most recent call first", dump)
+
+    def test_progress_names_the_running_function(self):
+        import sys as _sys
+        pr = Project({"a.txt": "a"})
+        g = sm.walk(pr.root)
+        next(g)
+        self.assertRegex(sm._stack_where(g.gi_frame), r"^walk:\d+$")     # the tool's frames, innermost with its line
+        self.assertEqual("?", sm._stack_where(_sys._getframe()))         # a test frame is not the tool's
+        g.close()
+        pr.close()
+
+    def test_no_function_defined_twice(self):
+        """In a 15k-line file a second definition silently replaces the first for every caller."""
+        import ast
+        import collections
+        tree = ast.parse(Path(sm.__file__).read_text(encoding="utf-8"))
+        seen = collections.Counter(n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)))
+        self.assertEqual({}, {k: v for k, v in seen.items() if v > 1})
+
+    def test_connection_errors_of_tests_are_counted(self):
+        log = Path(tempfile.mkdtemp()) / "b.log"
+        log.write_text("[INFO] Running a.FooIT\n" + "Caused by: java.net.ConnectException: Connection refused\n" * 3)
+        off, hits, first = sm._count_env_problems(log, 0, 0, "")
+        self.assertEqual((3, "Caused by: java.net.ConnectException: Connection refused"), (hits, first))
+        with log.open("a") as fh:
+            fh.write("com.ibm.db2.jcc.am.DisconnectNonTransientConnectionException: ERRORCODE=-4499\n")
+        self.assertEqual(4, sm._count_env_problems(log, off, hits, first)[1])     # only the new part is read

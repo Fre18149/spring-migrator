@@ -72,6 +72,12 @@ public class ParentController {
     @GetMapping("/averages")
     public String averages() { return svc.averages(); }
 
+    @GetMapping("/fetch")
+    public String fetch() { return svc.fetchJoins(); }
+
+    @GetMapping("/bulk")
+    public String bulk() { return String.valueOf(svc.renameChildren("p1")); }
+
     @GetMapping("/dirty/{id}")
     public String dirty(@PathVariable long id) {
         Parent p = svc.plainRw(id);

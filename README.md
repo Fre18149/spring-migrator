@@ -197,6 +197,9 @@ After the 3.5 recipes:
   `Jackson2JsonConfiguration` keeps Jackson 2's names (getters, setters and builders) and `Locale` format
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
+* Hibernate 7.4 (Boot 4): paged queries with a collection fetch join (repository methods with a `Pageable`/`Limit`,
+  `setFirstResult`/`setMaxResults`, paged named queries) get the hint `hibernate.query.plan.cacheable=false` - on
+  7.4.15 such a query returned every row once the same query had run without paging
 * **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
   wrote the data): Hibernate 6/7 map booleans to `BOOLEAN` on DB2 11+ (the existing columns are `SMALLINT` 1/0, so
   `ddl-auto=validate` fails and queries compare them with `true`/`false`), bind `Instant` in UTC and normalize
@@ -357,6 +360,30 @@ embedded database). Placeholder, bean and profile problems only appear at contex
 
 The OpenJPA stage reports which JPA provider each profile configures (also in `scan`), translates `openjpa.*` keys in
 every profile's config file, and reports any profile still on OpenJPA as BLOCKING.
+
+## Long runs: progress, hangs and timeouts
+
+Every stage runs at least one full `clean verify` with your tests, plus the baseline, compile-fix rounds and the strict
+gate (without tests): with a 10-minute test suite a migration from 2.7 to 4.1 takes one and a half to two hours. The
+builds write to `<report>/logs/`; on the console a line every 5 minutes says how long the running build has taken and
+what it did last (module, test class, download), and each stage ends with its duration.
+
+- A build or OpenRewrite run that **writes nothing for 30 minutes** is treated as hung (a test waiting on a lock, a
+  database or a socket; a repository that accepts the connection and never answers): the JVMs print their thread dumps
+  into its log (forked test JVMs' are copied in from surefire's `.dumpstream` files), the process tree is stopped and
+  the stage fails, naming the last activity. `--idle-timeout MINUTES` changes the limit (0 = never; the context smoke
+  test stops after at most 10 minutes), `--build-timeout MINUTES` limits any single build.
+- Ctrl+C, closing the terminal, `kill` and the dashboard's cancel also stop the running build.
+- The tool's own steps between the builds print a line when one takes longer than 5 minutes (the function it is in);
+  the Python stacks go to `logs/python-stall-stacks.log` every 10 minutes while one stalls.
+- Maven Central and SDKMAN (latest versions) are asked with a time limit; a host that does not answer is not asked again
+  in the same run (`--offline` skips them). Dependency detection gives each repository request at most 5 minutes.
+- The checkpoint commits skip commit hooks and signing (a hook that runs a frontend lint or a GPG passphrase prompt
+  would otherwise run or wait unseen); sign or squash the migration branch afterwards as usual.
+- Never walked or edited: build output and tool folders (`target`, `build`, `node_modules`, `.git`, `.m2`, `.history`,
+  `.vscode`, `.idea`, ...).
+
+If a run stops or seems stuck, the `logs/` folder of the report says where.
 
 ## Hibernate dialects (own Dialect classes, DB2 platforms)
 
@@ -519,6 +546,19 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   query: Spring Data converts Hibernate's `Double` to the declared type itself, cutting the fraction off as OpenJPA did,
   on every database. `createQuery(q, Double.class)` keeps Hibernate's value. On DB2 also in comparisons (`having`,
   subqueries): OpenJPA's `AVG` of an `INTEGER` column was a whole number there, Hibernate averages it as a double;
+- fetch joins whose owner is not selected (`select count(p) from Parent p left join fetch p.children`,
+  `select c.name from Child c join fetch c.parent`): OpenJPA left the whole join out of the SQL (also an inner one - a
+  parent without children is still counted), Hibernate rejects the query ("the owner of the fetched association was not
+  present in the select list"). The join is removed, or only `fetch` when its alias is used elsewhere. A Spring Data
+  `Page` method whose `@Query` fetch-joins and has no `countQuery` gets OpenJPA's count as `countQuery` (Spring Data 2.7
+  derives `count(...) ... join fetch` from it, which Hibernate rejects at startup);
+- fetch joins of collections: Hibernate 5.6 returns a parent once per child row, Hibernate 6 and 7 once. Whether OpenJPA
+  repeated it depends on its configuration (enhancement, DataCache - both were observed). The OpenJPA stage (and
+  `--openjpa-only`) returns each parent once, as every later Hibernate does: `distinct` with the hint
+  `hibernate.query.passDistinctThrough=false` (no `DISTINCT` in the SQL); the Boot 3 stage removes both again, and the
+  `HINT_PASS_DISTINCT_THROUGH` / `PASS_DISTINCT_THROUGH` constants Hibernate 6 deleted from your own code;
+- bulk `update`/`delete` through a to-one path (`... where c.parent.name = :n`): Hibernate 5.6 writes SQL the database
+  rejects. Rewritten to `where c.id in (select c2.id from Child c2 where c2.parent.name = :n)` (composite ids are reported);
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
@@ -679,7 +719,13 @@ of another width) through `setParameter`, `@Query` and derived repository method
 attributes in untyped and typed queries, `Object[]` rows, constructor expressions (`Integer`, `int`, `Number`, `Object`
 parameters), aliases, subqueries, `having` and `order by`, and through repository methods returning `Integer`, `int`,
 `Long`, `Double`, `Object`, `Optional<Integer>`, `List<Integer>`, `List<Object[]>`: OpenJPA's result types on all three
-Hibernate versions after the rewrite; the sample checks both over HTTP in every stage.
+Hibernate versions after the rewrite; the sample checks both over HTTP in every stage. Fetch joins (inner and left, counts over fetch joins,
+fetch joins whose owner is not selected, `Page` methods with and without `countQuery`, paging) and bulk updates/deletes
+through a to-one path, on OpenJPA 3.2 and Hibernate 5.6, 6.6 and 7.4: every query runs on all three after the tool's
+changes and returns each parent once with OpenJPA's counts; OpenJPA's own paging over a collection fetch join (it pages
+the joined rows: page 2 of 2 returned the parent of page 1 again, total 4 for 3 parents) is not replicated. On
+Hibernate 7.4.15 a paged collection fetch returned every row after the same query had run once without paging (query
+plan cache); paged fetch-join queries get `hibernate.query.plan.cacheable=false` on Boot 4, which returns the page.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).

@@ -3,9 +3,12 @@ package com.acme.legacy;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import javax.persistence.EntityManager;
 import javax.persistence.PersistenceContext;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -14,9 +17,11 @@ public class ParentService {
     @PersistenceContext
     private EntityManager em;
     private final HolidayRepository holidays;
+    private final ParentRepository parents;
 
-    public ParentService(HolidayRepository holidays) {
+    public ParentService(HolidayRepository holidays, ParentRepository parents) {
         this.holidays = holidays;
+        this.parents = parents;
     }
 
     @Transactional
@@ -126,6 +131,24 @@ public class ParentService {
             sum += (Integer) ((Object[]) row)[1];
         }
         return two + "," + sum + "," + holidays.averageWeight();
+    }
+
+    @Transactional(readOnly = true)
+    public String fetchJoins() {
+        // distinct parents: whether OpenJPA repeats a parent per child row depends on its configuration (enhancement,
+        // DataCache); Hibernate 5.6 repeats it, Hibernate 6+ does not - this app only needs the parents
+        int withChildren = new HashSet<>(em.createQuery("select p from Parent p join fetch p.children order by p.name", Parent.class)
+                .getResultList()).size();
+        Long all = (Long) em.createQuery("select count(p) from Parent p left join fetch p.children").getSingleResult();
+        int listed = new HashSet<>(parents.allWithChildren()).size();
+        Page<Parent> page = parents.pageWithChildren(PageRequest.of(0, 1));
+        return withChildren + "," + all + "," + listed + "," + page.getContent().size() + "/" + page.getTotalElements();
+    }
+
+    @Transactional
+    public int renameChildren(String parent) {
+        return em.createQuery("update Child c set c.name = c.name where c.parent.name = :n").setParameter("n", parent)
+                .executeUpdate();
     }
 
     @Transactional

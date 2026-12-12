@@ -35,11 +35,25 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.5"
+__version__ = "2.7.6"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.6", "Long runs end and say what they do: builds and OpenRewrite show their progress every 5 minutes and are "
+              "stopped with the JVMs' thread dumps in their log after 30 minutes without output (--idle-timeout, "
+              "--build-timeout; Ctrl+C, a closed terminal and the dashboard's cancel stop them too); a parser loop on an "
+              "unterminated annotation is gone; file-tree scans are cached and per-application work is done once "
+              "(large projects with several applications: the OpenJPA and post-fix steps several times faster); Maven "
+              "Central/SDKMAN are not asked again once they do not answer; checkpoint commits skip hooks and signing; "
+              ".history, .m2, .vscode and similar folders are never walked"),
+    ("2.7.6", "OpenJPA -> Hibernate: fetch joins whose owner is not selected (counts over fetch joins, ...) lose the join "
+              "as OpenJPA did instead of being rejected; Page queries with join fetch get OpenJPA's count as countQuery; "
+              "collection fetch joins return each parent once on Hibernate 5.6 too (distinct without DISTINCT in the "
+              "SQL, removed again on Hibernate 6 together with the deleted PASS_DISTINCT_THROUGH constants); bulk "
+              "update/delete through a to-one path becomes an id subquery (Hibernate 5.6 wrote invalid SQL). Hibernate "
+              "7.4: paged collection-fetch queries get hibernate.query.plan.cacheable=false (they returned every row "
+              "after an unpaged run)"),
     ("2.7.5", "OpenJPA -> Hibernate: query parameters of another type than the attribute are converted where they are "
               "bound, as OpenJPA did (Date/Timestamp/Calendar/Time for java.time attributes, whole numbers of another "
               "width on Hibernate 5.6) - in setParameter calls, in repository @Query methods (Spring Data expressions) "
@@ -193,7 +207,11 @@ CHANGELOG = [
 STATE_FILE = ".spring-migrate/state.json"
 AUTOFIX_ROUNDS = 4
 
-IGNORE_DIRS = {".git", "target", "build", "node_modules", ".gradle", ".idea", ".mvn", "out", ".settings"}
+# build output, IDE/tool state and local caches: never sources to migrate (a project-local Maven repository or VS Code's
+# .history copies would be walked by every fixer, and edited)
+IGNORE_DIRS = {".git", "target", "build", "node_modules", ".gradle", ".idea", ".mvn", "out", ".settings", ".m2", ".history",
+               ".vscode", "bower_components", "jspm_packages", ".angular", ".next", ".nuxt", ".svelte-kit", ".cache", ".venv",
+               "venv", ".tox", ".terraform", ".sonar", ".scannerwork", ".sts4-cache", ".metadata", ".npm", ".yarn", ".pnpm-store"}
 MAX_FILE_BYTES = 2_000_000
 
 # --------------------------------------------------------------------------- #
@@ -213,16 +231,52 @@ RECIPE_JAVA = {17: "org.openrewrite.java.migrate.UpgradeToJava17", 21: "org.open
 # --------------------------------------------------------------------------- #
 # File helpers
 # --------------------------------------------------------------------------- #
+# Directory listings, reused while a directory is unchanged: creating, deleting or renaming an entry changes the
+# directory's mtime, editing a file does not change the listing. Every fixer walks the project; listing and stat-ing every
+# file again each time was most of the run time on large trees (and far more on Windows with on-access virus scanning).
+_DIR_CACHE: dict[str, tuple[int, bool, list[str], list[Path]]] = {}
+
+
+def _listing(d: str) -> tuple[list[str], list[Path]] | None:
+    """(sub-directories to walk, files up to MAX_FILE_BYTES) of d - from the cache while d's mtime is unchanged."""
+    try:
+        mtime = os.stat(d).st_mtime_ns
+    except OSError:
+        _DIR_CACHE.pop(d, None)
+        return None
+    hit = _DIR_CACHE.get(d)
+    if hit and hit[0] == mtime and not hit[1]:
+        return hit[2], hit[3]
+    subdirs, files = [], []
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if e.is_dir():
+                        if e.name not in IGNORE_DIRS and not e.is_symlink():     # as os.walk: no symlinked directories
+                            subdirs.append(e.path)
+                    elif e.stat().st_size <= MAX_FILE_BYTES:
+                        files.append(Path(e.path))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    # changed within the timestamp resolution of coarse file systems: a later change could keep the same mtime
+    racy = time.time_ns() - mtime < 3_000_000_000
+    _DIR_CACHE[d] = (mtime, racy, subdirs, files)
+    return subdirs, files
+
+
 def walk(root: Path):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
-        for fn in filenames:
-            p = Path(dirpath) / fn
-            try:
-                if p.stat().st_size <= MAX_FILE_BYTES:
-                    yield p
-            except OSError:
-                continue
+    """Files under root (depth-first, as os.walk), without IGNORE_DIRS and files over MAX_FILE_BYTES."""
+    stack = [str(root)]
+    while stack:
+        listing = _listing(stack.pop())
+        if listing is None:
+            continue
+        subdirs, files = listing
+        yield from files
+        stack.extend(reversed(subdirs))
 
 
 _ENCODING: dict[str, str] = {}
@@ -255,6 +309,8 @@ def write_file(p: Path, text: str):
             data = "".join(c if ord(c) < 256 else f"\\u{ord(c):04x}" for c in text).encode(enc)
         else:
             data = text.encode("utf-8")
+    if p.name in BUILD_FILE_NAMES and not p.exists():
+        fs_changed()
     p.write_bytes(data)
 
 
@@ -663,7 +719,16 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             gc_, gt_ = fix_proxy_getclass_lookups(root, hibernate5=False)
             changes += gc_
             todo_extra += gt_
+        jd_, jdt_ = fix_fetch_join_distinct(root)      # before fix_distinct_order_by: the DISTINCT is Hibernate 5's
+        changes += jd_
+        todo_extra += jdt_
+        if boot_line.startswith("4"):
+            pc7_, _ = fix_paged_fetch_plan_cache(root)
+            changes += pc7_
         if migrated_from_openjpa(root):
+            fj_, fjt_ = fix_fetch_joins(root)
+            changes += fj_
+            todo_extra += fjt_
             rc_, _ = fix_native_result_casts(root)
             changes += rc_
             dc3_, dt3_ = fix_distinct_order_by(root)
@@ -1478,6 +1543,10 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     c, t = fix_jpql_avg_types(root)
     changes += c
     todo += t
+    for fixer in (lambda r: fix_fetch_joins(r, count_queries=True), fix_fetch_join_duplicates, fix_bulk_implicit_joins):
+        c, t = fixer(root)
+        changes += c
+        todo += t
     c, t = fix_entity_json(root, 5, from_openjpa=True)
     changes += c
     todo += t
@@ -4878,15 +4947,22 @@ def fix_entity_json(root: Path, hibernate: int, from_openjpa: bool | None = None
     state = read_state(root)
     done = state.get("entity_json") or {}
     views_seen: set[Path] = set()
+    controllers_seen: set[Path] = set()
+    json_modules = None     # modules whose sources already register a Hibernate Jackson module (one pass, not per app)
+    boot_json: dict[Path, bool] = {}
     for mod, pkg, app in boot_apps(root):
         closure = _module_closure(root, mod)
         ents = {n for n, (p, _) in entities.items() if module_of(p, root) in closure}
         lazy_here = {n: lazy[n] for n in ents if lazy.get(n)}
         mod_srcs = [p for p in srcs if module_of(p, root) in closure]
-        if lazy_here and pkg and _uses_boot_json(root, mod):
+        if lazy_here and pkg and mod not in boot_json:
+            boot_json[mod] = _uses_boot_json(root, mod)
+        if lazy_here and pkg and boot_json[mod]:
             target = app.parent / f"{_HIBERNATE_JSON_CLASS}.java"
             key = rel(target, root)
-            has_module = any(_HIBERNATE_JSON_SIMPLE_RX.search(read(p) or "") for p in mod_srcs)
+            if json_modules is None:
+                json_modules = {module_of(p, root) for p in srcs if _HIBERNATE_JSON_SIMPLE_RX.search(read(p) or "")}
+            has_module = bool(json_modules & closure)
             if not has_module and key not in done.get("json", []):
                 write_file(target, _hibernate_json_java(pkg, fqcn))
                 bf = module_build_file(mod)
@@ -4916,6 +4992,9 @@ def fix_entity_json(root: Path, hibernate: int, from_openjpa: bool | None = None
         if not values or any(str(v).strip().lower() != "false" for v in values) or not lazy_here:
             continue
         for p in mod_srcs:                        # controllers run outside the service transactions
+            if p in controllers_seen:             # a module shared by several applications: once
+                continue
+            controllers_seen.add(p)
             t = read(p) or ""
             mask = java_code_mask(t)
             if not re.search(r"@(?:[\w.]+\.)?(?:Rest)?Controller\b", mask) or re.search(
@@ -5307,6 +5386,15 @@ def build_files(root: Path):
             yield p
 
 
+def module_outputs(root: Path, *names: str) -> list[Path]:
+    """Existing files or directories at these paths (relative to a module, e.g. target/x.txt) in every module of the
+    build - instead of searching the whole tree (node_modules, .git, ...) for them."""
+    out: list[Path] = []
+    for mod in dict.fromkeys(b.parent for b in build_files(root)):
+        out += [mod / n for n in names if (mod / n).exists()]
+    return out
+
+
 def pom_dependency_blocks(text: str):
     """(start, end, groupId, artifactId) for each <dependency> outside dependencyManagement/plugins."""
     excl = [m.span() for m in re.finditer(r"<(dependencyManagement|plugins|pluginManagement|exclusions)>.*?</\1>", text, re.S)]
@@ -5663,14 +5751,31 @@ def main_config(root: Path, module_dir: Path | None = None) -> ConfigFile:
     return ConfigFile(base / "application.properties")
 
 
+# module_of answers per directory; forgotten when a build file appears (write_file) and after every external command
+_MODULE_CACHE: dict[tuple[str, str], Path] = {}
+BUILD_FILE_NAMES = ("pom.xml", "build.gradle", "build.gradle.kts")
+
+
 def module_of(p: Path, root: Path) -> Path:
     """Directory of the build module that contains p."""
+    key = (str(p.parent), str(root))
+    hit = _MODULE_CACHE.get(key)
+    if hit is not None:
+        return hit
     d = p.parent
+    found = root
     while d != root and d != d.parent:
-        if (d / "pom.xml").exists() or (d / "build.gradle").exists() or (d / "build.gradle.kts").exists():
-            return d
+        if any((d / n).exists() for n in BUILD_FILE_NAMES):
+            found = d
+            break
         d = d.parent
-    return root
+    _MODULE_CACHE[key] = found
+    return found
+
+
+def fs_changed():
+    """Something outside the tool's own file helpers changed the tree (a build, OpenRewrite, git): forget derived answers."""
+    _MODULE_CACHE.clear()
 
 
 def module_build_file(mod: Path) -> Path | None:
@@ -5694,19 +5799,51 @@ _VERSION_CACHE: dict[str, list[str]] = {}
 OFFLINE = False
 
 
+# Hosts that did not answer: asked once, not again in this run. Behind a firewall that drops connections every lookup
+# would otherwise wait for its timeout - dozens of lookups, many minutes without output.
+_HOSTS_DOWN: dict[str, str] = {}
+
+
+def http_get(url: str, timeout: float = 15) -> bytes | None:
+    """GET url, or None (404, offline, host not reachable). The whole call is bounded - also a name lookup that hangs,
+    which the socket timeout does not cover."""
+    import threading
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if OFFLINE or host in _HOSTS_DOWN:
+        return None
+    box: dict = {}
+
+    def get():
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                box["data"] = r.read()
+        except urllib.error.HTTPError as e:
+            box["status"] = e.code
+        except Exception as e:      # connection refused/reset, timeout, DNS, TLS, proxy
+            box["error"] = e
+    t = threading.Thread(target=get, daemon=True)
+    t.start()
+    t.join(timeout + 10)
+    if "data" in box:
+        return box["data"]
+    if box.get("status") in (404, 410):
+        return None
+    why = (f"HTTP {box['status']}" if "status" in box else str(box.get("error") or f"no answer within {timeout + 10:.0f} s"))
+    _HOSTS_DOWN[host] = why
+    say(f"[net] {host} is not reachable from here ({why[:120]}) - using built-in versions instead of asking it again "
+        f"(--offline skips these lookups)")
+    return None
+
+
 def central_versions(group: str, artifact: str) -> list[str]:
     key = f"{group}:{artifact}"
     if key in _VERSION_CACHE:
         return _VERSION_CACHE[key]
-    vs: list[str] = []
-    if not OFFLINE:
-        import urllib.request
-        url = f"https://repo1.maven.org/maven2/{group.replace('.', '/')}/{artifact}/maven-metadata.xml"
-        try:
-            with urllib.request.urlopen(url, timeout=15) as r:
-                vs = re.findall(r"<version>([^<]+)</version>", r.read().decode("utf-8", "replace"))
-        except Exception:
-            vs = []
+    data = http_get(f"https://repo1.maven.org/maven2/{group.replace('.', '/')}/{artifact}/maven-metadata.xml")
+    vs = re.findall(r"<version>([^<]+)</version>", data.decode("utf-8", "replace")) if data else []
     _VERSION_CACHE[key] = vs
     return vs
 
@@ -7748,6 +7885,8 @@ def field_after(text: str, pos: int):
             k += 1
         if k < len(rest) and rest[k] == "(":
             e = balanced(rest, k)
+            if e == -1:         # unbalanced to the end of the file: no field here (and no endless re-scan from 0)
+                return None
             j = e + 1
     m = re.match(r"\s*((?:(?:private|protected|public|static|final|transient|volatile)\s+)*)([\w.]+(?:\s*<[^;=(){}]*>)?(?:\[\])*)\s+(\w+)\s*(=|;|\()", rest[j:])
     if not m:
@@ -8537,8 +8676,11 @@ def fix_jackson2_json(root: Path) -> tuple[list[str], list[str]]:
     state = read_state(root)
     done = state.get("jackson2_json") or {}
     renamed, locales = None, None
+    json_mods: dict[Path, bool] = {}              # several applications in one module: asked once
     for mod, pkg, app in boot_apps(root):
-        if not _uses_boot_json(root, mod):
+        if mod not in json_mods:
+            json_mods[mod] = _uses_boot_json(root, mod)
+        if not json_mods[mod]:
             continue                              # no Boot JSON support in this application: nothing to keep (and to compile)
         if renamed is None:
             renamed, locales = _jackson3_differences(root)
@@ -9759,7 +9901,8 @@ def run_context_smoke(root: Path, builder, key: str, profiles: list[str], no_git
             test_dir.mkdir(parents=True, exist_ok=True)
             write_file(test, src)
             try:
-                code = run(cmd, root, log, builder.env)
+                code = run(cmd, root, log, builder.env, idle=min(IDLE_TIMEOUT, SMOKE_IDLE_TIMEOUT) if IDLE_TIMEOUT else 0,
+                           label=f"context smoke test ({mod.name})")
             finally:
                 test.unlink(missing_ok=True)
             reports = " ".join(read(f) or "" for f in (mod / "target/surefire-reports").glob(f"*{SMOKE_CLASS}*")) \
@@ -10623,6 +10766,7 @@ class EntityModel:
         self.fields: dict[str, dict] = {}      # class simple name -> {field: (type, temporal annotation or None)}
         self.parent: dict[str, str] = {}
         self.entity: dict[str, str] = {}       # entity name -> class simple name
+        self.ids: dict[str, str | None] = {}   # class simple name -> its @Id attribute (None: composite / @EmbeddedId)
         for p in java_sources(root, main_only=True):
             t = read(p) or ""
             if not re.search(r"@(?:[\w.]+\.)?(?:Entity|Embeddable|MappedSuperclass)\b", t):
@@ -10641,6 +10785,11 @@ class EntityModel:
                                       r"(?:final\s+|transient\s+)*([\w.]+(?:\s*<[\w.<>, ?]+>)?(?:\[\])?)\s+(\w+)\s*[;=]", body):
                     temporal = re.search(r"@Temporal\s*\(\s*(?:TemporalType\.)?(\w+)", fm.group(1))
                     f[fm.group(3)] = (fm.group(2).replace(" ", ""), temporal.group(1) if temporal else None)
+                    if re.search(r"@(?:[\w.]+\.)?EmbeddedId\b", fm.group(1)) or \
+                            (re.search(r"@(?:[\w.]+\.)?Id\b", fm.group(1)) and name in self.ids):
+                        self.ids[name] = None
+                    elif re.search(r"@(?:[\w.]+\.)?Id\b", fm.group(1)):
+                        self.ids[name] = fm.group(3)
 
     def field(self, cls: str, name: str):
         seen = set()
@@ -10648,6 +10797,16 @@ class EntityModel:
             seen.add(cls)
             if name in self.fields.get(cls, {}):
                 return self.fields[cls][name]
+            cls = self.parent.get(cls)
+        return None
+
+    def id_of(self, cls: str) -> str | None:
+        """The simple @Id attribute of a class or its superclasses (None: unknown or composite)."""
+        seen = set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            if cls in self.ids:
+                return self.ids[cls]
             cls = self.parent.get(cls)
         return None
 
@@ -10956,6 +11115,11 @@ def _distinct_order_by_fix(query: str, model: "EntityModel"):
             sel.add(k)
             if re.fullmatch(r"\w+", k):
                 bare.add(k)
+    # the attributes of entities fetched through a selected one are in the SQL select list too
+    for fm in re.finditer(r"\bjoin\s+fetch\s+(\w+)\.[\w.]+\s+(?:as\s+)?(?!(?:left|right|inner|outer|join|where|order|"
+                          r"group|having|on|with)\b)(\w+)", m.group(4), re.I):
+        if fm.group(1).lower() in bare:
+            bare.add(fm.group(2).lower())
     items, problem = [], None                 # (start, end of the expression, expression, desc, selected)
     for a, b in _item_spans(om.group(1), m.start(4) + om.start(1)):
         dm = re.search(r"\s+(asc|desc)(?:\s+nulls\s+(?:first|last))?$|\s+nulls\s+(?:first|last)$", query[a:b], re.I)
@@ -11349,6 +11513,716 @@ def fix_jpql_avg_types(root: Path) -> tuple[list[str], list[str]]:
             write_file(p, new)
     return changes, []
 
+
+# ---- JPQL query sites and their top-level joins -----------------------------------------------------------------------
+def _annotated_method(t: str, mask: str, ann_start: int, e: int) -> dict:
+    """The method an annotation (from ann_start to its closing parenthesis e) belongs to: ret (declared return type or
+    None), name, params (text of the parameter list), region (start of the member, after the previous ';', '{' or '}')
+    and sig (end of its annotations)."""
+    r = ann_start
+    while True:     # back over the member's other annotations: `{`/`}` of `@QueryHints({...})` are inside parentheses
+        r = max(mask.rfind(";", 0, r), mask.rfind("{", 0, r), mask.rfind("}", 0, r))
+        if r < 0 or mask.count("(", r + 1, ann_start) == mask.count(")", r + 1, ann_start):
+            break
+    region = r + 1
+    i = e + 1
+    while True:
+        am = re.match(r"\s*@[\w.]+\s*", mask[i:])
+        if not am:
+            break
+        i += am.end()
+        if mask[i:i + 1] == "(":
+            i = _match_close(mask, i) + 1
+    sig = re.match(r"\s*([^;{}()=@]*?)\b(\w+)\s*\(", mask[i:])
+    if not sig:
+        return {"ret": None, "name": None, "params": "", "region": region, "sig": i}
+    o = i + sig.end() - 1
+    c = _match_close(mask, o)
+    ret = re.sub(r"\b(?:public|protected|abstract|default|static|final|synchronized)\s+", "", sig.group(1))
+    return {"ret": re.sub(r"^\s*<[^<>]*>\s*", "", ret).strip() or None, "name": sig.group(2), "params": t[o + 1:c],
+            "region": region, "sig": i}
+
+
+_CONSTANT_RX = re.compile(r"\bstatic\s+final\s+String\s+(\w+)\s*=\s*((?:\"(?:\\.|[^\"\\])*\"|\"\"\".*?\"\"\"|\s|\+)+);", re.S)
+
+
+def _jpql_sites(t: str, uses: dict | None = None) -> list[dict]:
+    """The JPQL queries of a Java source in source order: @Query value ('repository') and countQuery ('count'),
+    @NamedQuery ('named'), createQuery(...) literals ('query') and, with uses (_typed_query_uses), static final String
+    constants ('constant'). Each: lits [(start, end, text)] in t, query (the literals joined by spaces), offs, line,
+    ann (start, end) of the annotation / of `.createQuery(...)`; 'repository'/'count' also ret, name, params, region,
+    sig (_annotated_method); 'query' cls (result class or None); 'named'/'constant' name."""
+    sites, mask, pos = [], None, 0
+    while True:
+        qm = _QUERY_START_RX.search(t, pos)
+        if not qm:
+            break
+        e = balanced(t, qm.end() - 1)
+        if e == -1:
+            break
+        span, pos = t[qm.end():e], e
+        if "Native" in qm.group(0) or re.search(r"nativeQuery\s*=\s*true", span):
+            continue
+        site = {"lits": [(qm.end() + a, qm.end() + b, x) for a, b, x in _query_argument_literals(span)],
+                "line": t.count("\n", 0, qm.start()) + 1, "ann": (qm.start(), e + 1)}
+        if qm.group(0).startswith("@Query"):
+            mask = mask if mask is not None else java_code_mask(t)
+            site.update(kind="repository", **_annotated_method(t, mask, qm.start(), e))
+            cq = re.search(r"\bcountQuery\s*=\s*", span)
+            if cq:
+                rest = java_code_mask(span)[cq.end():]
+                stop = next((k for k in range(len(rest)) if rest[k] == "," and rest[:k].count("(") == rest[:k].count(")")),
+                            len(rest))
+                sites.append(dict(site, kind="count", lits=[(qm.end() + cq.end() + a, qm.end() + cq.end() + b, x) for a, b, x
+                                                            in _query_argument_literals(span[cq.end():cq.end() + stop])]))
+        elif qm.group(0).startswith("@NamedQuery"):
+            nm = re.search(r"\bname\s*=\s*\"([^\"]+)\"", span)
+            site.update(kind="named", name=nm.group(1) if nm else None)
+        else:
+            cm = re.search(r",\s*([\w.]+)\s*\.\s*class\s*$", span)
+            site.update(kind="query", cls=cm.group(1) if cm else None)
+        sites.append(site)
+    if uses is not None:
+        for m in _CONSTANT_RX.finditer(t):
+            lits = [(m.start(2) + lm.start(g), m.start(2) + lm.end(g), lm.group(g))
+                    for lm in re.finditer(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', m.group(2), re.S)
+                    for g in [1 if lm.group(1) is not None else 2]]
+            sites.append({"kind": "constant", "name": m.group(1), "lits": lits, "line": t.count("\n", 0, m.start()) + 1,
+                          "ann": (m.start(), m.end())})
+    for site in sites:
+        site["query"], site["offs"] = "", []
+        for a, b, txt in site["lits"]:
+            site["offs"].append(len(site["query"]))
+            site["query"] += txt + " "
+    return sorted(sites, key=lambda x: x["ann"][0])
+
+
+def _site_pos(site: dict, q: int):
+    """Source position of offset q in site['query'] (None between two literals)."""
+    for (a, b, txt), o in zip(site["lits"], site["offs"]):
+        if o <= q <= o + len(txt):
+            return a + (q - o)
+    return None
+
+
+def _site_edits(site: dict, edits) -> list | None:
+    """(query start, query end, replacement) -> source edits; None when one of them spans two literals."""
+    out = []
+    for a, b, rep in edits:
+        f0, f1 = _site_pos(site, a), _site_pos(site, b)
+        if f0 is None or f1 is None or f1 - f0 != b - a:
+            return None
+        out.append((f0, f1, rep))
+    return out
+
+
+_JPQL_JOIN_RX = re.compile(r"\b(?:(?:left|right)\s+(?:outer\s+)?|inner\s+)?join\s+(fetch\s+)?([A-Za-z_]\w*(?:\.\w+)+)"
+                           r"(?:\s+(?:as\s+)?(?!(?:left|right|inner|outer|cross|join|where|order|group|having|on|with|fetch)"
+                           r"\b)([A-Za-z_]\w*))?", re.I)
+
+
+def _jpql_shape(query: str, model: "EntityModel") -> dict | None:
+    """The top-level parts of a JPQL select (string literals masked in q): select (start, end) of the select list,
+    distinct (start, end) or None, items, bare (aliases selected as they are, also as constructor arguments), single
+    (the alias when it is the only item), from, order (start of a top-level order by or None), grouped, and joins:
+    start, end, path, owner, alias, fetch (start, end of 'fetch ') or None, collection, available (the owner is
+    selected or fetched through a selected owner - Hibernate fetches only for those)."""
+    q = _mask_jpql_strings(query)
+    m = re.match(r"\s*select\s+(distinct\s+)?", q, re.I)
+    sel = _jpql_select_list(q)
+    if not m or not sel:
+        return None
+    depth, d = [], 0
+    for ch in q:
+        depth.append(d)
+        d += (ch == "(") - (ch == ")")
+    items = _item_spans(q[sel[0]:sel[1]], sel[0])
+    bare = set()
+    for a, b in items:
+        cm = re.match(r"new\s+[\w.]+\s*\(", q[a:b], re.I)
+        parts = _item_spans(q[a + cm.end():b - 1], a + cm.end()) if cm and q[b - 1] == ")" else [(a, b)]
+        bare |= {q[x:y] for x, y in parts if re.fullmatch(r"[A-Za-z_]\w*", q[x:y])}
+    single = q[items[0][0]:items[0][1]] if len(items) == 1 and q[items[0][0]:items[0][1]] in bare else None
+    top = [x for x in re.finditer(r"\b(order\s+by|group\s+by|having)\b", q[sel[1]:], re.I) if depth[sel[1] + x.start()] == 0]
+    order = next((sel[1] + x.start() for x in top if x.group(1).lower().startswith("order")), None)
+    aliases = _jpql_aliases(query, model)
+    joins, avail = [], set(bare)
+    for jm in _JPQL_JOIN_RX.finditer(q, sel[1]):
+        if depth[jm.start()] != 0:
+            continue
+        owner = jm.group(2).split(".", 1)[0]
+        ft = model.path_type(aliases, jm.group(2))
+        ok = owner in avail
+        if jm.group(1) and ok and jm.group(3):
+            avail.add(jm.group(3))
+        joins.append({"start": jm.start(), "end": jm.end(), "path": jm.group(2), "owner": owner, "alias": jm.group(3),
+                      "fetch": (jm.start(1), jm.end(1)) if jm.group(1) else None,
+                      "collection": bool(ft and _COLLECTION_RX.match(ft[0])), "available": ok})
+    return {"q": q, "select": sel, "distinct": (m.start(1), m.end(1)) if m.group(1) else None, "items": items,
+            "bare": bare, "single": single, "from": sel[1], "order": order, "joins": joins,
+            "grouped": any(not x.group(1).lower().startswith("order") for x in top)}
+
+
+def _collection_fetch(sh: dict | None) -> bool:
+    """A select of one entity that fetches a collection (Hibernate returns it once per row of the collection on 5.x)."""
+    return bool(sh and sh["single"] and not sh["grouped"]
+                and any(j["fetch"] and j["available"] and j["collection"] for j in sh["joins"]))
+
+
+# ---- query hints (Spring Data @QueryHints, @NamedQuery hints, setHint) ---------------------------------------------------
+_QUERY_HINTS_FQN = "org.springframework.data.jpa.repository.QueryHints"
+
+
+_PASS_DISTINCT_CONST = r"(?:[\w.]*\.)?(?:HINT_)?PASS_DISTINCT_THROUGH\b"
+
+
+def _hint_rx(name: str) -> str:
+    nm = (rf"(?:\"{re.escape(name)}\"|{_PASS_DISTINCT_CONST})" if name == "hibernate.query.passDistinctThrough"
+          else rf"\"{re.escape(name)}\"")
+    return rf"@(?:[\w.]+\.)?QueryHint\s*\(\s*name\s*=\s*{nm}\s*,\s*value\s*=\s*\"[^\"]*\"\s*\)"
+
+
+def _annotation_args(mask: str, a: int, b: int) -> list[tuple[int, int]]:
+    """(start, end) of the top-level arguments of an annotation whose argument text is mask[a:b]."""
+    out, depth, start = [], 0, a
+    for k in range(a, b + 1):
+        ch = mask[k] if k < b else ","
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            if mask[start:k].strip():
+                out.append((start, k))
+            start = k + 1
+    return out
+
+
+def _annotation_value(mask: str, a: int, b: int, name: str) -> tuple[int, int] | None:
+    """(start, end) of the value of argument name (or of the single unnamed argument for 'value') of an annotation whose
+    argument text is mask[a:b]."""
+    for x, y in _annotation_args(mask, a, b):
+        am = re.match(r"\s*(\w+)\s*=(?!=)\s*", mask[x:y])
+        if am and am.group(1) == name:
+            return x + am.end(), y
+        if not am and name == "value":
+            return x + len(mask[x:y]) - len(mask[x:y].lstrip()), y
+    return None
+
+
+def _array_add(t: str, mask: str, a: int, b: int, element: str) -> tuple[int, int, str] | None:
+    """Edit adding element to the annotation array value t[a:b] - `{...}` or a single annotation."""
+    v = mask[a:b].strip()
+    a += len(mask[a:b]) - len(mask[a:b].lstrip())
+    if v.startswith("{"):
+        close = _match_close(mask, a)
+        return (close, close, (", " if mask[a + 1:close].strip() else "") + element)
+    if v.startswith("@"):
+        end = a + len(v)
+        return (a, end, "{" + t[a:end] + ", " + element + "}")
+    return None
+
+
+def _project_persistence_pkg(root: Path) -> str:
+    """jakarta.persistence or javax.persistence, as the project's sources use it (a repository interface may import
+    neither)."""
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        m = re.search(r"\b(jakarta|javax)\.persistence\.", t)
+        if m:
+            return m.group(1) + ".persistence"
+    return "javax.persistence"
+
+
+def _repository_hint_edit(t: str, site: dict, name: str, value: str, imports: set, pkg: str) -> tuple | None:
+    """Edit adding @QueryHint(name, value) to the repository method of site - into its @QueryHints or as a new
+    @QueryHints before its @Query; None when the method has that hint already. pkg: the project's persistence
+    package."""
+    mask = java_code_mask(t)
+    hint = f'@{_type_ref(t, pkg + ".QueryHint", imports)}(name = "{name}", value = "{value}")'
+    if re.search(_hint_rx(name), t[site["region"]:site["sig"]]):
+        return None
+    hm = re.search(r"@(?:[\w.]+\.)?QueryHints\s*\(", mask[site["region"]:site["sig"]])
+    if hm:
+        o = site["region"] + hm.end() - 1
+        c = _match_close(mask, o)
+        val = _annotation_value(mask, o + 1, c, "value")
+        if val:
+            return _array_add(t, mask, val[0], val[1], hint)
+        return (c, c, (", " if mask[o + 1:c].strip() else "") + f"value = {hint}")
+    line_start = t.rfind("\n", 0, site["ann"][0]) + 1
+    indent = re.match(r"[ \t]*", t[line_start:]).group(0)
+    return (site["ann"][0], site["ann"][0], f"@{_type_ref(t, _QUERY_HINTS_FQN, imports)}({hint})\n{indent}")
+
+
+def _named_hint_edit(t: str, site: dict, name: str, value: str, imports: set, pkg: str) -> tuple | None:
+    """Edit adding @QueryHint(name, value) to the hints of a @NamedQuery; None when it has that hint already."""
+    a, b = site["ann"]
+    if re.search(_hint_rx(name), t[a:b]):
+        return None
+    hint = f'@{_type_ref(t, pkg + ".QueryHint", imports)}(name = "{name}", value = "{value}")'
+    mask = java_code_mask(t)
+    o = a + mask[a:b].index("(")
+    val = _annotation_value(mask, o + 1, b - 1, "hints")
+    if val:
+        return _array_add(t, mask, val[0], val[1], hint)
+    k = b - 1
+    while t[k - 1].isspace():
+        k -= 1
+    return (k, k, f", hints = {hint}")
+
+
+def _query_hint_edit(t: str, site: dict, name: str, java_value: str) -> tuple | None:
+    """Edit chaining .setHint(name, value) to a createQuery(...) call; None when it is there already."""
+    e = site["ann"][1]
+    if re.match(rf"(?:\s*\.\s*setHint\s*\([^;]*?\))*\s*\.\s*setHint\s*\(\s*\"{re.escape(name)}\"", t[e:]):
+        return None
+    return (e, e, f'.setHint("{name}", {java_value})')
+
+
+def _apply_edits(t: str, edits: list) -> str:
+    for a, b, rep in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
+        t = t[:a] + rep + t[b:]
+    return t
+
+
+def _with_imports(t: str, imports: set) -> str:
+    for fq in sorted(imports):
+        t = add_import(t, fq)
+    return t
+
+
+# ---- orm.xml named queries and the files holding JPQL -------------------------------------------------------------------
+_XML_QUERY_RX = re.compile(r"<named-query\b[^>]*\bname\s*=\s*\"([^\"]+)\"[^>]*>(?:\s*<description>.*?</description>)?\s*<query>"
+                           r"(\s*(?:<!\[CDATA\[)?)(.*?)(?:\]\]>\s*)?</query>", re.S)
+
+
+def _xml_query_sites(t: str) -> list[dict]:
+    """The <named-query> queries of an orm.xml as sites ('xml'): name, lits, query, offs, line, ann (start of
+    <named-query>, end of </query>)."""
+    return [{"kind": "xml", "name": m.group(1), "lits": [(m.start(3), m.end(3), m.group(3))], "query": m.group(3) + " ",
+             "offs": [0], "line": t.count("\n", 0, m.start()) + 1, "ann": (m.start(), m.end())}
+            for m in _XML_QUERY_RX.finditer(t)]
+
+
+def _query_files(root: Path, needle: str, xml: bool = True):
+    """(path, text, sites) of the Java sources (and orm.xml files) whose text matches the regex needle."""
+    rx = re.compile(needle, re.I)
+    for p in java_sources(root):
+        t = read(p) or ""
+        if rx.search(t):
+            yield p, t, _jpql_sites(t)
+    if xml:
+        for p in walk(root):
+            if p.suffix == ".xml" and "/target/" not in p.as_posix():
+                t = read(p) or ""
+                if "<named-query" in t and rx.search(t):
+                    yield p, t, _xml_query_sites(t)
+
+
+def _named_query_texts(root: Path) -> dict[str, str]:
+    """Named query name -> JPQL (@NamedQuery and orm.xml)."""
+    out = {}
+    for p, t, sites in _query_files(root, r"NamedQuery|<named-query"):
+        for s in sites:
+            if s["kind"] in ("named", "xml") and s.get("name"):
+                out[s["name"]] = s["query"]
+    return out
+
+
+def _clause_edits(s: dict, q: str, spans) -> list | None:
+    """Source edits removing the query spans (start, end) with the whitespace before them (after them, where that
+    whitespace is in another literal); None when one of them cannot be removed in place."""
+    out = []
+    for a, b in spans:
+        a2, b2 = a, b
+        while a2 > 0 and q[a2 - 1].isspace():
+            a2 -= 1
+        e = _site_edits(s, [(a2, b, "")])
+        if e is None:
+            while b2 < len(q) and q[b2].isspace():
+                b2 += 1
+            e = _site_edits(s, [(a, b2, "")])
+        if e is None:
+            return None
+        out += e
+    return out
+
+
+def _alias_used(q: str, alias: str | None, spans, lo: int = 0, hi: int | None = None) -> bool:
+    """alias is referenced in q[lo:hi] outside the spans."""
+    if not alias:
+        return False
+    for a, b in spans:
+        q = q[:a] + " " * (b - a) + q[b:]
+    return bool(re.search(rf"(?<![\w.]){re.escape(alias)}\b", q[lo:len(q) if hi is None else hi]))
+
+
+def _xml_hint_edit(t: str, site: dict, name: str, value: str) -> tuple | None:
+    """Edit adding <hint name value/> to an orm.xml <named-query> (after </query> and <lock-mode>); None when it has
+    that hint already."""
+    a, b = site["ann"]
+    close = t.find("</named-query>", b)
+    if close == -1 or re.search(rf"<hint\s+name\s*=\s*\"{re.escape(name)}\"", t[b:close]):
+        return None
+    lm = re.match(r"\s*<lock-mode>.*?</lock-mode>", t[b:close], re.S)
+    pos = b + (lm.end() if lm else 0)
+    qpos = t.rfind("<query>", a, b)
+    ls = t.rfind("\n", 0, qpos) + 1
+    lead = t[ls:qpos]
+    return (pos, pos, (f"\n{lead}" if not lead.strip() else "") + f'<hint name="{name}" value="{value}"/>')
+
+
+# ---- fetch joins: owner not selected, Spring Data 2.7 count queries ------------------------------------------------------
+def fix_fetch_joins(root: Path, count_queries: bool = False) -> tuple[list[str], list[str]]:
+    """JPQL `join fetch` whose owner is not selected (count(...), single values): OpenJPA left such a fetch join out of
+    the SQL altogether (verified: `select count(p) from P p left join fetch p.children` counts each P once, an inner
+    fetch join filters nothing), Hibernate 5.6/6.6/7.4 reject the query ("the owner of the fetched association was not
+    present in the select list"). The join is removed - unless its alias is used elsewhere: then only `fetch` goes.
+    count_queries (the OpenJPA stage, Spring Data 2.7): a Page method whose query fetches gets OpenJPA's count as
+    countQuery - Spring Data 2.7 derives `select count(p) ... join fetch` from the query, which Hibernate rejects when
+    the repository is created."""
+    changes, todo = [], []
+    model = None
+    for p, t, sites in _query_files(root, r"\bjoin\s+fetch\b"):
+        model = model or EntityModel(root)
+        edits = []
+        for s in sites:
+            sh = _jpql_shape(s["query"], model)
+            if not sh:
+                continue
+            where, q = f"{rel(p, root)}:{s['line']}", sh["q"]
+            drop = [j for j in sh["joins"] if j["fetch"] and not j["available"]]
+            if drop:
+                spans = [(j["start"], j["end"]) for j in drop]
+                keep = [j for j in drop if _alias_used(q, j["alias"], spans)]
+                gone = [j for j in drop if j not in keep]
+                fe = _clause_edits(s, q, [(j["start"], j["end"]) for j in gone])
+                ke = _site_edits(s, [(j["fetch"][0], j["fetch"][1], "") for j in keep])
+                if fe is None or ke is None:
+                    todo.append(f"{where}: JPQL `{s['query'][drop[0]['start']:drop[0]['end']]}` - its owner is not "
+                                f"selected: OpenJPA left this fetch join out of the SQL, Hibernate rejects the query - "
+                                f"remove the join")
+                else:
+                    edits += fe + ke
+                    for j in gone:
+                        changes.append(f"{where}: JPQL `{s['query'][j['start']:j['end']]}` removed - its owner is not "
+                                       f"selected: OpenJPA left this fetch join out of the SQL, Hibernate rejects the query")
+                    for j in keep:
+                        changes.append(f"{where}: JPQL `{s['query'][j['start']:j['end']]}` -> without `fetch` - its owner "
+                                       f"is not selected, Hibernate rejects the fetch (the join stays: `{j['alias']}` is "
+                                       f"used)")
+            fetches = [j for j in sh["joins"] if j["fetch"] and j["available"]]
+            if not (count_queries and fetches and s["kind"] == "repository"
+                    and re.search(r"(?<![\w.])Page\s*<", s.get("ret") or "")
+                    and not re.search(r"\bcount(?:Query|Projection|Name)\s*=", t[s["ann"][0]:s["ann"][1]])):
+                continue
+            if not sh["single"] or sh["grouped"] or '"' in s["query"] or "\\" in s["query"]:
+                todo.append(f"{where}: {s.get('name')}() returns a Page of a query with `join fetch` - give it a "
+                            f"countQuery without the fetch joins (Spring Data 2.7 derives one with them, which Hibernate "
+                            f"rejects)")
+                continue
+            end = sh["order"] if sh["order"] is not None else len(q)
+            fj = [j for j in sh["joins"] if j["fetch"]]
+            spans = [(j["start"], j["end"]) for j in fj]
+            cut, distinct = [], bool(sh["distinct"])
+            for j in fj:
+                if _alias_used(q, j["alias"], spans, sh["from"], end):
+                    cut.append(j["fetch"])
+                    distinct = True
+                else:
+                    a = j["start"]
+                    while a > sh["from"] and q[a - 1].isspace():
+                        a -= 1
+                    cut.append((a, j["end"]))
+            frm = s["query"][sh["from"]:end]
+            for a, b in sorted(cut, reverse=True):
+                frm = frm[:a - sh["from"]] + frm[b - sh["from"]:]
+            frm = re.sub(r"('(?:[^']|'')*')|\s+", lambda m: m.group(1) or " ", frm).strip()
+            count = f"select count({'distinct ' if distinct else ''}{sh['single']}) {frm}"
+            k = s["ann"][1] - 1
+            while t[k - 1].isspace():
+                k -= 1
+            edits.append((k, k, f', countQuery = "{count}"'))
+            first = s["ann"][0] + t[s["ann"][0]:].index("(") + 1
+            if not re.match(r"\s*(?:value|query)\s*=", t[first:]):
+                first += len(t[first:]) - len(t[first:].lstrip())
+                edits.append((first, first, "value = "))
+            changes.append(f"{where}: {s.get('name')}() returns a Page of a query with `join fetch` -> countQuery "
+                           f"`{count}` - Spring Data 2.7 derives the count with the fetch joins, which Hibernate rejects "
+                           f"when the repository is created (OpenJPA left them out of the count)")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+    return changes, todo
+
+
+# ---- collection fetch joins: Hibernate 5.6 repeats the entity per collection row ------------------------------------------
+_PASS_DISTINCT = "hibernate.query.passDistinctThrough"
+
+
+def fix_fetch_join_duplicates(root: Path) -> tuple[list[str], list[str]]:
+    """Hibernate 5.6 (the OpenJPA stage) returns `select p from P p join fetch p.children` once per child, OpenJPA (and
+    Hibernate 6/7) once per P. Hibernate 5's way to get one per entity without sending DISTINCT to the database
+    (DB2 rejects DISTINCT over LOB columns and ORDER BY of unselected values): `select distinct` plus the hint
+    hibernate.query.passDistinctThrough=false. Undone by fix_fetch_join_distinct on Hibernate 6."""
+    changes, todo = [], []
+    model, pkg = None, None
+    for p, t, sites in _query_files(root, r"\bjoin\s+fetch\b"):
+        model = model or EntityModel(root)
+        edits, imports = [], set()
+        for s in sites + ([x for x in _jpql_sites(t, {}) if x["kind"] == "constant"] if p.suffix == ".java" else []):
+            sh = _jpql_shape(s["query"], model) if s["kind"] != "count" else None
+            if not _collection_fetch(sh) or sh["distinct"]:
+                continue
+            where = f"{rel(p, root)}:{s['line']}"
+            if s["kind"] == "constant":
+                todo.append(f"{where}: {s['name']} fetches a collection - Hibernate 5.6 returns its entity once per "
+                            f"collection row (OpenJPA once): `select distinct` and setHint(\"{_PASS_DISTINCT}\", false) "
+                            f"where it is run")
+                continue
+            dist = _site_edits(s, [(sh["select"][0], sh["select"][0], "distinct ")])
+            pkg = pkg or _project_persistence_pkg(root)
+            hint = (_repository_hint_edit(t, s, _PASS_DISTINCT, "false", imports, pkg) if s["kind"] == "repository" else
+                    _named_hint_edit(t, s, _PASS_DISTINCT, "false", imports, pkg) if s["kind"] == "named" else
+                    _xml_hint_edit(t, s, _PASS_DISTINCT, "false") if s["kind"] == "xml" else
+                    _query_hint_edit(t, s, _PASS_DISTINCT, "false"))
+            if not dist or not hint:
+                continue
+            edits += dist + [hint]
+            changes.append(f"{where}: JPQL fetching a collection -> `select distinct` with hint {_PASS_DISTINCT}=false - "
+                           f"Hibernate 5.6 returns the entity once per collection row, OpenJPA once (the hint keeps "
+                           f"DISTINCT out of the SQL; removed again for Hibernate 6, which returns each entity once)")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    return changes, todo
+
+
+def _remove_hint_at(t: str, h0: int, h1: int) -> tuple | None:
+    """Edit removing the @QueryHint at t[h0:h1] from its @QueryHints(...) or `hints = ...` (the whole annotation or
+    attribute when it is the only hint)."""
+    before, after = t[:h0], t[h1:]
+    outer = re.search(r"@(?:[\w.]+\.)?QueryHints\s*\(\s*(?:value\s*=\s*)?\{?\s*$", before)
+    tail = re.match(r"\s*\}?\s*\)[ \t]*\n?[ \t]*", after)
+    if outer and tail:
+        return (outer.start(), h1 + tail.end(), "")
+    outer = re.search(r",\s*hints\s*=\s*\{?\s*$", before)
+    if outer and not re.match(r"\s*,", after):
+        return (outer.start(), h1 + re.match(r"\s*\}?", after).end(), "")
+    rm, lm = re.match(r"\s*,\s*", after), re.search(r",\s*$", before)
+    if rm:
+        return (h0, h1 + rm.end(), "")
+    if lm:
+        return (h0 - len(lm.group(0)), h1, "")
+    return (h0, h1, "") if re.search(r"\{\s*$", before) and re.match(r"\s*\}", after) else None
+
+
+def _hint_removal(t: str, s: dict) -> tuple | None:
+    """Edit removing the hibernate.query.passDistinctThrough hint of site s (fix_fetch_join_duplicates' or the
+    project's own, also by its Hibernate 5 constants)."""
+    if s["kind"] == "query":
+        hm = re.match(rf"\s*\.\s*setHint\s*\(\s*(?:\"hibernate\.query\.passDistinctThrough\"|{_PASS_DISTINCT_CONST})\s*,"
+                      r"\s*(?:false|Boolean\.FALSE|\"false\")\s*\)", t[s["ann"][1]:])
+        return (s["ann"][1], s["ann"][1] + hm.end(), "") if hm else None
+    if s["kind"] == "xml":
+        close = t.find("</named-query>", s["ann"][1])
+        hm = re.compile(r"\s*<hint\s+name\s*=\s*\"hibernate\.query\.passDistinctThrough\"\s+value\s*=\s*\"false\"\s*/>") \
+            .search(t, s["ann"][1], close)
+        return (hm.start(), hm.end(), "") if hm and close != -1 else None
+    a, b = (s["region"], s["sig"]) if s["kind"] == "repository" else s["ann"]
+    hm = re.search(_hint_rx(_PASS_DISTINCT), t[a:b])
+    return _remove_hint_at(t, a + hm.start(), a + hm.end()) if hm else None
+
+
+def _drop_pass_distinct_constants(t: str) -> tuple[str, int]:
+    """Hibernate 6 removed QueryHints.HINT_PASS_DISTINCT_THROUGH / PASS_DISTINCT_THROUGH (the hint has no effect
+    there): `x.setHint(..)` / `hints.put(..)` statements, chained `.setHint(..)` calls and @QueryHint entries with them
+    go. Returns the text and the number of uses removed."""
+    n = 0
+    value = r"(?:false|true|Boolean\.\w+|\"\w+\")"
+    t, k = re.subn(rf"^[ \t]*[\w.()]+\s*\.\s*(?:setHint|put)\s*\(\s*{_PASS_DISTINCT_CONST}\s*,\s*{value}\s*\)\s*;[ \t]*\n",
+                   "", t, flags=re.M)
+    n += k
+    t, k = re.subn(rf"\s*\.\s*setHint\s*\(\s*{_PASS_DISTINCT_CONST}\s*,\s*{value}\s*\)", "", t)
+    n += k
+    rx = re.compile(rf"@(?:[\w.]+\.)?QueryHint\s*\(\s*name\s*=\s*{_PASS_DISTINCT_CONST}\s*,\s*value\s*=\s*\"[^\"]*\"\s*\)")
+    while True:
+        hm = rx.search(t)
+        e = _remove_hint_at(t, hm.start(), hm.end()) if hm else None
+        if not e:
+            return t, n
+        t = _apply_edits(t, [e])
+        n += 1
+
+
+def fix_fetch_join_distinct(root: Path) -> tuple[list[str], list[str]]:
+    """Hibernate 6+: `select distinct p ... join fetch p.children` with hibernate.query.passDistinctThrough=false (the
+    Hibernate 5 way to return each entity once) - Hibernate 6 returns each entity once by itself, ignores the hint and
+    sends DISTINCT to the database. Both are removed - and, in any project, the uses of the hint's Hibernate 5 constants
+    Hibernate 6 removed."""
+    changes, todo = [], []
+    model = None
+    for p, t, sites in _query_files(root, r"passDistinctThrough|PASS_DISTINCT_THROUGH"):
+        model = model or EntityModel(root)
+        edits = []
+        for s in sites:
+            sh = _jpql_shape(s["query"], model) if s["kind"] in ("repository", "query", "named", "xml") else None
+            if not _collection_fetch(sh) or not sh["distinct"]:
+                continue
+            hint_edit = _hint_removal(t, s)
+            dist = _site_edits(s, [(sh["distinct"][0], sh["distinct"][1], "")])
+            if not hint_edit or not dist:
+                continue
+            edits += dist + [hint_edit]
+            changes.append(f"{rel(p, root)}:{s['line']}: JPQL fetching a collection: `select distinct` and hint "
+                           f"{_PASS_DISTINCT} removed - Hibernate 6 returns each entity once by itself, ignores the hint "
+                           f"and would send DISTINCT to the database")
+        new = _apply_edits(t, edits)
+        if p.suffix == ".java" and re.search(_PASS_DISTINCT_CONST, java_code_mask(new)):
+            new, n = _drop_pass_distinct_constants(new)
+            if n:
+                changes.append(f"{rel(p, root)}: {n} use(s) of the hint constant PASS_DISTINCT_THROUGH removed - Hibernate 6 "
+                               f"dropped the hint and the constant (each entity of a fetch join is returned once)")
+            if re.search(_PASS_DISTINCT_CONST, java_code_mask(new)):
+                todo.append(f"{rel(p, root)}: PASS_DISTINCT_THROUGH - Hibernate 6 removed this hint constant (the hint "
+                            f"has no effect there): remove its uses")
+        if new != t:
+            if p.suffix == ".java":
+                new = drop_unused_imports(new, [_QUERY_HINTS_FQN, "javax.persistence.QueryHint", "jakarta.persistence.QueryHint",
+                                                "org.hibernate.jpa.QueryHints", "org.hibernate.annotations.QueryHints"])
+            write_file(p, new)
+    return changes, todo
+
+
+# ---- Hibernate 7.4: paged collection fetches and the query plan cache --------------------------------------------------
+_PLAN_CACHEABLE = "hibernate.query.plan.cacheable"
+
+
+def _paged_after(mask: str, call_start: int, call_end: int) -> bool:
+    """The query created by the call at mask[call_start:call_end] gets setFirstResult/setMaxResults - chained, or
+    through the variable it is assigned to (until the end of the block)."""
+    stmt_end = mask.find(";", call_end)
+    stmt_end = len(mask) if stmt_end == -1 else stmt_end
+    if re.search(r"\.\s*set(?:Max|First)Results?\s*\(", mask[call_end:stmt_end]):
+        return True
+    vm = re.search(r"(\w+)\s*=\s*[\w.]*(?:\(\s*\)\s*)?$", mask[:call_start])
+    if not vm:
+        return False
+    depth, k = 0, stmt_end
+    while k < len(mask):
+        depth += (mask[k] == "{") - (mask[k] == "}")
+        if depth < 0:
+            break
+        k += 1
+    return bool(re.search(rf"(?<![\w.]){re.escape(vm.group(1))}\s*\.\s*set(?:Max|First)Results?\s*\(", mask[stmt_end:k]))
+
+
+def fix_paged_fetch_plan_cache(root: Path) -> tuple[list[str], list[str]]:
+    """Hibernate 7.4: once a query that fetches a collection ran without firstResult/maxResults, later runs of the same
+    query with them return every row (the cached plan has no pagination - verified with 7.4.15, also through Spring
+    Data Page methods; 6.6 is correct). hibernate.query.plan.cacheable=false on the paged queries: they are planned
+    for every run."""
+    changes = []
+    model, pkg, named = None, None, None
+
+    def collection_fetch(query):
+        sh = _jpql_shape(query, model)
+        return bool(sh and any(j["fetch"] and j["available"] and j["collection"] for j in sh["joins"]))
+
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"(?i)\bjoin\s+fetch\b|createNamedQuery", t):
+            continue
+        model = model or EntityModel(root)
+        mask = java_code_mask(t)
+        edits, imports = [], set()
+        for s in _jpql_sites(t):
+            if s["kind"] not in ("repository", "query") or not collection_fetch(s["query"]):
+                continue
+            if s["kind"] == "repository":
+                if not re.search(r"\b(?:Pageable|Limit)\b", s.get("params") or ""):
+                    continue
+                pkg = pkg or _project_persistence_pkg(root)
+                edit = _repository_hint_edit(t, s, _PLAN_CACHEABLE, "false", imports, pkg)
+            else:
+                edit = _query_hint_edit(t, s, _PLAN_CACHEABLE, "false") if _paged_after(mask, *s["ann"]) else None
+            if edit:
+                edits.append(edit)
+                changes.append(f"{rel(p, root)}:{s['line']}: paged JPQL fetching a collection -> hint {_PLAN_CACHEABLE}="
+                               f"false - Hibernate 7.4 ignores firstResult/maxResults for such a query once it ran "
+                               f"without them (cached plan) and returns every row")
+        for m in re.finditer(r"\.\s*createNamedQuery\s*\(\s*\"([^\"]+)\"", t):
+            e = balanced(t, t.index("(", m.start()))
+            if e == -1 or not _paged_after(mask, m.start(), e + 1):
+                continue
+            named = _named_query_texts(root) if named is None else named
+            if m.group(1) in named and collection_fetch(named[m.group(1)]):
+                edit = _query_hint_edit(t, {"ann": (m.start(), e + 1)}, _PLAN_CACHEABLE, "false")
+                if edit:
+                    edits.append(edit)
+                    changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: paged named query "
+                                   f"{m.group(1)} fetches a collection -> hint {_PLAN_CACHEABLE}=false - Hibernate 7.4 "
+                                   f"ignores firstResult/maxResults for such a query once it ran without them")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    return changes, []
+
+
+# ---- bulk update/delete through to-one associations: Hibernate 5.6 writes invalid SQL --------------------------------------
+def fix_bulk_implicit_joins(root: Path) -> tuple[list[str], list[str]]:
+    """`update Child c set ... where c.parent.name = ?1` / `delete from Child c where c.parent.name = ?1`: OpenJPA and
+    Hibernate 6/7 join the parent, Hibernate 5.6 (the OpenJPA stage) writes `update child cross join set ...`, which
+    the database rejects. The condition moves into a subquery on the id - the same rows on every version."""
+    changes, todo = [], []
+    model = None
+    for p, t, sites in _query_files(root, r"[\"\s>\[](?:update|delete)\s"):
+        model = model or EntityModel(root)
+        edits = []
+        for s in sites:
+            if s["kind"] not in ("repository", "query", "named", "xml"):
+                continue
+            q = _mask_jpql_strings(s["query"])
+            m = re.match(r"\s*update\s+([\w.]+)\s+(?:as\s+)?(?!set\b)(\w+)\s+set\b|\s*delete\s+(?:from\s+)?([\w.]+)\s+(?:as\s+)?"
+                         r"(?!where\b)(\w+)\s+where\b", q, re.I)
+            if not m:
+                continue
+            ent, alias = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+            cls = model.entity.get(ent.rsplit(".", 1)[-1])
+            depth, d = [], 0
+            for ch in q:
+                depth.append(d)
+                d += (ch == "(") - (ch == ")")
+            wm = next((x for x in re.finditer(r"\bwhere\b", q, re.I) if depth[x.start()] == 0), None)
+            if not cls or not wm:
+                continue
+            cond0 = wm.end()
+            implicit = []
+            for pm in re.finditer(rf"(?<![\w.]){re.escape(alias)}\.(\w+)\.(\w+)", q[cond0:]):
+                ft = model.field(cls, pm.group(1))
+                target = (ft[0] if ft else "").rsplit(".", 1)[-1]
+                if target in model.entity.values() and pm.group(2) != model.id_of(target):
+                    implicit.append(pm.group(0))
+            if not implicit:
+                continue
+            where = f"{rel(p, root)}:{s['line']}"
+            rid = model.id_of(cls)
+            a2 = alias + "2"
+            while re.search(rf"\b{re.escape(a2)}\b", q):
+                a2 += "x"
+            end = len(s["query"].rstrip())
+            qe = [(cond0, cond0, f" {alias}.{rid} in (select {a2}.{rid} from {ent} {a2} where"), (end, end, ")")]
+            qe += [(cond0 + rm.start(), cond0 + rm.end(), a2 + ".")
+                   for rm in re.finditer(rf"(?<![\w.]){re.escape(alias)}\.", q[cond0:])]
+            fe = _site_edits(s, qe) if rid else None
+            if not fe:
+                todo.append(f"{where}: bulk JPQL with {implicit[0]} - Hibernate 5.6 cannot join in update/delete: move "
+                            f"the condition into a subquery on the id")
+                continue
+            edits += fe
+            changes.append(f"{where}: bulk JPQL `where ... {implicit[0]} ...` -> `where {alias}.{rid} in (select ...)` - "
+                           f"Hibernate 5.6 writes invalid SQL for joins in update/delete (OpenJPA and Hibernate 6/7 join)")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+    return changes, todo
 
 # --- JPQL parameters bound with another type than the attribute's: OpenJPA converted the value, Hibernate rejects it ---
 
@@ -12113,14 +12987,10 @@ def fix_hibernate_props(root: Path, db2_platform: str | None = None) -> list[str
 
 
 def _sdkman_java(major: int, vendor: str) -> str | None:
-    if OFFLINE:
+    data = http_get("https://api.sdkman.io/2/candidates/java/linux/versions/all")
+    if not data:
         return None
-    import urllib.request
-    try:
-        with urllib.request.urlopen("https://api.sdkman.io/2/candidates/java/linux/versions/all", timeout=15) as r:
-            ids = r.read().decode().split(",")
-    except Exception:
-        return None
+    ids = data.decode("utf-8", "replace").split(",")
     c = [i for i in ids if re.match(rf"{major}(\.|$)", i) and i.endswith("-" + vendor) and "fx" not in i and "crac" not in i]
     return max(c, key=lambda v: vtuple(v.split("-")[0].replace("+", "."))) if c else None
 
@@ -12318,12 +13188,10 @@ def parse_properties_migrator(text: str) -> tuple[dict[str, str], dict[str, str]
 
 def collect_test_output(root: Path, log: Path) -> str:
     parts = [read(log) or ""]
-    for p in root.rglob("*-output.txt"):
-        if "surefire-reports" in p.as_posix() or "failsafe-reports" in p.as_posix():
-            parts.append(read(p) or "")
-    for p in root.rglob("TEST-*.xml"):
-        if "build/test-results" in p.as_posix():
-            parts.append(read(p) or "")
+    for d in module_outputs(root, "target/surefire-reports", "target/failsafe-reports"):
+        parts += [read(p) or "" for p in sorted(d.glob("*-output.txt"))]
+    for d in module_outputs(root, "build/test-results"):
+        parts += [read(p) or "" for p in sorted(d.rglob("TEST-*.xml"))]
     return "\n".join(parts)
 
 
@@ -12519,7 +13387,9 @@ class MavenRepo:
         # No -U by default: Maven re-reads version lists older than the repositories' update policy (daily) anyway, and
         # forcing it makes Artifactory recompute every list across all its remote repositories.
         # Transfer progress stays on (no -ntp): it tells which repository the time goes to.
-        cmd = [self.exe, "-B", "-fae", "-T", str(max(1, min(8, len(items)))), "-f", str(work / "pom.xml"), f"{DEP_PLUGIN}:resolve"]
+        # bounded network waits (Maven's own default: 30 minutes for a server that accepts and then does not answer)
+        cmd = [self.exe, "-B", "-fae", "-T", str(max(1, min(8, len(items)))), "-f", str(work / "pom.xml"), f"{DEP_PLUGIN}:resolve",
+               "-Daether.connector.connectTimeout=30000", "-Daether.connector.requestTimeout=300000", "-Dmaven.wagon.rto=300000"]
         if update and self.refresh:
             cmd.insert(1, "-U")
         log = self.log_dir / f"resolve-{name}.log"
@@ -12945,9 +13815,10 @@ HELP_PLUGIN = "org.apache.maven.plugins:maven-help-plugin:3.5.1"
 
 
 def _effective_pom(root: Path, exe: str, extra: list[str], env: dict, out: Path) -> tuple[int, str]:
-    r = subprocess.run([exe, "-B", "-ntp", "-fae", f"{HELP_PLUGIN}:effective-pom", f"-Doutput={out}"] + extra,
-                       cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return r.returncode, r.stdout + r.stderr
+    log = out.with_name(out.name + ".log")
+    code = run([exe, "-B", "-ntp", "-fae", f"{HELP_PLUGIN}:effective-pom", f"-Doutput={out}"] + extra, root, log, env,
+               label="effective POM")
+    return code, read(log) or ""
 
 
 def managed_versions(root: Path, exe: str, extra: list[str], env: dict) -> dict | None:
@@ -13087,11 +13958,12 @@ def effective_boot_version(root: Path, exe: str, extra: list[str], env: dict) ->
     # relative outputFile = one file per module (a single absolute file would be overwritten by every module);
     # -fae: in a multi-module build, modules depending on unbuilt siblings fail here, the others still answer
     name = "target/spring-migrate-boot.txt"
-    subprocess.run([exe, "-B", "-ntp", "-q", "-fae", f"{DEP_PLUGIN}:list", "-DincludeGroupIds=org.springframework.boot",
-                    "-DincludeArtifactIds=spring-boot", f"-DoutputFile={name}", "-DexcludeTransitive=false"] + extra,
-                   cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    with tempfile.TemporaryDirectory() as tmp:
+        run([exe, "-B", "-ntp", "-fae", f"{DEP_PLUGIN}:list", "-DincludeGroupIds=org.springframework.boot",
+             "-DincludeArtifactIds=spring-boot", f"-DoutputFile={name}", "-DexcludeTransitive=false"] + extra,
+            root, Path(tmp) / "boot-version.log", env, label="Spring Boot version through the parent/BOMs")
     found = []
-    for f in root.rglob("spring-migrate-boot.txt"):
+    for f in module_outputs(root, name):
         m = re.search(r"org\.springframework\.boot:spring-boot:jar:([\w.\-]+)", read(f) or "")
         if m:
             found.append(m.group(1))
@@ -13107,7 +13979,59 @@ class MigrationError(Exception):
 
 
 def say(msg: str):
+    _STALL["last"] = time.time()
     print(msg, flush=True)
+
+
+# The tool's own steps (the code changes between the builds) print what they changed when they finish. While one takes
+# long, a progress line names the function it is in; faulthandler writes the Python stacks into the report's logs when
+# a step stalls - also while a regular expression holds the interpreter lock, when no Python thread can print.
+PY_STALL = 10 * 60
+_STALL: dict = {"file": None, "last": time.time()}
+
+
+def _stall_watch(on: bool):
+    """Arm (again) or pause - while an external command runs - the dump of the Python stacks after PY_STALL seconds."""
+    fh = _STALL["file"]
+    if fh is None:
+        return
+    import faulthandler
+    faulthandler.cancel_dump_traceback_later()
+    if on:
+        faulthandler.dump_traceback_later(PY_STALL, repeat=True, file=fh)
+
+
+def _stack_where(frame) -> str:
+    """The tool's functions on a stack, outermost first, without the command entry points."""
+    names = []
+    while frame is not None:
+        if frame.f_code.co_filename == __file__ and frame.f_code.co_name not in ("main", "<module>") \
+                and not frame.f_code.co_name.startswith("cmd_"):
+            names.append(f"{frame.f_code.co_name}:{frame.f_lineno}" if not names else frame.f_code.co_name)
+        frame = frame.f_back
+    return " < ".join(names[:4]) if names else "?"
+
+
+def _progress_thread():
+    import threading
+    main_id = threading.main_thread().ident
+    while True:
+        time.sleep(15)
+        quiet = time.time() - _STALL["last"]
+        if _RUNNING or quiet < HEARTBEAT:       # a running build reports itself
+            continue
+        frames = getattr(sys, "_current_frames", dict)()
+        say(f"    ... working for {_minutes(quiet)} on: {_stack_where(frames.get(main_id))}")
+
+
+def start_stall_diagnostics(log_dir: Path):
+    """Progress lines for long Python steps; Python stacks into log_dir/python-stall-stacks.log when a step stalls."""
+    import threading
+    if _STALL["file"] is None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        _STALL["file"] = (log_dir / "python-stall-stacks.log").open("w", encoding="utf-8")   # faulthandler writes to its fd
+        threading.Thread(target=_progress_thread, daemon=True, name="spring-migrate-progress").start()
+    _stall_watch(True)
 
 
 def build_env(java_home: str | None) -> dict:
@@ -13118,15 +14042,183 @@ def build_env(java_home: str | None) -> dict:
     return env
 
 
-def run(cmd: list[str], cwd: Path, log: Path, env: dict) -> int:
+# Builds run with their output in a log file. While one runs, a progress line every HEARTBEAT seconds says how long it
+# has run and what it did last (module, test class, download). A build that writes nothing for IDLE_TIMEOUT seconds is
+# treated as hung (a test waiting on a lock, a socket or a database; a download without read timeout): the JVMs print
+# their thread dumps into the log, the process tree is stopped and the step fails with TIMEOUT_EXIT.
+IDLE_TIMEOUT = 30 * 60          # --idle-timeout (minutes, 0 = never)
+SMOKE_IDLE_TIMEOUT = 10 * 60    # the context smoke test: a context that prints nothing for 10 minutes is not starting
+BUILD_TIMEOUT = 0               # --build-timeout (minutes, 0 = no limit)
+HEARTBEAT = 5 * 60
+TIMEOUT_EXIT = 124
+_ACTIVITY_RX = re.compile(r"\[INFO\] Building [^\s]|\bRunning [\w.$]+\s*$|Tests run:|--- [\w.:-]+ |Download(?:ing|ed) from|"
+                          r"> Task :|Compiling \d+|Running recipe|Parsing |Resolving |Changes have been made|BUILD (?:SUCCESS|FAILURE)")
+_RUNNING: dict = {}             # the command running now (for progress lines and the message on Ctrl+C)
+
+
+def _minutes(secs: float) -> str:
+    return f"{secs / 60:.0f} min" if secs >= 90 else f"{secs:.0f} s"
+
+
+def _log_activity(log: Path, since: int = 0) -> str:
+    """What the command printed last that says where it is (module, test class, download), else its last line."""
+    try:
+        with log.open("rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(since, size - 65536))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    lines = [l.strip() for l in lines if l.strip()]
+    for l in reversed(lines):
+        if _ACTIVITY_RX.search(l):
+            return l[:160]
+    return lines[-1][:160] if lines else ""
+
+
+def _count_env_problems(log: Path, offset: int, hits: int, first: str) -> tuple[int, int, str]:
+    """Connection errors (database, broker, host) in the log written since offset: tests that cannot reach their database
+    keep a build busy for hours (every test class tries again) without ever going quiet."""
+    try:
+        with log.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+    except OSError:
+        return offset, hits, first
+    for line in data.decode("utf-8", "replace").splitlines():
+        if _ENV_PROBLEM_RX.search(line):
+            hits += 1
+            first = first or line.strip()
+    return offset + len(data), hits, first
+
+
+def _popen(cmd: list[str], cwd: Path, env: dict, out) -> "subprocess.Popen":
+    """In a process group of its own (stopped as a whole), never reading the terminal: a prompt fails instead of waiting
+    unseen behind the log file."""
+    kw = dict(cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if os.name == "nt":
+        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    return subprocess.Popen(cmd, **kw)
+
+
+def _stop_tree(proc: "subprocess.Popen", dump: bool = False):
+    """Stop the command and everything it started (forked test JVMs, npm). dump: JVMs print all thread stacks on SIGQUIT
+    first - Maven's into the log, forked test JVMs' into surefire's .dumpstream files."""
+    if os.name == "nt":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL, capture_output=True)
+    else:
+        import signal
+        sigs = ([signal.SIGQUIT] if dump and proc.poll() is None else []) + [signal.SIGTERM, signal.SIGKILL]
+        for sig in sigs:
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                break                   # the group is gone
+            try:
+                proc.wait(timeout=5 if sig != signal.SIGTERM else 20)
+            except subprocess.TimeoutExpired:
+                pass
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _append_thread_dumps(cwd: Path, log: Path, since: float):
+    """Forked test JVMs write their thread dumps into surefire/failsafe .dumpstream files: copy them into the log, where
+    they show which test waited on what."""
+    found = []
+    for bf in build_files(cwd):
+        for d in ("surefire-reports", "failsafe-reports"):
+            rep = bf.parent / "target" / d
+            if rep.is_dir():
+                found += [f for f in rep.glob("*.dumpstream") if f.stat().st_mtime >= since]
+    with log.open("a", encoding="utf-8") as fh:
+        for f in found[:4]:
+            lines = (read(f) or "").splitlines()
+            fh.write(f"\n[spring-migrate] thread dump of a forked test JVM ({f}):\n" + "\n".join(lines[:600]) + "\n")
+
+
+def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None, limit: int | None = None,
+        label: str | None = None) -> int:
+    """Run cmd with its output appended to log; progress lines while it runs; stopped when it writes nothing for
+    `idle` seconds (default IDLE_TIMEOUT) or runs longer than `limit` (default BUILD_TIMEOUT), then TIMEOUT_EXIT."""
+    idle = IDLE_TIMEOUT if idle is None else idle
+    limit = BUILD_TIMEOUT if limit is None else limit
     log.parent.mkdir(parents=True, exist_ok=True)
+    fs_changed()
     with log.open("ab") as fh:
         fh.write(f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n".encode())
         fh.flush()
+        start_size = fh.tell()
         try:
-            return subprocess.call(cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT)
+            proc = _popen(cmd, cwd, env, fh)
         except FileNotFoundError as e:
             raise MigrationError(f"Command not found: {cmd[0]} ({e})")
+        t0 = last_growth = last_beat = time.time()
+        size = start_size
+        what = label or " ".join(Path(cmd[0]).name.split()[:1] + [c for c in cmd[1:] if not c.startswith("-")][:3])
+        _RUNNING.update(cmd=what, log=log, start=t0, offset=start_size)
+        _stall_watch(False)
+        reason = None
+        scanned, env_hits, first_env, env_warned = start_size, 0, "", False
+        try:
+            while True:
+                try:
+                    code = proc.wait(timeout=2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                now = time.time()
+                try:
+                    cur = log.stat().st_size
+                except OSError:
+                    cur = size
+                if cur != size:
+                    size, last_growth = cur, now
+                if idle and now - last_growth > idle:
+                    reason = f"no output for {_minutes(now - last_growth)} - it looks hung (--idle-timeout to change)"
+                elif limit and now - t0 > limit:
+                    reason = f"still running after {_minutes(now - t0)} (--build-timeout)"
+                if reason:
+                    _stop_tree(proc, dump=True)
+                    code = TIMEOUT_EXIT
+                    break
+                if now - last_beat >= HEARTBEAT:
+                    last_beat = now
+                    quiet = f", no output for {_minutes(now - last_growth)}" if now - last_growth >= 120 else ""
+                    say(f"    ... {what}: {_minutes(now - t0)}{quiet} | {_log_activity(log, start_size) or 'started'}")
+                    scanned, env_hits, first_env = _count_env_problems(log, scanned, env_hits, first_env)
+                    if env_hits >= 10 and not env_warned:
+                        env_warned = True
+                        say(f"    ! {env_hits} connection errors so far ({first_env[:110]}): the tests cannot reach a database "
+                            f"or service from here - this build will fail on them. Make it reachable (VPN?) or stop with Ctrl+C")
+        except BaseException as e:
+            _stop_tree(proc)            # Ctrl+C: the build is in its own process group and would keep running
+            if isinstance(e, KeyboardInterrupt):
+                say(f"\n    interrupted while {what} ran for {_minutes(time.time() - t0)} (last output "
+                    f"{_minutes(time.time() - last_growth)} before): {_log_activity(log, start_size) or '-'}\n    log: {log}")
+            raise
+        finally:
+            _RUNNING.clear()
+            _stall_watch(True)
+            fs_changed()
+    if reason:
+        last = _log_activity(log, start_size)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n[spring-migrate] STOPPED: {reason}. Thread dumps of the JVMs are above (and below for forked test "
+                     f"JVMs). Last activity: {last}\n")
+        _append_thread_dumps(cwd, log, t0)
+        say(f"    STOPPED {what} after {_minutes(time.time() - t0)}: {reason}")
+        if last:
+            say(f"    last activity: {last}")
+        say(f"    thread dumps and output: {log}")
+    elif time.time() - t0 >= HEARTBEAT:
+        say(f"    ... {what}: finished after {_minutes(time.time() - t0)} (exit {code})")
+    return code
 
 
 # frontend-maven-plugin's own skip switches (npm/yarn/pnpm/bun, node install, task runners)
@@ -13140,7 +14232,7 @@ QUALITY_SKIP = ["-Dspotless.check.skip=true", "-Dcheckstyle.skip=true", "-Dpmd.s
                 "-Dfmt.skip=true", "-Dformatter.skip=true", "-Dimpsort.skip=true", "-Dlicense.skip=true", "-Denforcer.skip=true",
                 "-Dsortpom.skip=true", "-Djacoco.skip=true"]
 # Lines that explain a failure better than Maven's generic "[ERROR] Failed to execute goal ..."
-CAUSE_RX = re.compile(r"NoClassDefFoundError: javax/|Fatal error compiling|Checkstyle violation|\.java:\[?\d+[,:]\d+\]?:? .*\[\w+\]\s*$|\(\w+\) \w+: |spotless|npm (?:ERR!|error)|yarn error|ERR_PNPM|\[ERROR\] .*\.(?:java|kt):\[|cannot find symbol|Tests run:.*(?:Failures: [1-9]|Errors: [1-9])|"
+CAUSE_RX = re.compile(r"\[spring-migrate\] STOPPED|OutOfMemoryError|GC overhead limit exceeded|NoClassDefFoundError: javax/|Fatal error compiling|Checkstyle violation|\.java:\[?\d+[,:]\d+\]?:? .*\[\w+\]\s*$|\(\w+\) \w+: |spotless|npm (?:ERR!|error)|yarn error|ERR_PNPM|\[ERROR\] .*\.(?:java|kt):\[|cannot find symbol|Tests run:.*(?:Failures: [1-9]|Errors: [1-9])|"
                       r"<<< (?:FAILURE|ERROR)!|Caused by:|Could not resolve dependencies|Non-resolvable|What went wrong", re.I)
 
 
@@ -13158,6 +14250,13 @@ def show_errors(log: Path, limit: int = 10):
     if any(re.search(r"Fatal error compiling.*NoClassDefFoundError: javax/", l) for l in all_lines):
         say("    hint: an annotation processor (or compiler plugin) is still built for javax - check <annotationProcessorPaths> and "
             "maven-processor-plugin dependencies for Boot 2-era versions (company processors: see the dependency plan)")
+    if any(re.search(r"OutOfMemoryError|GC overhead limit exceeded|Java heap space", l) for l in all_lines):
+        say("    hint: the build JVM ran out of memory (OpenRewrite holds the whole project in memory) - give Maven more heap, "
+            "e.g. MAVEN_OPTS=\"-Xmx6g\" (or more on large projects), and re-run; the migration continues with this stage")
+    elif any("[spring-migrate] STOPPED" in l for l in all_lines):
+        say("    hint: the log ends with the JVMs' thread dumps - the stack of the waiting thread shows what it waited for "
+            "(a test, a database, a download). If the step was only slow, raise --idle-timeout; OpenRewrite on a large "
+            "project that is short of memory also goes quiet (give Maven more heap, e.g. MAVEN_OPTS=\"-Xmx6g\")")
     if any(re.search(r"npm (?:ERR!|error)|frontend-maven-plugin", l) for l in all_lines):
         say("    hint: a frontend build (frontend-maven-plugin) failed. OpenRewrite does not need it - if npm cannot work in this "
             "environment, re-run with --skip-frontend")
@@ -13189,8 +14288,28 @@ def rewrite_had_download_failures(log: Path) -> list[str]:
     return real[:5]
 
 
+GIT_TIMEOUT = 30 * 60
+
+
+def git_run(root: Path, *args: str) -> "subprocess.CompletedProcess":
+    """git without a terminal (a credential or passphrase prompt fails instead of waiting unseen). The tool's checkpoint
+    commits skip commit hooks (lint-staged, pre-commit: slow, or fail on generated messages) and signing (a GPG/SSH
+    passphrase prompt would wait forever) - sign or squash the migration branch afterwards as usual."""
+    pre = ["-c", "commit.gpgsign=false"] if args and args[0] == "commit" else []
+    post = ["--no-verify"] if args and args[0] == "commit" else []
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    fs_changed()
+    try:
+        return subprocess.run(["git", *pre, *args, *post], cwd=root, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", stdin=subprocess.DEVNULL, env=env, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise MigrationError(f"git {' '.join(args[:2])} did not finish within {GIT_TIMEOUT // 60} min")
+    finally:
+        fs_changed()
+
+
 def git(root: Path, *args: str, check=True) -> str:
-    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = git_run(root, *args)
     if check and r.returncode != 0:
         raise MigrationError(f"git {' '.join(args)} failed: {r.stderr.strip() or r.stdout.strip()}")
     return r.stdout
@@ -13250,7 +14369,7 @@ class Builder:
                    f"-Drewrite.recipeArtifactCoordinates={','.join(artifacts)}",
                    f"-Drewrite.activeRecipes={','.join(recipes)}",
                    "-Drewrite.exportDatatables=false", "-Drewrite.failOnInvalidActiveRecipes=true"] + self.extra + self.rewrite_extra
-            return run(cmd, self.root, log, self.env)
+            return run(cmd, self.root, log, self.env, label=f"OpenRewrite ({stage})")
         init = Path(tempfile.mkdtemp(prefix="spring-migrate-")) / "rewrite.init.gradle"
         deps = "\n".join(f'    rewrite("{a}")' for a in artifacts)
         active = "\n".join(f'    activeRecipe("{r}")' for r in recipes)
@@ -13273,17 +14392,17 @@ rootProject {{
 }}
 """, encoding="utf-8")
         cmd = [self.exe, "--no-daemon", "--init-script", str(init), "rewriteDryRun" if dry else "rewriteRun"] + self.extra + self.rewrite_extra
-        return run(cmd, self.root, log, self.env)
+        return run(cmd, self.root, log, self.env, label=f"OpenRewrite ({stage})")
 
     def classpath(self) -> list[str]:
         """Resolved runtime+test classpath (Maven only); empty if it cannot be resolved."""
         if self.tool != "maven":
             return []
         # compile: lets the reactor resolve sibling modules; one output file per module (relative path)
-        run([self.exe, "-B", "-ntp", "-q", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmdep.outputFile=target/spring-migrate-cp.txt",
+        run([self.exe, "-B", "-ntp", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmdep.outputFile=target/spring-migrate-cp.txt",
              "-Dmdep.includeScope=runtime"] + self.extra, self.root, self.log_dir / "classpath.log", self.env)
         cp = []
-        for f in self.root.rglob("spring-migrate-cp.txt"):
+        for f in module_outputs(self.root, "target/spring-migrate-cp.txt"):
             cp += [x for x in (read(f) or "").strip().split(os.pathsep) if x and x not in cp]
             f.unlink()
         return cp
@@ -13296,10 +14415,10 @@ rootProject {{
         self._test_cp = []
         if self.tool != "maven":
             return self._test_cp
-        run([self.exe, "-B", "-ntp", "-q", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmaven.main.skip=true",
+        run([self.exe, "-B", "-ntp", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmaven.main.skip=true",
              "-Dmdep.outputFile=target/spring-migrate-testcp.txt", "-Dmdep.includeScope=test"] + QUALITY_SKIP + FRONTEND_SKIP + self.extra,
             self.root, self.log_dir / "classpath.log", self.env)
-        for f in self.root.rglob("spring-migrate-testcp.txt"):
+        for f in module_outputs(self.root, "target/spring-migrate-testcp.txt"):
             self._test_cp += [x for x in (read(f) or "").strip().split(os.pathsep) if x and x not in self._test_cp]
             f.unlink()
         return self._test_cp
@@ -13331,7 +14450,7 @@ rootProject {{
         # skipped code generators) must not look like code breakage. Enforcer/quality gates often run before compile and
         # would mask compile errors - they run in the strict gate afterwards (run_strict_gate).
         cmd = [self.exe, "-B", "-ntp", "clean", "verify"] + QUALITY_SKIP if self.tool == "maven" else [self.exe, "clean", "build"]
-        return run(cmd + self.extra, self.root, log, self.env)
+        return run(cmd + self.extra, self.root, log, self.env, label=f"build + tests ({stage})")
 
 
 # --------------------------------------------------------------------------- #
@@ -13380,6 +14499,7 @@ def cmd_migrate(a) -> int:
     report_dir = Path(a.report_dir).resolve() if a.report_dir else root.parent / f"{root.name}-migration-report-{stamp}"
     log_dir = report_dir / "logs"
     report_dir.mkdir(parents=True, exist_ok=True)
+    start_stall_diagnostics(log_dir)
 
     # ---- pre-flight ------------------------------------------------------
     say(f"[preflight] project: {root}\n[preflight] report dir: {report_dir}")
@@ -13471,7 +14591,7 @@ def cmd_migrate(a) -> int:
         recipes = [r for s in stages[1:] for r in s.recipes]
         arts = sorted({x for s in stages for x in s.artifacts})
         code = builder.rewrite("dry-run", recipes, arts, dry=True)
-        patches = list(root.rglob("rewrite.patch"))
+        patches = module_outputs(root, "target/rewrite/rewrite.patch", "build/reports/rewrite/rewrite.patch")
         for p in patches:
             shutil.copy(p, report_dir / "rewrite.patch")
         say(f"[dry-run] rewrite exit code {code}. Patch copied to {report_dir/'rewrite.patch'}" if patches
@@ -13700,7 +14820,7 @@ def cmd_migrate(a) -> int:
         if not a.no_git and git(root, "status", "--porcelain").strip():
             git(root, "add", "-A")
             msg = f"chore(migration): {st.title}\n\nAutomated by spring-migrate {__version__} (OpenRewrite: {', '.join(st.recipes)})"
-            r = subprocess.run(["git", "commit", "-q", "-m", msg], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            r = git_run(root, "commit", "-q", "-m", msg)
             if r.returncode != 0:
                 raise MigrationError(f"git commit failed (is user.name/user.email set?): {r.stderr.strip()}")
             say(f"[git] committed stage {st.key}")
@@ -13761,7 +14881,7 @@ def cmd_migrate(a) -> int:
                 if ok and not sok:
                     ok = False
                     say(f"[stage {st.key}] the code builds and the tests pass, but the project's strict verification fails")
-            say(f"[stage {st.key}] {'build OK' if ok else 'BUILD/TESTS FAILED'}")
+            say(f"[stage {st.key}] {'build OK' if ok else 'BUILD/TESTS FAILED'} ({_minutes(time.time() - t0)} for the stage)")
             if not ok:
                 show_errors(strict_log if strict_log and strict_log.exists() and (log_dir / f"{st.key}-build.log").exists()
                             and "BUILD SUCCESS" in (read(log_dir / f"{st.key}-build.log") or "") else log_dir / f"{st.key}-build.log")
@@ -13956,6 +15076,7 @@ def cmd_update(a) -> int:
     report_dir = Path(a.report_dir).resolve() if a.report_dir else root.parent / f"{root.name}-update-{dt.datetime.now():%Y%m%d-%H%M%S}"
     log_dir = report_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    start_stall_diagnostics(log_dir)
     builder = Builder(root, info["tool"], env, log_dir, extra, None, skip_frontend=a.skip_frontend or state.get("skip_frontend", False),
                       format_goal=a.format_goal or state.get("format_goal"))
     if a.no_format:
@@ -13993,7 +15114,7 @@ def cmd_update(a) -> int:
     if git(root, "status", "--porcelain").strip():
         msg = (f"chore(migration): spring-migrate update {state.get('tool_version', 'pre-2.1.0')} -> {__version__}\n\n"
                + "\n".join(f"- {c}" for c in changes[:40]))
-        r = subprocess.run(["git", "commit", "-q", "-m", msg], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        r = git_run(root, "commit", "-q", "-m", msg)
         if r.returncode != 0:
             raise MigrationError(f"git commit failed: {r.stderr.strip()}")
         say(f"[git] committed {len(changes)} update change(s)" if changes else "[git] no code changes; recorded the tool version in .spring-migrate/state.json")
@@ -14403,6 +15524,13 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--no-dependency-detection", action="store_true", help="do not look for company parent/BOM/library upgrades")
     m.add_argument("--refresh-dependency-versions", action="store_true",
                    help="ask the repositories again (default: reuse a check from the last 24 h and Maven's cached version lists)")
+    for sp_ in (m, up, dp):
+        sp_.add_argument("--idle-timeout", type=float, metavar="MINUTES",
+                         help=f"stop a build (or OpenRewrite) that writes no output for this long - a hung test or download - "
+                              f"after printing the JVMs' thread dumps into its log (default {IDLE_TIMEOUT // 60}; the context "
+                              f"smoke test: at most {SMOKE_IDLE_TIMEOUT // 60}; 0 = never)")
+        sp_.add_argument("--build-timeout", type=float, metavar="MINUTES",
+                         help="stop any single build that runs longer than this (default: no limit)")
     # catchup takes migrate's options (it runs migrate's stages in place) - except the ones that make no sense there
     for act in m._actions:
         if act.dest not in ("help", "path", "dry_run", "no_git", "openjpa_only", "skip_baseline", "openjpa", "no_openjpa", "json"):
@@ -14414,17 +15542,52 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _interrupt_on_signals() -> dict:
+    """SIGTERM (the dashboard's cancel, `kill`) and SIGHUP (terminal closed) end the run as Ctrl+C does: the running build
+    is in a process group of its own and is stopped by run(), not left running on its own."""
+    import signal
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt()
+    old = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                old[sig] = signal.signal(sig, stop)
+            except (ValueError, OSError):       # not the main thread
+                pass
+    return old
+
+
 def main(argv=None) -> int:
+    import signal
+    previous = _interrupt_on_signals()
+    try:
+        return _main(argv)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _main(argv=None) -> int:
     a = build_parser().parse_args(argv)
-    global OFFLINE
+    global OFFLINE, IDLE_TIMEOUT, BUILD_TIMEOUT
     OFFLINE = getattr(a, "offline", False)
+    if getattr(a, "idle_timeout", None) is not None:
+        IDLE_TIMEOUT = max(0, int(a.idle_timeout * 60))
+    if getattr(a, "build_timeout", None) is not None:
+        BUILD_TIMEOUT = max(0, int(a.build_timeout * 60))
     try:
         return a.fn(a)
     except MigrationError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
+    except KeyboardInterrupt as e:
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        print(f"interrupted (in {_stack_where(tb.tb_frame) if tb else '?'})", file=sys.stderr)
         return 130
 
 

@@ -370,8 +370,11 @@ class JobStore:
             job.set_status("cancelled", ended=time.time())
         elif job.proc and job.proc.poll() is None:
             job.set_status("cancelling")
+            if os.name == "nt":                           # the whole tree: spring-migrate and its mvn/gradle children
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(job.proc.pid)], capture_output=True, stdin=subprocess.DEVNULL)
+                return
             try:
-                os.killpg(job.proc.pid, signal.SIGTERM)   # also stops mvn/gradle children
+                os.killpg(job.proc.pid, signal.SIGTERM)   # spring-migrate stops its running mvn/gradle build, then exits
             except (ProcessLookupError, PermissionError):
                 job.proc.terminate()
 
