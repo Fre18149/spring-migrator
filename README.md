@@ -484,9 +484,23 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   return `Object`/`Object[]`) become conversions that give the same values for both (`Objects.toString(row[3], null)`,
   `((Number) row[0]).intValue()` null-safe). On Hibernate 7, `hibernate.query.native.prefer_jdbc_datetime_types=true`
   keeps `java.sql.Timestamp`/`Date`/`Time` for date and time columns (Hibernate 7 returns `java.time` types there);
-- `select distinct X ... order by Y` with `Y` not selected: OpenJPA silently added `Y` to the `SELECT`, Hibernate sends
-  the query as written and DB2 rejects it (SQL0214N) - reported with file and line, since which fix keeps the results
-  depends on the data;
+- `select distinct X ... order by Y` with `Y` not selected: OpenJPA added `Y` to the `SELECT` and dropped the repeated
+  `X` values from the result (one row per `X`, in the order of its first row); Hibernate sends the query as written and
+  the database rejects it (DB2 SQL0214N). Rewritten to `select X ... group by X order by min(Y)` (`max(Y)` for `desc`),
+  which returns OpenJPA's rows in OpenJPA's order, also over joins and for constructor expressions; an entity select whose
+  joins are all to-one just loses the `distinct` (no entity can repeat). A Spring Data `Page` method without a
+  `countQuery` gets `select count(distinct X) ...`, the count Spring Data derived from the old query. Reported: entity
+  selects over collection joins, queries with aggregates or `group by`, entity-valued paths;
+- entities in JSON and after the transaction: OpenJPA (with its own `EntityManagerFactory`) had no open-in-view, so
+  an entity left its transaction detached - unloaded lazy associations were `null` (in JSON too), changes made later in a
+  controller were never written. Boot registers Hibernate's open-in-view interceptor even then, and Jackson cannot write
+  Hibernate's lazy placeholders ("No serializer found for class ...ByteBuddyInterceptor", HTTP 500). The tool sets
+  `spring.jpa.open-in-view=false` (unless the project sets it or registers its own `OpenEntityManagerInView*`), adds a
+  `HibernateJsonConfiguration` with Jackson's Hibernate module (`jackson-datatype-hibernate5/6/7`, Jackson 3's on Boot 4;
+  unloaded associations written as `null`, `@Transient` getters still written, as OpenJPA) and turns null checks of lazy
+  associations in controllers into `Hibernate.isInitialized` checks (`== null`, `Objects.isNull`, `Optional.ofNullable`).
+  Views (Thymeleaf, JSP, ...) that read lazy associations are listed: they need the association loaded in the service
+  (`join fetch` / `@EntityGraph`);
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
@@ -636,6 +650,12 @@ after the tool's changes every response and every accepted or rejected request i
 Native queries and JPQL on the same table with OpenJPA 3.2 and Hibernate 5.6, 6.6 and 7.4: casts of `SMALLINT`,
 `INTEGER`, `BIGINT` and `CHAR(1)` values that work on OpenJPA fail on all three Hibernate versions and give OpenJPA's
 values after the tool's rewrite; Hibernate 7.4 returns `Timestamp`/`Date`/`Time` again with the setting.
+`select distinct ... order by` an unselected value (one and more sort keys, `desc`, aliases, several selected values,
+subqueries): rejected by the database on all three Hibernate versions, OpenJPA's rows in OpenJPA's order after the
+rewrite. Entities over HTTP (lazy to-one and collections, `@Transient` getters, null checks of lazy associations in a
+controller, an entity changed after its transaction): Hibernate answers with HTTP 500, `[]` for `null`, loaded values and
+silent writes; after the tool's changes every answer is OpenJPA's - `examples/legacy-openjpa` checks both over HTTP in
+every stage.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).

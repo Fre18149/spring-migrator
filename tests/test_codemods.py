@@ -3505,6 +3505,82 @@ class NativeQueryValuesTest(unittest.TestCase):
         self.assertIn("order by o.name`", todo[1])
         pr.close()
 
+    def test_distinct_order_by_rewrite(self):
+        prb = """
+            package a;
+
+            @Entity
+            public class Prb {
+                @Id private Long id;
+                private String name;
+                @ManyToOne private Owner owner;
+                @OneToMany(mappedBy = "prb") private List<Child> children;
+            }
+            """
+        owner = "package a;\n\n@Entity\npublic class Owner { @Id private Long id; private String name; }\n"
+        child = "package a;\n\n@Entity\npublic class Child { @Id private Long id; private String name; @ManyToOne private Prb prb; }\n"
+        pr = Project({"src/main/java/a/Prb.java": prb, "src/main/java/a/Owner.java": owner, "src/main/java/a/Child.java": child,
+                      "src/main/java/a/Repo.java": """
+            package a;
+
+            public interface Repo {
+                @Query("select distinct p.name from Prb p order by p.id")
+                List<String> names();
+                @Query("select distinct p from Prb p join p.owner o order by o.name desc")
+                List<Prb> byOwner();
+                @Query("select distinct p from Prb p join p.children c order by c.name")
+                List<Prb> byChild();
+                @Query(value = "select distinct p.name as n from Prb p order by p.id", countQuery = "select count(distinct p.name) from Prb p")
+                Page<String> page(Pageable p);
+                @Query("select distinct new a.Dto(p.name) from Prb p order by p.id desc")
+                List<Dto> dtos();
+                @Query("select distinct p.name, count(p) from Prb p group by p.name order by p.id")
+                List<Object[]> counted();
+                @Query("select distinct p.name from Prb p where p.name like :x order by p.id desc")
+                Page<String> paged(@Param("x") String x, Pageable pageable);
+                @Query("select distinct c.name from Prb p join p.children c order by p.id, c.id desc")
+                List<String> childNames();
+                @Query("select distinct p.name, p.id from Prb p order by p.owner.name")
+                Page<Object[]> pairs(Pageable pageable);
+            }
+            """, "src/main/java/a/Dao.java": """
+            package a;
+
+            class Dao {
+                List<String> q(EntityManager em) {
+                    return em.createQuery("select distinct p.name "
+                            + "from Prb p where p.id > :id "
+                            + "order by p.owner.name", String.class).getResultList();
+                }
+            }
+            """})
+        changes, todo = sm.fix_distinct_order_by(pr.root)
+        self.assertEqual((8, 3), (len(changes), len(todo)), (changes, todo))
+        repo = pr["src/main/java/a/Repo.java"]
+        for q in ('@Query("select p.name from Prb p group by p.name order by min(p.id)")',
+                  '@Query("select p from Prb p join p.owner o order by o.name desc")',
+                  '@Query("select distinct p from Prb p join p.children c order by c.name")',
+                  '@Query(value = "select p.name as n from Prb p group by p.name order by min(p.id)", countQuery = '
+                  '"select count(distinct p.name) from Prb p")',
+                  '@Query("select new a.Dto(p.name) from Prb p group by p.name order by max(p.id) desc")',
+                  '@Query("select distinct p.name, count(p) from Prb p group by p.name order by p.id")',
+                  '@Query(value = "select p.name from Prb p where p.name like :x group by p.name order by max(p.id) desc", '
+                  'countQuery = "select count(distinct p.name) from Prb p where p.name like :x")',
+                  '@Query("select c.name from Prb p join p.children c group by c.name order by min(p.id), max(c.id) desc")',
+                  '@Query("select p.name, p.id from Prb p group by p.name, p.id order by min(p.owner.name)")'):
+            self.assertIn(q, repo)
+        self.assertIn('createQuery("select p.name "\n                + "from Prb p where p.id > :id "\n'
+                      '                + "group by p.name order by min(p.owner.name)", String.class)', pr["src/main/java/a/Dao.java"])
+        self.assertEqual(["src/main/java/a/Repo.java:8", "src/main/java/a/Repo.java:14", "src/main/java/a/Repo.java:20"],
+                         [x.split(": ")[0] for x in todo])
+        self.assertIn("give it a countQuery", todo[2])
+        self.assertIn("values that tie on the first sort key", next(c for c in changes if ":18:" in c))
+        self.assertIn("countQuery `select count(distinct p.name) from Prb p where p.name like :x`",
+                      next(c for c in changes if ":16:" in c))
+        todo = [x for x in todo if "countQuery" not in x]
+        self.assertEqual(([], todo), sm.fix_distinct_order_by(pr.root))
+        pr.close()
+
     def test_native_datetime_setting(self):
         entity = "package a;\n\n@Entity\npublic class X { @Id Long id; }\n"
         pr = Project({"src/main/java/a/X.java": entity, "src/main/java/a/Dao.java": self.DAO,
@@ -3518,4 +3594,133 @@ class NativeQueryValuesTest(unittest.TestCase):
         pr.close()
         pr = Project({"src/main/java/a/X.java": entity})                        # no native queries: nothing to keep
         self.assertEqual(([], []), sm.fix_native_datetime_types(pr.root))
+        pr.close()
+
+
+class EntityJsonTest(unittest.TestCase):
+    APP = """
+        package a;
+
+        @SpringBootApplication
+        public class App {}
+        """
+    PARENT = """
+        package a.model;
+
+        @Entity
+        public class Parent {
+            @Id private Long id;
+            @OneToMany(mappedBy = "parent") private List<Child> children;
+            @ManyToOne(fetch = FetchType.LAZY) private Owner owner;
+            @ManyToOne private Owner admin;
+            public List<Child> getChildren() { return children; }
+            public Owner getOwner() { return owner; }
+            public Owner getAdmin() { return admin; }
+        }
+        """
+    CONTROLLER = """
+        package a.web;
+
+        import a.model.Parent;
+        import java.util.Objects;
+        import java.util.Optional;
+
+        @RestController
+        public class ParentController {
+            public String count(long id) {
+                Parent p = svc.find(id);
+                if (p.getOwner() != null && p.getAdmin() != null) {
+                    log(p.getOwner().getName());
+                }
+                String o = Optional.ofNullable(p.getOwner()).map(Owner::getName).orElse(null);
+                return p.getChildren() == null ? "-" : null == p.getChildren() ? "x" : Objects.isNull(p.getChildren()) ? "y" : "z";
+            }
+        }
+        """
+
+    def project(self, props="server.port=8080\n", extra=None):
+        files = {"pom.xml": pom(), "src/main/java/a/App.java": self.APP, "src/main/java/a/model/Parent.java": self.PARENT,
+                 "src/main/java/a/web/ParentController.java": self.CONTROLLER,
+                 "src/main/resources/application.properties": props}
+        files.update(extra or {})
+        return Project(files)
+
+    def test_stages(self):
+        pr = self.project(extra={"src/main/resources/templates/parent.html":
+                                 '<p th:text="${parent.owner?.name}">x</p>\n<ul th:object="${parent}"><li th:each="c : *{children}"></li></ul>\n'})
+        changes, todo = sm.fix_entity_json(pr.root, 5, from_openjpa=True)
+        self.assertEqual(3, len(changes), changes)
+        java = pr["src/main/java/a/HibernateJsonConfiguration.java"]
+        for part in ("import com.fasterxml.jackson.datatype.hibernate5.Hibernate5Module;", "@Configuration(proxyBeanMethods = false)",
+                     "module.disable(Hibernate5Module.Feature.USE_TRANSIENT_ANNOTATION);"):
+            self.assertIn(part, java)
+        self.assertIn("<artifactId>jackson-datatype-hibernate5</artifactId>", pr["pom.xml"])
+        self.assertIn("spring.jpa.open-in-view=false", pr["src/main/resources/application.properties"])
+        web = pr["src/main/java/a/web/ParentController.java"]
+        for part in ("if ((p.getOwner() != null && Hibernate.isInitialized(p.getOwner())) && p.getAdmin() != null)",
+                     "Optional.ofNullable(p.getOwner()).filter(Hibernate::isInitialized).map(",
+                     'return (p.getChildren() == null || !Hibernate.isInitialized(p.getChildren())) ? "-" : '
+                     '(p.getChildren() == null || !Hibernate.isInitialized(p.getChildren())) ? "x" : '
+                     '(p.getChildren() == null || !Hibernate.isInitialized(p.getChildren())) ? "y" : "z";',
+                     "import org.hibernate.Hibernate;"):
+            self.assertIn(part, web)
+        self.assertEqual(1, len(todo), todo)
+        self.assertTrue(todo[0].startswith("src/main/resources/templates/parent.html:1: the view reads `${parent.owner?.name}` - "
+                                           "owner is a lazy association (also children), more on line 2: "), todo[0])
+        self.assertEqual([], sm.fix_entity_json(pr.root, 5, from_openjpa=True)[0])        # idempotent
+        changes, _ = sm.fix_entity_json(pr.root, 6, from_openjpa=True)                     # Boot 3.5
+        self.assertEqual(2, len(changes), changes)
+        self.assertIn("<artifactId>jackson-datatype-hibernate6</artifactId>", pr["pom.xml"])
+        self.assertIn("module.disable(Hibernate6Module.Feature.USE_TRANSIENT_ANNOTATION);", pr["src/main/java/a/HibernateJsonConfiguration.java"])
+        sm.fix_entity_json(pr.root, 7, from_openjpa=True)                                  # Boot 4: Jackson 3
+        java = pr["src/main/java/a/HibernateJsonConfiguration.java"]
+        self.assertIn("<groupId>tools.jackson.datatype</groupId>\n      <artifactId>jackson-datatype-hibernate7</artifactId>", pr["pom.xml"])
+        self.assertLess(java.index("import org.springframework.context.annotation.Configuration;"),
+                        java.index("import tools.jackson.datatype.hibernate7.Hibernate7Module;"))
+        self.assertNotIn("Hibernate6", java)
+        self.assertEqual(1, pr["src/main/java/a/web/ParentController.java"].count("Hibernate::isInitialized"))
+        (pr.root / "src/main/java/a/HibernateJsonConfiguration.java").unlink()            # removed on purpose: stays removed
+        self.assertEqual([], sm.fix_entity_json(pr.root, 7, from_openjpa=True)[0])
+        pr.close()
+
+    def test_settings_of_the_project_win(self):
+        pr = self.project(props="spring.jpa.open-in-view=true\n")
+        changes, _ = sm.fix_entity_json(pr.root, 5, from_openjpa=True)
+        self.assertEqual(1, len(changes), changes)                                          # only the JSON module
+        self.assertNotIn("Hibernate.isInitialized", pr["src/main/java/a/web/ParentController.java"])
+        pr.close()
+        pr = self.project(extra={"src/main/java/a/WebConfig.java": "package a;\n\nclass WebConfig { OpenEntityManagerInViewFilter f; }\n"})
+        sm.fix_entity_json(pr.root, 5, from_openjpa=True)
+        self.assertNotIn("open-in-view", pr["src/main/resources/application.properties"])
+        self.assertNotIn("Hibernate.isInitialized", pr["src/main/java/a/web/ParentController.java"])
+        pr.close()
+
+    def test_not_from_openjpa_only_aligns(self):
+        pr = Project({"pom.xml": pom("<dependency><groupId>com.fasterxml.jackson.datatype</groupId>"
+                                     "<artifactId>jackson-datatype-hibernate5-jakarta</artifactId><version>2.15.2</version></dependency>"),
+                      "src/main/java/a/App.java": self.APP, "src/main/java/a/model/Parent.java": self.PARENT,
+                      "src/main/java/a/JsonConfig.java": """
+                          package a;
+
+                          import com.fasterxml.jackson.datatype.hibernate5.jakarta.Hibernate5JakartaModule;
+                          import org.springframework.context.annotation.Bean;
+
+                          class JsonConfig {
+                              @Bean Hibernate5JakartaModule m() { return new Hibernate5JakartaModule(); }
+                          }
+                          """})
+        changes, todo = sm.fix_entity_json(pr.root, 6, from_openjpa=False)
+        self.assertEqual((2, []), (len(changes), todo), changes)
+        self.assertIn("<artifactId>jackson-datatype-hibernate6</artifactId></dependency>", pr["pom.xml"])
+        java = pr["src/main/java/a/JsonConfig.java"]
+        self.assertIn("import com.fasterxml.jackson.datatype.hibernate6.Hibernate6Module;\nimport org.springframework", java)
+        self.assertIn("@Bean Hibernate6Module m() { return new Hibernate6Module(); }", java)
+        self.assertFalse(pr.exists("src/main/java/a/HibernateJsonConfiguration.java"))
+        self.assertNotIn("open-in-view", pr["pom.xml"])
+        pr.close()
+
+    def test_no_web(self):
+        pr = Project({"pom.xml": pom().replace("spring-boot-starter-web", "spring-boot-starter-batch"),
+                      "src/main/java/a/App.java": self.APP, "src/main/java/a/model/Parent.java": self.PARENT})
+        self.assertEqual(([], []), sm.fix_entity_json(pr.root, 5, from_openjpa=True))
         pr.close()

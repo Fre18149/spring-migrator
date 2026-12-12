@@ -35,11 +35,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.3"
+__version__ = "2.7.4"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.4", "OpenJPA -> Hibernate: entities leave their transaction detached as with OpenJPA "
+              "(spring.jpa.open-in-view=false), JSON of entities as with OpenJPA (Jackson's Hibernate module: unloaded "
+              "associations null instead of HTTP 500, @Transient getters kept), null checks of lazy associations in "
+              "controllers use Hibernate.isInitialized, views that read lazy associations are listed; JPQL select "
+              "distinct ... order by an unselected value is rewritten to group by ... order by min/max(...) - OpenJPA's "
+              "rows in OpenJPA's order (entity selects over to-one joins lose the distinct, Page methods get the count "
+              "query Spring Data derived before)"),
     ("2.7.3", "OpenJPA -> Hibernate: casts of native query values ((Integer) row[0], (String) q.getSingleResult()) become "
               "conversions - Hibernate returns SMALLINT as Short and CHAR(1) as Character (OpenJPA: Integer, String); "
               "Hibernate 7 keeps java.sql date/time types for native queries (prefer_jdbc_datetime_types); JPQL "
@@ -652,7 +659,12 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         if migrated_from_openjpa(root):
             rc_, _ = fix_native_result_casts(root)
             changes += rc_
-            todo_extra += check_distinct_order_by(root)
+            dc3_, dt3_ = fix_distinct_order_by(root)
+            changes += dc3_
+            todo_extra += dt3_
+        ec2_, et2_ = fix_entity_json(root, 7 if boot_line.startswith("4") else 6)
+        changes += ec2_
+        todo_extra += et2_
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
@@ -843,8 +855,11 @@ OPENJPA_CHECKLIST = [
     "**Schema mapping:** OpenJPA's default table/column naming and type mapping differ from Hibernate's (booleans, `byte[]`/LOBs, enums, "
     "`Date` vs `Timestamp`, `char`). Run the migrated app against a copy of the production schema with `spring.jpa.hibernate.ddl-auto=validate` "
     "(or `hibernate.hbm2ddl.auto=validate`) and fix every mismatch.",
-    "**Lazy loading / detachment:** OpenJPA's enhancement keeps entities usable after the transaction; Hibernate proxies throw "
-    "`LazyInitializationException` outside a session, and `@Basic(fetch=LAZY)` is ignored without bytecode enhancement. Check service/DTO boundaries.",
+    "**Lazy loading / detachment:** OpenJPA read lazy associations it had not loaded as null after the transaction; Hibernate "
+    "keeps proxies there that throw `LazyInitializationException`. Handled where it shows: `spring.jpa.open-in-view=false` keeps "
+    "OpenJPA's transaction boundaries, Jackson's Hibernate module writes such associations as null in JSON, null checks in "
+    "controllers use `Hibernate.isInitialized`, views that read them are listed. Other code that reads them after the transaction "
+    "must load them in it (join fetch / `@EntityGraph`). `@Basic(fetch=LAZY)` is loaded eagerly without bytecode enhancement.",
     "**Collections:** Hibernate `List` mappings without `@OrderColumn` behave as bags (duplicates with JOIN FETCH, no stable order). Add `ORDER BY`/`@OrderBy`.",
     "**Queries:** Hibernate is stricter about JPQL (parameter style, implicit joins, `SELECT` aliasing). Run every named/dynamic query, "
     "and any `FetchPlan`/query-hint usage needs a Hibernate rewrite.",
@@ -1441,7 +1456,12 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     todo += t
     c, _ = fix_native_result_casts(root)
     changes += c
-    todo += check_distinct_order_by(root)
+    c, t = fix_distinct_order_by(root)
+    changes += c
+    todo += t
+    c, t = fix_entity_json(root, 5, from_openjpa=True)
+    changes += c
+    todo += t
     return changes, todo
 
 
@@ -4679,6 +4699,237 @@ def fix_detached_lazy_assertions(root: Path) -> tuple[list[str], list[str]]:
             changes.append(f"{rel(p, root)}: {len(edits)} assertion(s) on lazy associations after clear()/detach(): null -> "
                            f"Hibernate.isInitialized(..) (OpenJPA nulled unloaded attributes on detach, Hibernate keeps them "
                            f"uninitialized)")
+    return changes, todo
+
+
+# --------------------------------------------------------------------------- #
+# Entities in the web layer: OpenJPA detached them when the transaction ended
+# --------------------------------------------------------------------------- #
+_HIBERNATE_JSON_CLASS = "HibernateJsonConfiguration"
+# (Hibernate major, Jackson 3) -> (groupId, artifactId, module class) - all managed by the Jackson BOM Boot imports
+_HIBERNATE_JSON_MODULES = {
+    (5, False): ("com.fasterxml.jackson.datatype", "jackson-datatype-hibernate5", "com.fasterxml.jackson.datatype.hibernate5.Hibernate5Module"),
+    (6, False): ("com.fasterxml.jackson.datatype", "jackson-datatype-hibernate6", "com.fasterxml.jackson.datatype.hibernate6.Hibernate6Module"),
+    (7, False): ("com.fasterxml.jackson.datatype", "jackson-datatype-hibernate7", "com.fasterxml.jackson.datatype.hibernate7.Hibernate7Module"),
+    (7, True): ("tools.jackson.datatype", "jackson-datatype-hibernate7", "tools.jackson.datatype.hibernate7.Hibernate7Module"),
+}
+_HIBERNATE_JSON_FQCN_RX = re.compile(r"\b(?:com\.fasterxml\.jackson|tools\.jackson)\.datatype\.hibernate(?:4|5|6|7)(?:\.jakarta)?"
+                                     r"\.Hibernate(?:4|5|5Jakarta|6|7)Module\b")
+_HIBERNATE_JSON_SIMPLE_RX = re.compile(r"(?<![\w.])Hibernate(?:4|5|5Jakarta|6|7)Module\b")
+_HIBERNATE_JSON_DEP_RX = re.compile(r"(com\.fasterxml\.jackson\.datatype|tools\.jackson\.datatype)(\s*</groupId>\s*<artifactId>\s*|:)"
+                                    r"jackson-datatype-hibernate(?:4|5-jakarta|5|6|7)(?![\w-])")
+_VIEW_SUFFIXES = (".html", ".htm", ".jsp", ".jspx", ".tag", ".xhtml", ".ftl", ".ftlh", ".ftlx", ".mustache", ".peb", ".pebble",
+                  ".vm", ".jte", ".gsp", ".tpl")
+
+
+def _hibernate_json_java(pkg: str, module_fqcn: str) -> str:
+    simple = module_fqcn.rsplit(".", 1)[1]
+    imports = sorted([module_fqcn, "org.springframework.context.annotation.Bean",
+                      "org.springframework.context.annotation.Configuration"])
+    return "\n".join([
+        f"package {pkg};", "", *[f"import {i};" for i in imports], "",
+        "/**",
+        " * Added by spring-migrate: entities in JSON as with OpenJPA. OpenJPA detached entities when the transaction ended and",
+        " * wrote the lazy associations it had not loaded as null. Hibernate keeps proxies and uninitialized collections there:",
+        ' * Jackson fails on them ("No serializer found for class ...ByteBuddyInterceptor") or, with an open EntityManager,',
+        " * loads them while writing. This module writes what was not loaded as null, as before, and loaded associations as",
+        " * usual. JPA @Transient getters stay in the JSON (the module would leave them out by default).",
+        " */",
+        "@Configuration(proxyBeanMethods = false)",
+        f"public class {_HIBERNATE_JSON_CLASS} {{",
+        "",
+        "    @Bean",
+        f"    {simple} hibernateJsonModule() {{",
+        f"        {simple} module = new {simple}();",
+        f"        module.disable({simple}.Feature.USE_TRANSIENT_ANNOTATION);",
+        "        return module;",
+        "    }",
+        "}", ""])
+
+
+def _align_hibernate_json_module(root: Path, hibernate: int, jackson3: bool) -> list[str]:
+    """jackson-datatype-hibernate5/5-jakarta/6 (generated by this tool or the project's own) -> the module for the Hibernate
+    and Jackson the stage runs on: Hibernate5Module needs javax.persistence and Hibernate 5, Hibernate 7 has its own
+    module, and on Boot 4 it is the Jackson 3 one (tools.jackson) unless the application stays on Jackson 2."""
+    changes = []
+    group, art, fqcn = _HIBERNATE_JSON_MODULES[(hibernate, jackson3)]
+    simple = fqcn.rsplit(".", 1)[1]
+    for bf in build_files(root):
+        t = read(bf) or ""
+        if "jackson-datatype-hibernate" not in t:
+            continue
+        new = _HIBERNATE_JSON_DEP_RX.sub(lambda m: f"{group}{m.group(2)}{art}", t)
+        if new != t and bf.name == "pom.xml":       # a version pinned for the old module does not exist for the new one
+            new = re.sub(r"(<artifactId>\s*" + re.escape(art) + r"\s*</artifactId>)\s*<version>[^<]*</version>", r"\1", new)
+        elif new != t:
+            new = re.sub(r"(['\"]" + re.escape(f"{group}:{art}") + r"):[^'\"]+(['\"])", r"\1\2", new)
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: Jackson's Hibernate module -> {group}:{art} (the module for Hibernate {hibernate}"
+                           f"{' and Jackson 3' if jackson3 else ''})")
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not _HIBERNATE_JSON_SIMPLE_RX.search(t):
+            continue
+        olds = {m.group(0) for m in _HIBERNATE_JSON_FQCN_RX.finditer(t)} - {fqcn}
+        if not olds and not re.search(r"import\s+" + re.escape(fqcn) + r"\s*;", t):
+            continue                                  # a class of the project's own with that name, or nothing to do
+        imp_rx = re.compile(r"(?m)^[ \t]*import\s+" + _HIBERNATE_JSON_FQCN_RX.pattern + r"\s*;[ \t]*\n")
+        new = imp_rx.sub("", t) if olds else t
+        new = _HIBERNATE_JSON_SIMPLE_RX.sub(simple, _HIBERNATE_JSON_FQCN_RX.sub(fqcn, new))
+        if olds and imp_rx.search(t):
+            new = add_import(new, fqcn)               # where the import order puts it
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {simple} - the Jackson module for Hibernate {hibernate}"
+                           f"{' and Jackson 3' if jackson3 else ''}")
+    return changes
+
+
+def _servlet_mvc(root: Path, closure: set[Path]) -> bool:
+    """Spring MVC in a servlet container: where Boot registers its OpenEntityManagerInViewInterceptor for Hibernate."""
+    builds = "".join(read(module_build_file(m)) or "" for m in closure)
+    return re.search(r"spring-boot-starter-(?:web|webmvc|data-rest|hateoas)\b|spring-webmvc\b", builds) is not None
+
+
+def _lazy_null_checks(t: str, lazy: dict[str, dict[str, str]]) -> tuple[str, int]:
+    """x.getLazy() == null / != null (and Objects.isNull/nonNull, Optional.ofNullable) in code that runs after the
+    transaction: OpenJPA read an association it had not loaded as null there, Hibernate as an uninitialized proxy or
+    collection that throws LazyInitializationException when used. The check gets Hibernate.isInitialized(..) - the
+    same answer as before, also for entities created with new."""
+    mask = java_code_mask(t)
+    edits = []
+
+    def lazy_call(var: str, getter: str, at: int) -> bool:
+        typ = _declared_type(mask[:at], var)
+        ent = re.sub(r"<.*", "", typ or "").rsplit(".", 1)[-1]
+        return bool(lazy.get(ent, {}).get(getter))
+
+    call = r"([A-Za-z_$][\w$]*)\s*\.\s*(get[A-Z]\w*)\s*\(\s*\)"
+    for m in re.finditer(r"(?<![\w$.])" + call + r"\s*(==|!=)\s*null\b(?!\s*(?:\|\||&&)\s*!?\s*Hibernate\s*\.)"
+                         r"|(?<![\w$.])null\s*(==|!=)\s*" + call + r"(?!\s*(?:\|\||&&)\s*!?\s*Hibernate\s*\.)"
+                         r"|\bObjects\s*\.\s*(isNull|nonNull)\s*\(\s*" + call + r"\s*\)", mask):
+        if m.group(1):
+            var, getter, null = m.group(1), m.group(2), m.group(3) == "=="
+        elif m.group(5):
+            var, getter, null = m.group(5), m.group(6), m.group(4) == "=="
+        else:
+            var, getter, null = m.group(8), m.group(9), m.group(7) == "isNull"
+        if lazy_call(var, getter, m.start()):
+            c = f"{var}.{getter}()"
+            edits.append((m.start(), m.end(), f"({c} == null || !Hibernate.isInitialized({c}))" if null
+                          else f"({c} != null && Hibernate.isInitialized({c}))"))
+    for m in re.finditer(r"\bOptional\s*\.\s*ofNullable\s*\(\s*" + call + r"\s*\)(?!\s*\.\s*filter\s*\(\s*Hibernate\s*::)", mask):
+        if lazy_call(m.group(1), m.group(2), m.start()):
+            edits.append((m.end(), m.end(), ".filter(Hibernate::isInitialized)"))
+    if not edits:
+        return t, 0
+    new = t
+    for a, b, rep in sorted(edits, reverse=True):
+        new = new[:a] + rep + new[b:] if b > a else new[:a] + rep + new[a:]
+    return add_import(new, "org.hibernate.Hibernate"), len(edits)
+
+
+def fix_entity_json(root: Path, hibernate: int, from_openjpa: bool | None = None) -> tuple[list[str], list[str]]:
+    """Entities used in the web layer after the transaction, verified over HTTP on OpenJPA 3.2 against Hibernate 5.6, 6.6
+    and 7.4. OpenJPA had no open EntityManager in the web request (Boot registers one only for Hibernate) and read lazy
+    associations it had not loaded as null. After the switch, without changes, an entity with a lazy to-one in a JSON
+    answer fails (Jackson cannot write Hibernate's proxy), lazy collections are loaded while writing (null became []),
+    and a change made to an entity in a controller is written by any later transaction of the same request.
+    - spring.jpa.open-in-view=false (servlet MVC applications, no setting and no own registration): entities detach when
+      the transaction ends, as with OpenJPA - Hibernate's recommended setting.
+    - Jackson's Hibernate module for applications that write JSON (Hibernate 5/6/7, Jackson 2/3, versions from Boot's
+      BOM), with @Transient getters kept: what was not loaded is written as null, the JSON is OpenJPA's.
+    - Controllers: null checks of lazy associations get Hibernate.isInitialized(..) (same answer as with OpenJPA).
+    - Views that read lazy associations are reported (they rendered null, now they throw).
+    The module also follows the Hibernate/Jackson version in later stages (also when the project brought its own)."""
+    changes, todo = [], []
+    builds = "".join(read(b) or "" for b in build_files(root))
+    jackson3 = hibernate >= 7 and not re.search(r"spring-boot(?:-starter)?-jackson2\b", builds)
+    if hibernate >= 6:
+        changes += _align_hibernate_json_module(root, hibernate, jackson3)
+    if not (migrated_from_openjpa(root) if from_openjpa is None else from_openjpa):
+        return changes, todo
+    entities = _entity_classes(root)
+    if not entities:
+        return changes, todo
+    lazy = _lazy_associations(root)
+    group, art, fqcn = _HIBERNATE_JSON_MODULES[(hibernate, jackson3)]
+    srcs = list(java_sources(root, main_only=True))
+    own_osiv = any(re.search(r"OpenEntityManagerInView(?:Filter|Interceptor)", read(p) or "") for p in srcs) or any(
+        "OpenEntityManagerInView" in (read(p) or "") for p in walk(root) if p.name == "web.xml")
+    state = read_state(root)
+    done = state.get("entity_json") or {}
+    views_seen: set[Path] = set()
+    for mod, pkg, app in boot_apps(root):
+        closure = _module_closure(root, mod)
+        ents = {n for n, (p, _) in entities.items() if module_of(p, root) in closure}
+        lazy_here = {n: lazy[n] for n in ents if lazy.get(n)}
+        mod_srcs = [p for p in srcs if module_of(p, root) in closure]
+        if lazy_here and pkg and _uses_boot_json(root, mod):
+            target = app.parent / f"{_HIBERNATE_JSON_CLASS}.java"
+            key = rel(target, root)
+            has_module = any(_HIBERNATE_JSON_SIMPLE_RX.search(read(p) or "") for p in mod_srcs)
+            if not has_module and key not in done.get("json", []):
+                write_file(target, _hibernate_json_java(pkg, fqcn))
+                bf = module_build_file(mod)
+                if bf:
+                    bt = read(bf) or ""
+                    write_if_changed(bf, bt, build_add_dep(bf, bt, group, art))
+                changes.append(f"{key}: entities in JSON as with OpenJPA - {art} writes lazy associations that were not "
+                               f"loaded as null (Jackson failed on Hibernate's proxies: {', '.join(sorted(lazy_here)[:4])}"
+                               f"{', ...' if len(lazy_here) > 4 else ''} have lazy associations)")
+                done.setdefault("json", []).append(key)
+        if own_osiv or not _servlet_mvc(root, closure):
+            continue
+        cfgs = [f for f in config_files(root, include_test=False) if module_of(f, root) == mod]
+        values = [v for v in (ConfigFile(f).get("spring.jpa.open-in-view") for f in cfgs) if v is not None]
+        key2 = rel(mod / "src/main/resources", root) if mod != root else "src/main/resources"
+        if not values and key2 not in done.get("osiv", []):
+            c = main_config(root, mod)
+            c.put("spring.jpa.open-in-view", "false",
+                  comment="spring-migrate: entities detach when the transaction ends, as with OpenJPA (Boot keeps an "
+                          "EntityManager open for the whole web request with Hibernate)")
+            if c.save():
+                changes.append(f"{rel(c.path, root)}: spring.jpa.open-in-view=false - OpenJPA had no EntityManager open "
+                               f"during the web request; with it, Hibernate writes changes made to entities in controllers at "
+                               f"the next transaction of the request and loads lazy associations while rendering")
+            done.setdefault("osiv", []).append(key2)
+            values = ["false"]
+        if not values or any(str(v).strip().lower() != "false" for v in values) or not lazy_here:
+            continue
+        for p in mod_srcs:                        # controllers run outside the service transactions
+            t = read(p) or ""
+            mask = java_code_mask(t)
+            if not re.search(r"@(?:[\w.]+\.)?(?:Rest)?Controller\b", mask) or re.search(
+                    r"@(?:[\w.]+\.)?Transactional\b|\bTransactionTemplate\b|\bTransactionStatus\b", mask):
+                continue
+            new, n = _lazy_null_checks(t, lazy)
+            if n and write_if_changed(p, t, new):
+                changes.append(f"{rel(p, root)}: {n} null check(s) of lazy associations -> Hibernate.isInitialized(..) - "
+                               f"OpenJPA read an association it had not loaded as null after the transaction, Hibernate "
+                               f"throws LazyInitializationException when it is used")
+        props = "|".join(sorted({re.escape(g[3].lower() + g[4:]) for n in lazy_here for g in lazy_here[n]}))
+        prop_rx = re.compile(r"\??\.\s*(" + props + r")\b")
+        sel_rx = re.compile(r"\s*(" + props + r")\b")              # Thymeleaf *{children} on th:object
+        for f in walk(mod / "src/main"):
+            if f.suffix.lower() not in _VIEW_SUFFIXES or f in views_seen or "/node_modules/" in f.as_posix():
+                continue
+            views_seen.add(f)
+            vt = read(f) or ""
+            hits = []
+            for em in re.finditer(r"(\$\{|\*\{|#\{|\{\{|<%=)([^{}]{0,300}?)(?:\}|%>)", vt):
+                pm = prop_rx.search(em.group(2)) or (sel_rx.match(em.group(2)) if em.group(1) == "*{" else None)
+                if pm:
+                    hits.append((vt.count("\n", 0, em.start()) + 1, em.group(0).strip()[:60], pm.group(1)))
+            if hits:
+                more = sorted({h[0] for h in hits[1:]} - {hits[0][0]})
+                todo.append(f"{rel(f, root)}:{hits[0][0]}: the view reads `{hits[0][1]}` - {hits[0][2]} is a lazy association"
+                            f"{' (also ' + ', '.join(sorted({h[2] for h in hits[1:]} - {hits[0][2]})) + ')' if any(h[2] != hits[0][2] for h in hits) else ''}"
+                            f"{', more on line ' + ', '.join(map(str, more[:5])) if more else ''}: OpenJPA rendered null when the "
+                            f"transaction had not loaded it, Hibernate throws LazyInitializationException "
+                            f"(spring.jpa.open-in-view=false, as OpenJPA had no EntityManager open in views) - load it in the "
+                            f"service call that returns the entity (join fetch / @EntityGraph) if the view needs it")
+    if done != (state.get("entity_json") or {}):
+        write_state(root, entity_json=done)
     return changes, todo
 
 
@@ -10600,17 +10851,165 @@ def _top_level_split(s: str) -> list[str]:
     return [x.strip() for x in out + [cur] if x.strip()]
 
 
-def check_distinct_order_by(root: Path) -> list[str]:
-    """JPQL `select distinct X ... order by Y` with Y not selected: OpenJPA added Y to the SELECT (DISTINCT over both, the
-    extra column dropped from the result - verified on 3.2), Hibernate sends the query as written and the database rejects
-    it (DB2 SQL0214N, H2 'Order by expression must be in the result list'). Reported: which fix keeps the results is a
-    question of the data."""
-    todo = []
+def _query_argument_literals(span: str) -> list[tuple[int, int, str]]:
+    """(start, end, text) of the string literals / text blocks that make up the query of @Query(...), @NamedQuery(...)
+    or createQuery(...) - the first argument, or the value / query attribute (not countQuery, name, ...)."""
+    args, depth, i, start = [], 0, 0, 0
+    while i < len(span):
+        c = span[i]
+        if c == '"':
+            j = span.find('"""', i + 3) + 3 if span.startswith('"""', i) else skip_java_literal(span, i)
+            i = j if j > i else len(span)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append((start, i))
+            start = i + 1
+        i += 1
+    args.append((start, len(span)))
+    pick = next((a for a in args if re.match(r"\s*(?:value|query)\s*=", span[a[0]:a[1]])), None) \
+        or next((a for a in args if not re.match(r"\s*\w+\s*=", span[a[0]:a[1]])), None)
+    if not pick:
+        return []
+    out = []
+    for m in re.finditer(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', span[pick[0]:pick[1]], re.S):
+        g = 1 if m.group(1) is not None else 2
+        out.append((pick[0] + m.start(g), pick[0] + m.end(g), m.group(g)))
+    return out
+
+
+def _item_spans(s: str, base: int) -> list[tuple[int, int]]:
+    """(start, end) of the top-level comma-separated items of s, whitespace trimmed, offset by base."""
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(s + ","):
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            a, b = start, i
+            while a < b and s[a].isspace():
+                a += 1
+            while b > a and s[b - 1].isspace():
+                b -= 1
+            if b > a:
+                out.append((base + a, base + b))
+            start = i + 1
+    return out
+
+
+def _distinct_order_by_fix(query: str, model: "EntityModel"):
+    """For `select distinct X from ... order by Y` with Y not selected: (problem order item or None, fix or None).
+    OpenJPA ran SELECT DISTINCT X, Y ... ORDER BY Y and dropped the repeated X values from the result (its
+    DistinctResultList): one row per X, in the order of its first row. fix = ('group', edits, info): group by X and order
+    by min(Y) (max(Y) for desc) - the same rows in the same order (verified on OpenJPA 3.2 and Hibernate 5.6/6.6/7.4) -
+    or ('drop', edits, None) for an entity whose joins are all to-one (no entity repeats, DISTINCT changes nothing).
+    edits are (start, end, replacement) in the query."""
+    m = re.match(r"(\s*select\s+)(distinct)\s+(.*?)\s+from\s+(.*)$", query, re.I | re.S)
+    om = re.search(r"\border\s+by\s+(.*)$", m.group(4), re.I | re.S) if m else None
+    if not om:
+        return None, None
+    sel, aliases, bare, exprs = set(), {}, set(), []
+    for item in _top_level_split(m.group(3)):
+        am = re.match(r"(.*?)\s+(?:as\s+)?(\w+)$", item, re.I | re.S)
+        if am and not re.search(r"\bnew\b", item) and not re.fullmatch(r"[\w.]+", item):
+            aliases[am.group(2).lower()] = am.group(1).strip()
+            item = am.group(1)
+        cm = re.match(r"new\s+[\w.]+\s*\((.*)\)$", item, re.I | re.S)
+        for x in _top_level_split(cm.group(1)) if cm else [item]:
+            exprs.append(x.strip())
+            k = re.sub(r"\s+", "", x).lower()
+            sel.add(k)
+            if re.fullmatch(r"\w+", k):
+                bare.add(k)
+    items, problem = [], None                 # (start, end of the expression, expression, desc, selected)
+    for a, b in _item_spans(om.group(1), m.start(4) + om.start(1)):
+        dm = re.search(r"\s+(asc|desc)(?:\s+nulls\s+(?:first|last))?$|\s+nulls\s+(?:first|last)$", query[a:b], re.I)
+        e = a + (dm.start() if dm else b - a)
+        o = query[a:e]
+        k = re.sub(r"\s+", "", o).lower()
+        selected = k in sel or k in aliases or "." in k and k.split(".", 1)[0] in bare and k.count(".") == 1
+        items.append((a, e, aliases.get(k, o), bool(dm and (dm.group(1) or "").lower() == "desc"), selected))
+        problem = problem or (None if selected else " ".join(o.split()))
+    if not problem:
+        return None, None
+    head = m.group(4)[:om.start()]
+    if re.search(r"\bgroup\s+by\b|\bhaving\b|\b(?:count|sum|avg|min|max)\s*\(", m.group(3) + " " + head, re.I) \
+            or '"' in query or "\\" in query:
+        return problem, None
+    jaliases = _jpql_aliases(query, model)
+
+    def basic(expr: str) -> bool:
+        paths = re.findall(r"(?<![\w.:])(\w+(?:\.\w+)+)", expr)
+        if not paths or re.fullmatch(r"\w+", expr.strip()):
+            return False
+        for path in paths:
+            ft = model.path_type(jaliases, path)
+            if not ft or _COLLECTION_RX.match(ft[0]) or re.sub(r"<.*", "", ft[0]).rsplit(".", 1)[-1] in model.fields:
+                return False
+        return True
+
+    drop = (m.start(2), m.end(2), "")
+    if len(exprs) == 1 and exprs[0].lower() in bare and exprs[0] in jaliases:
+        if "," in re.split(r"(?i)\b(?:where|join|left|inner|outer)\b", head)[0]:
+            return problem, None
+        for jm in re.finditer(r"\bjoin\s+(?:fetch\s+)?(\w+(?:\.\w+)+)", query, re.I):
+            ft = model.path_type(jaliases, jm.group(1))
+            if not ft or _COLLECTION_RX.match(ft[0]):
+                return problem, None
+        if all(basic(it[2]) for it in items):
+            return problem, ("drop", [drop], None)
+        return problem, None
+    if not all(basic(x) for x in exprs) or not all(basic(it[2]) for it in items if not it[4]):
+        return problem, None
+    group = []
+    for x in exprs:
+        if " ".join(x.split()).lower() not in (g.lower() for g in group):
+            group.append(" ".join(x.split()))
+    at = m.start(4) + om.start()
+    edits, order = [drop, (at, at, "group by " + ", ".join(group) + " ")], []
+    for a, e, o, desc, selected in items:
+        rep = query[a:e] if selected else f"{'max' if desc else 'min'}({query[a:e]})"
+        if not selected:
+            edits.append((a, e, rep))
+        order.append(" ".join(rep.split()) + (" desc" if desc else ""))
+    return problem, ("group", edits, {"group": group, "order": ", ".join(order), "from": " ".join(head.split()),
+                                      "ties": sum(1 for it in items if not it[4]) > 1})
+
+
+def _method_returns_page(t: str, e: int) -> bool:
+    """The method declared after the annotation whose closing parenthesis is at e returns a Spring Data Page."""
+    i = e + 1
+    while True:
+        am = re.match(r"\s*@[\w.]+\s*", t[i:])
+        if not am:
+            break
+        i += am.end()
+        if t[i:i + 1] == "(":
+            j = balanced(t, i)
+            if j == -1:
+                return False
+            i = j + 1
+    sig = re.match(r"\s*([^;{}()=@]*?)\b\w+\s*\(", t[i:])
+    return bool(sig and re.search(r"(?<![\w.])Page\s*<", sig.group(1)))
+
+
+def fix_distinct_order_by(root: Path, apply: bool = True) -> tuple[list[str], list[str]]:
+    """JPQL `select distinct X ... order by Y` with Y not selected: OpenJPA added Y to the SELECT and dropped the repeated
+    X values from the result (one row per X, in the order of its first row - verified on 3.2), Hibernate sends the query
+    as written and the database rejects it (DB2 SQL0214N, H2 'Order by expression must be in the result list').
+    Rewritten to the query that returns OpenJPA's result: scalar selects `group by X order by min(Y)` (max for desc),
+    entities whose joins are all to-one lose the DISTINCT (it changed nothing). A Spring Data Page query gets the
+    count query Spring Data derived from the DISTINCT query. Others (entities over collection joins, aggregates,
+    entity-valued paths) are reported."""
+    changes, todo = [], []
+    model = None
     for p in java_sources(root):
         t = read(p) or ""
         if not re.search(r"(?i)\bdistinct\b", t) or not _QUERY_START_RX.search(t):
             continue
-        pos = 0
+        model = model or EntityModel(root)
+        edits, pos = [], 0
         while True:
             qm = _QUERY_START_RX.search(t, pos)
             if not qm:
@@ -10621,34 +11020,77 @@ def check_distinct_order_by(root: Path) -> list[str]:
             span, pos = t[qm.end():e], e
             if "Native" in qm.group(0) or re.search(r"nativeQuery\s*=\s*true", span):
                 continue
-            query = " ".join(a or b for a, b in re.findall(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', span, re.S))
-            m = re.match(r"\s*select\s+distinct\s+(.*?)\s+from\s+(.*)$", query, re.I | re.S)
-            om = re.search(r"\border\s+by\s+(.*)$", m.group(2), re.I | re.S) if m else None
-            if not om:
+            lits = _query_argument_literals(span)
+            query, offs = "", []
+            for a, b, txt in lits:
+                offs.append(len(query))
+                query += txt + " "
+            problem, fix = _distinct_order_by_fix(query, model)
+            if not problem:
                 continue
-            sel, aliases, bare = set(), set(), set()
-            for item in _top_level_split(m.group(1)):
-                am = re.match(r"(.*?)\s+(?:as\s+)?(\w+)$", item, re.I | re.S)
-                if am and not re.search(r"\bnew\b", item) and not re.fullmatch(r"[\w.]+", item):
-                    aliases.add(am.group(2).lower())
-                    item = am.group(1)
-                cm = re.match(r"new\s+[\w.]+\s*\((.*)\)$", item, re.I | re.S)
-                for x in _top_level_split(cm.group(1)) if cm else [item]:
-                    x = re.sub(r"\s+", "", x).lower()
-                    sel.add(x)
-                    if re.fullmatch(r"\w+", x):
-                        bare.add(x)
-            for item in _top_level_split(om.group(1)):
-                o = re.sub(r"\s+(?:asc|desc)\b|\s+nulls\s+(?:first|last)\b", "", item, flags=re.I).strip()
-                k = re.sub(r"\s+", "", o).lower()
-                if k in sel or k in aliases or "." in k and k.split(".", 1)[0] in bare and k.count(".") == 1:
-                    continue
-                line = t.count("\n", 0, qm.start()) + 1
-                todo.append(f"{rel(p, root)}:{line}: JPQL `select distinct ... order by {o}` - {o} is not selected: OpenJPA added it "
-                            f"to the SELECT, Hibernate sends the query as written and the database rejects it (DB2 SQL0214N) - "
-                            f"select it as well or order by a selected value")
-                break
-    return todo
+            line = t.count("\n", 0, qm.start()) + 1
+            where = f"{rel(p, root)}:{line}"
+
+            def at(q: int):
+                for (a, b, txt), o in zip(lits, offs):
+                    if o <= q <= o + len(txt):
+                        return qm.end() + a + (q - o)
+                return None
+
+            fedits = []
+            for n, (q0, q1, rep) in enumerate(fix[1] if fix and apply else []):
+                f0, f1 = at(q0), at(q1)
+                if f0 is None or f1 is None or f1 - f0 != q1 - q0:
+                    fedits = []
+                    break
+                if n == 0 and t[f1:f1 + 1] == " ":
+                    f1 += len(t[f1:]) - len(t[f1:].lstrip(" "))
+                fedits.append((f0, f1, rep))
+            if not fedits:
+                todo.append(f"{where}: JPQL `select distinct ... order by {problem}` - {problem} is not selected: OpenJPA "
+                            f"added it to the SELECT, Hibernate sends the query as written and the database rejects it "
+                            f"(DB2 SQL0214N) - select it as well or order by a selected value")
+                continue
+            kind, _, info = fix
+            edits += fedits
+            if kind == "drop":
+                changes.append(f"{where}: JPQL `select distinct ... order by {problem}` -> `select ...` without distinct "
+                               f"(only to-one joins: every row is a distinct entity) - Hibernate sends DISTINCT with ORDER BY "
+                               f"of an unselected value to the database, which rejects it")
+                continue
+            msg = (f"{where}: JPQL `select distinct ... order by {problem}` -> `group by {', '.join(info['group'])} order by "
+                   f"{info['order']}` (one row per distinct value in the order of its first row, OpenJPA's result"
+                   + (" - values that tie on the first sort key are ordered by the group's min/max of the next"
+                      if info["ties"] else "")
+                   + ") - Hibernate sends DISTINCT with ORDER BY of an unselected value to the database, which rejects it")
+            if qm.group(0).startswith("@Query") and not re.search(r"\bcount(?:Query|Projection|Name)\s*=", span) \
+                    and _method_returns_page(t, e):
+                if len(info["group"]) == 1:
+                    count = f"select count(distinct {info['group'][0]}) from {info['from']}"
+                    k = e
+                    while t[k - 1].isspace():
+                        k -= 1
+                    edits.append((k, k, f', countQuery = "{count}"'))
+                    if not re.match(r"\s*(?:value|query)\s*=", span):
+                        first = qm.end() + len(span) - len(span.lstrip())
+                        edits.append((first, first, "value = "))
+                    msg += f"; countQuery `{count}` for the Page total (the count Spring Data derived from the DISTINCT query)"
+                else:
+                    todo.append(f"{where}: the Page query now groups by {', '.join(info['group'])} - give it a countQuery "
+                                f"(Spring Data derives the count from the grouped query: the number of groups, or the rows of "
+                                f"a single group)")
+            changes.append(msg)
+        if edits:
+            new = t
+            for a, b, rep in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
+                new = new[:a] + rep + new[b:]
+            write_file(p, new)
+    return changes, todo
+
+
+def check_distinct_order_by(root: Path) -> list[str]:
+    """Every `select distinct ... order by <not selected>` (nothing changed)."""
+    return fix_distinct_order_by(root, apply=False)[1]
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

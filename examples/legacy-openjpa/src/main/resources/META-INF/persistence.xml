@@ -3,6 +3,9 @@
   <persistence-unit name="legacy" transaction-type="RESOURCE_LOCAL">
     <provider>org.apache.openjpa.persistence.PersistenceProviderImpl</provider>
     <class>com.acme.legacy.Account</class>
+    <class>com.acme.legacy.Parent</class>
+    <class>com.acme.legacy.Child</class>
+    <class>com.acme.legacy.Owner</class>
     <exclude-unlisted-classes>true</exclude-unlisted-classes>
     <properties>
       <property name="openjpa.jdbc.SynchronizeMappings" value="buildSchema(ForeignKeys=true)"/>
