@@ -174,6 +174,13 @@ After the 3.5 recipes:
   Spring Security 6 sets the cookie only once something reads the token and accepts only masked tokens, so the clients'
   POSTs got 403. The configuration gets Security 5's handling back (`CsrfTokenRequestAttributeHandler` without request
   attribute name - the migration guide's opt-out) through a generated `security5CsrfTokenHandler()` method
+* **Logins made in code stay in the session**: Spring Security 6 no longer saves the `SecurityContext` at the end of a
+  request - only its own login filters save the login. Code that logs users in itself
+  (`SecurityContextHolder.getContext().setAuthentication(...)` in a controller or service, custom
+  `AbstractAuthenticationProcessingFilter` subclasses) lost the login with the next request (no session cookie, then
+  401). When the project has such code, every security filter chain with a session (not `STATELESS`) gets
+  `securityContext(securityContext -> securityContext.requireExplicitSave(false))`, the migration guide's opt-out.
+  Token filters that authenticate every request, scheduled jobs and logouts do not count
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
 * **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
@@ -594,7 +601,8 @@ full `migrate` of a Boot 2.7 project whose test pins the stored values stays gre
 The dispatch rule was checked the same way over real HTTP: Boot 2.7 answers anonymous errors of `permitAll`
 endpoints with 400/404/500, Boot 3.5 and 4.1 with an empty 401 - and with the rule again like 2.7; an SPA-style
 client (GET for the `XSRF-TOKEN` cookie, POST it back) gets 200 on 2.7, no cookie and a rejected POST on 3.5/4.1,
-and 200 again with the generated CSRF handler.
+and 200 again with the generated CSRF handler; a login made in a controller or in a custom login filter keeps the user
+logged in on 2.7, is lost with the next request on 3.5/4.1 (401), and is kept again with the setting the tool adds.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).

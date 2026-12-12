@@ -46,7 +46,9 @@ CHANGELOG = [
               "hibernate.properties, only for types the entities use and never over a setting of the project; DB2 DDL that "
               "declares BOOLEAN columns is reported instead. Security rules written for Spring Security 5 permit FORWARD "
               "and ERROR dispatches first (Security 6 authorizes them: errors of permitAll endpoints became an empty 401); "
-              "with CookieCsrfTokenRepository the CSRF token handling of Security 5 is configured (JavaScript clients got 403)"),
+              "with CookieCsrfTokenRepository the CSRF token handling of Security 5 is configured (JavaScript clients got 403); "
+              "logins made in code (controllers, custom login filters) are saved in the session again (Security 6 lost "
+              "them with the next request)"),
     ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
               "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
@@ -676,6 +678,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         cc2_, ct2_ = fix_security_csrf_cookie(root)
         changes += cc2_
         todo_extra += ct2_
+        xc_, xt_ = fix_security_context_save(root)
+        changes += xc_
+        todo_extra += xt_
         changes += fix_batch5_launcher(root)
         changes += fix_response_error_handler(root)
     changes += fix_hibernate_props(root, db2_platform)
@@ -7930,6 +7935,95 @@ def fix_security_dispatch_types(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+_LOGIN_CALL_RX = re.compile(r"SecurityContextHolder\s*\.\s*getContext\s*\(\s*\)\s*\.\s*setAuthentication\s*\(\s*(?!null\s*\))")
+_SET_CONTEXT_RX = re.compile(r"SecurityContextHolder\s*\.\s*setContext\s*\(")
+_LOGIN_FILTER_RX = re.compile(r"\bclass\s+\w+[^{]*\bextends\s+(?:[\w.]+\.)?(?:AbstractAuthenticationProcessingFilter|"
+                              r"UsernamePasswordAuthenticationFilter)\b")
+_PER_REQUEST_RX = re.compile(r"\bclass\s+\w+[^{]*\b(?:extends\s+(?:[\w.]+\.)?\w*Filter(?:Bean)?\b|"
+                             r"implements\s+[^{]*\b(?:Filter|HandlerInterceptor|ChannelInterceptor|AsyncHandlerInterceptor)\b)")
+_BACKGROUND_RX = re.compile(r"@(?:Scheduled|Async|\w*Listener)\b|\bimplements\s+[^{]*\b(?:Runnable|Callable|TaskDecorator|Tasklet|"
+                            r"CommandLineRunner|ApplicationRunner|MessageListener)\b")
+_WEB_RX = re.compile(r"@(?:Rest)?Controller\b|@(?:Request|Get|Post|Put|Delete|Patch)Mapping\b|\bHttpServlet(?:Request|Response)\b|"
+                     r"\bHttpSession\b")
+_EXPLICIT_SAVE = "{v}.securityContext(securityContext -> securityContext.requireExplicitSave(false));"
+
+
+def _code_logins(root: Path) -> list[str]:
+    """Main sources that log users in themselves and relied on Spring Security 5 saving the SecurityContext in the
+    session: controllers/services that set an authentication, custom login filters (AbstractAuthenticationProcessingFilter
+    keeps the login only for the request in Security 6). Per-request filters and interceptors authenticate every request
+    again, background jobs have no session - neither counts."""
+    srcs = [(p, java_code_mask(read(p) or "")) for p in java_sources(root, main_only=True)]
+    repo_set = any(re.search(r"\bsetSecurityContextRepository\s*\(|\bAbstractAuthenticationFilterConfigurer\b", m) for _, m in srcs)
+    out = []
+    for p, mask in srcs:
+        if _LOGIN_FILTER_RX.search(mask):
+            if not repo_set:
+                out.append(rel(p, root))
+        elif (_LOGIN_CALL_RX.search(mask) or _SET_CONTEXT_RX.search(mask) and re.search(r"\.\s*setAuthentication\s*\(\s*(?!null\s*\))", mask)) \
+                and not _PER_REQUEST_RX.search(mask) and (_WEB_RX.search(mask) or not _BACKGROUND_RX.search(mask)):
+            out.append(rel(p, root))
+    return out
+
+
+def fix_security_context_save(root: Path) -> tuple[list[str], list[str]]:
+    """Spring Security 6 no longer saves the SecurityContext at the end of a request, only its own login filters save the
+    login: code that logs users in itself (SecurityContextHolder...setAuthentication in a controller or service, custom
+    AbstractAuthenticationProcessingFilter subclasses) lost the login with the next request (verified on Boot 2.7 / 3.5 /
+    4.1 over HTTP: no session cookie, then 401). requireExplicitSave(false) is the migration guide's opt-out and keeps
+    those logins as Security 5 did. Only for chains with a session (not STATELESS) and rules written for Security 5."""
+    changes, todo = [], []
+    why = _code_logins(root)
+    if not why or not _base_matches(root, r"WebSecurityConfigurerAdapter|\.authorizeRequests\s*\(|javax\.servlet"):
+        return changes, todo
+    state = read_state(root)
+    done = set(state.get("security_context_saves") or [])
+    names = ", ".join(why[:2]) + (f" and {len(why) - 2} more" if len(why) > 2 else "")
+    classes = ", ".join(Path(w).stem for w in why[:3]) + (", ..." if len(why) > 3 else "")
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "SecurityFilterChain" not in t or "requireExplicitSave" in t or rel(p, root) in done:
+            continue
+        mask = java_code_mask(t)
+        edits = []
+        for m in re.finditer(r"\b(?:Default)?SecurityFilterChain\s+\w+\s*\(", mask):
+            close = balanced(mask, m.end() - 1)
+            if close == -1:
+                continue
+            pm = re.search(r"(?<![\w$])(?:[\w.]+\.)?HttpSecurity\s+(\w+)\s*(?:,|$)", mask[m.end():close])
+            body_open = re.match(r"[^{;]*\{", mask[close + 1:])
+            if not pm or not body_open:
+                continue
+            start = close + 1 + body_open.end()
+            depth, j = 1, start
+            while j < len(mask) and depth:
+                depth += {"{": 1, "}": -1}.get(mask[j], 0)
+                j += 1
+            if "STATELESS" in mask[start:j]:
+                continue                            # no session to keep a login in
+            stmt = _EXPLICIT_SAVE.format(v=pm.group(1))
+            nl = re.match(r"[ \t]*\n(?:[ \t]*\n)*([ \t]*)\S", mask[start:j])
+            if nl:
+                at = start + nl.start(1)
+                ind = nl.group(1)
+                edits.append((at, f"{ind}// spring-migrate: logins made in code ({classes}) stay in the session, as with "
+                                  f"Spring Security 5\n{ind}{stmt}\n"))
+            else:
+                edits.append((start, " " + stmt))
+        if not edits:
+            continue
+        new = t
+        for at, text in sorted(edits, reverse=True):
+            new = new[:at] + text + new[at:]
+        write_file(p, new)
+        done.add(rel(p, root))
+        changes.append(f"{rel(p, root)}: logins made in code are saved in the session again ({len(edits)} chain(s)) - Spring "
+                       f"Security 6 only saves those of its own login filters; {names} log(s) users in")
+    if done != set(state.get("security_context_saves") or []):
+        write_state(root, security_context_saves=sorted(done))
+    return changes, todo
+
+
 _CSRF_HANDLER_METHOD = """
     /**
      * Added by spring-migrate: CSRF handling of Spring Security 5 for the cookie token repository - the token is loaded on
@@ -7954,10 +8048,13 @@ def fix_security_csrf_cookie(root: Path) -> tuple[list[str], list[str]]:
     if not any("CookieCsrfTokenRepository" in (read(p) or "") for p in srcs) \
             or not _base_matches(root, r"WebSecurityConfigurerAdapter|\.authorizeRequests\s*\(|javax\.servlet"):
         return changes, todo
+    state = read_state(root)
+    done = set(state.get("security_csrf_handlers") or [])
     for p in srcs:
         t = read(p) or ""
-        if ".csrfTokenRepository" not in t.replace(" ", "") or "csrfTokenRequestHandler" in t or "ServerHttpSecurity" in t:
-            continue
+        if ".csrfTokenRepository" not in t.replace(" ", "") or "csrfTokenRequestHandler" in t or "ServerHttpSecurity" in t \
+                or "security5CsrfTokenHandler" in t or rel(p, root) in done:
+            continue                                # done, or removed on purpose after an earlier run
         mask = java_code_mask(t)
         edits = []
         for m in re.finditer(r"\.\s*csrfTokenRepository\s*\(", mask):
@@ -7979,8 +8076,11 @@ def fix_security_csrf_cookie(root: Path) -> tuple[list[str], list[str]]:
         new = new[:end].rstrip("\n") + "\n" + _CSRF_HANDLER_METHOD + new[end:]
         new = add_import(new, "org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler")
         write_file(p, new)
+        done.add(rel(p, root))
         changes.append(f"{rel(p, root)}: CSRF token handler of Spring Security 5 for the cookie repository (Security 6 sets the "
                        f"XSRF-TOKEN cookie lazily and expects a masked token - JavaScript clients got 403)")
+    if done != set(state.get("security_csrf_handlers") or []):
+        write_state(root, security_csrf_handlers=sorted(done))
     return changes, todo
 
 

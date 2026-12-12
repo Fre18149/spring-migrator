@@ -2497,6 +2497,134 @@ class SecurityDispatchTypesTest(unittest.TestCase):
         self.assertEqual(out.count("private static CsrfTokenRequestAttributeHandler security5CsrfTokenHandler()"), 1)
         self.assertEqual((len(changes), todo), (1, []))
         self.assertEqual(sm.fix_security_csrf_cookie(pr.root), ([], []))      # idempotent
+        removed = out.replace("\n                .csrfTokenRequestHandler(security5CsrfTokenHandler())", "")
+        removed = removed[:removed.index("\n    /**")] + "\n}\n"                  # handler and method removed by hand
+        (pr.root / "src/main/java/a/Sec.java").write_text(removed, encoding="utf-8")
+        self.assertEqual(sm.fix_security_csrf_cookie(pr.root), ([], []))      # stays removed
+        pr.close()
+
+
+class SecurityContextSaveTest(unittest.TestCase):
+    SEC = """
+        package a;
+
+        public class Sec {
+            @Bean
+            @Order(2)
+            public SecurityFilterChain web(HttpSecurity http) throws Exception {
+
+                http.csrf(csrf -> csrf.disable())
+                    .authorizeHttpRequests(requests -> requests.anyRequest().authenticated());
+                return http.build();
+            }
+
+            @Bean
+            @Order(1)
+            SecurityFilterChain api(HttpSecurity http) throws Exception {
+                http.securityMatcher("/api/**")
+                    .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
+                return http.build();
+            }
+
+            @Bean
+            DefaultSecurityFilterChain admin(final HttpSecurity httpSecurity, JwtDecoder decoder) throws Exception { return httpSecurity.build(); }
+        }
+        """
+    LOGIN = """
+        package a;
+
+        @RestController
+        public class LoginController {
+            @PostMapping("/login")
+            public void login(@RequestParam String user) {
+                SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(user, null, List.of()));
+            }
+        }
+        """
+
+    def project(self, files, base=SecurityDispatchTypesTest.BASE):
+        pr = Project({"src/main/java/a/Sec.java": base})
+        import subprocess
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=pr.root, capture_output=True)
+        g("init", "-q"); g("add", "-A"); g("commit", "-qm", "base")
+        for name, text in {"Sec": self.SEC, **files}.items():          # the migrated code
+            (pr.root / f"src/main/java/a/{name}.java").write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+        return pr
+
+    def test_logins_made_in_code_stay_in_the_session(self):
+        pr = self.project({"LoginController": self.LOGIN})
+        changes, todo = sm.fix_security_context_save(pr.root)
+        sec = pr["src/main/java/a/Sec.java"]
+        save = "securityContext(securityContext -> securityContext.requireExplicitSave(false));"
+        self.assertIn("    public SecurityFilterChain web(HttpSecurity http) throws Exception {\n\n"
+                      "        // spring-migrate: logins made in code (LoginController) stay in the session, as with Spring Security 5\n"
+                      f"        http.{save}\n        http.csrf(csrf -> csrf.disable())", sec)
+        self.assertIn("SecurityFilterChain api(HttpSecurity http) throws Exception {\n        http.securityMatcher", sec)  # STATELESS
+        self.assertIn(f"JwtDecoder decoder) throws Exception {{ httpSecurity.{save} return httpSecurity.build(); }}", sec)
+        self.assertEqual(sec.count(save), 2)
+        self.assertEqual((len(changes), todo), (1, []))
+        self.assertIn("src/main/java/a/LoginController.java", changes[0])
+        self.assertEqual(sm.fix_security_context_save(pr.root), ([], []))     # idempotent
+        removed = "".join(line for line in sec.splitlines(True) if "spring-migrate" not in line and save not in line)
+        (pr.root / "src/main/java/a/Sec.java").write_text(removed, encoding="utf-8")
+        self.assertEqual(sm.fix_security_context_save(pr.root), ([], []))     # removed by hand: stays removed
+        pr.close()
+
+    def test_custom_login_filters_count_unless_they_save_the_login_themselves(self):
+        filt = """
+            package a;
+            public class JsonLoginFilter extends AbstractAuthenticationProcessingFilter {
+                public JsonLoginFilter() { super("/api/login"); }
+            }
+            """
+        pr = self.project({"JsonLoginFilter": filt})
+        changes, _ = sm.fix_security_context_save(pr.root)
+        self.assertEqual(len(changes), 1, changes)
+        self.assertIn("logins made in code (JsonLoginFilter)", pr["src/main/java/a/Sec.java"])
+        pr.close()
+        pr = self.project({"JsonLoginFilter": filt.replace('super("/api/login"); }',
+                                                           'super("/api/login"); setSecurityContextRepository(repo); }')})
+        self.assertEqual(sm.fix_security_context_save(pr.root), ([], []))
+        pr.close()
+
+    def test_per_request_authentication_and_jobs_need_no_session(self):
+        files = {
+            "JwtFilter": """
+                package a;
+                public class JwtFilter extends OncePerRequestFilter {
+                    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain) {
+                        SecurityContextHolder.getContext().setAuthentication(parse(req));
+                    }
+                }
+                """,
+            "Job": """
+                package a;
+                public class Job {
+                    @Scheduled(fixedDelay = 1000)
+                    void run() { SecurityContextHolder.getContext().setAuthentication(SYSTEM); }
+                }
+                """,
+            "Logout": """
+                package a;
+                @RestController
+                public class Logout {
+                    @PostMapping("/bye") void bye() { SecurityContextHolder.getContext().setAuthentication(null); }
+                }
+                """,
+            "Propagate": """
+                package a;
+                public class Propagate implements TaskDecorator {
+                    public Runnable decorate(Runnable r) {
+                        SecurityContext ctx = SecurityContextHolder.getContext();
+                        return () -> { SecurityContextHolder.setContext(ctx); r.run(); };
+                    }
+                }
+                """}
+        pr = self.project(files)
+        self.assertEqual(sm.fix_security_context_save(pr.root), ([], []))
+        pr.close()
+        pr = self.project({"LoginController": self.LOGIN}, base="package a;\npublic class Sec {}\n")   # Security 6 rules
+        self.assertEqual(sm.fix_security_context_save(pr.root), ([], []))
         pr.close()
 
 
