@@ -1,4 +1,5 @@
 """Unit tests for the codemods/fixers that do not need a build (python3 -m unittest discover tests)."""
+import re
 import sys
 import tempfile
 import textwrap
@@ -2269,6 +2270,74 @@ class ManagementGapTest(unittest.TestCase):
         self.assertTrue([x for x in todo if "spring-boot-loader-tools does not exist in Spring Boot 4.0" in x], todo)
         self.assertTrue([x for x in todo if "org.springframework.core.retry" in x], todo)  # successor named
         self.assertEqual(len([x for x in todo if "spring-boot-loader-tools" in x]), 1, todo)
+        pr.close()
+
+
+class ParameterNamesTest(unittest.TestCase):
+    ROOT = ("<project>\n  <groupId>t</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\n"
+            "  <parent><groupId>at.company</groupId><artifactId>company-parent</artifactId><version>7</version></parent>\n"
+            "  <properties>\n    <java.version>17</java.version>\n  </properties>\n</project>\n")
+    APP = "<project>\n  <parent><groupId>t</groupId><artifactId>root</artifactId><version>1</version></parent>\n  <artifactId>app</artifactId>\n</project>\n"
+    TOOL = "<project>\n  <groupId>t</groupId><artifactId>tool</artifactId><version>1</version>\n</project>\n"
+
+    def run_fix(self, pr, compiler="3.14.1", conf=""):
+        calls = []
+
+        def fake_effective_pom(root, exe, extra, env, out):          # Maven's view: app inherits the root's properties
+            calls.append(1)
+            blocks = []
+            for pom in sorted(root.rglob("pom.xml")):
+                text = pom.read_text()
+                if "<artifactId>root</artifactId></parent>" in text.replace("<version>1</version>", ""):
+                    text += (root / "pom.xml").read_text()
+                props = "".join(re.findall(r"<maven\.compiler\.parameters>[^<]*</maven\.compiler\.parameters>", text))
+                packaging = "<packaging>pom</packaging>" if "<packaging>pom" in pom.read_text() else ""
+                blocks.append(f"<project>{packaging}<properties>{props}</properties><build><sourceDirectory>{pom.parent}/src/main/java"
+                              f"</sourceDirectory><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><version>{compiler}"
+                              f"</version>{conf}</plugin></plugins></build></project>")
+            out.write_text("<projects>" + "".join(blocks) + "</projects>")
+            return 0, ""
+        orig = sm._effective_pom
+        sm._effective_pom = fake_effective_pom
+        try:
+            return sm.fix_parameter_names(pr.root, "mvn", [], {}), calls
+        finally:
+            sm._effective_pom = orig
+
+    def project(self, root_pom=None):
+        return Project({"pom.xml": root_pom or self.ROOT, "app/pom.xml": self.APP, "tool/pom.xml": self.TOOL,
+                        "app/src/main/java/a/App.java": "package a;\nclass App {}\n",
+                        "tool/src/main/java/a/Tool.java": "package a;\nclass Tool {}\n"})
+
+    def test_builds_without_the_flag_get_it_where_maven_inherits_it(self):
+        pr = self.project()
+        (changes, todo), _ = self.run_fix(pr)
+        flag = "<maven.compiler.parameters>true</maven.compiler.parameters>"
+        self.assertIn(f"<properties>\n    {flag}\n    <java.version>17</java.version>", pr["pom.xml"])
+        self.assertIn(flag, pr["tool/pom.xml"])                    # not a child of the root POM
+        self.assertNotIn(flag, pr["app/pom.xml"])                  # inherits it
+        self.assertEqual(([c.split(":")[0] for c in changes], todo), (["pom.xml", "tool/pom.xml"], []))
+        self.assertEqual(self.run_fix(pr)[0], ([], []))            # idempotent
+        pr.close()
+
+    def test_boot_parent_compiles_with_the_flag_already(self):
+        pr = self.project(self.ROOT.replace("<groupId>at.company</groupId><artifactId>company-parent</artifactId><version>7</version>",
+                                            "<groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId>"
+                                            "<version>3.5.16</version>"))
+        (pr.root / "tool/pom.xml").write_text(self.APP.replace("<artifactId>app</artifactId>", "<artifactId>tool</artifactId>"))
+        (result, calls) = self.run_fix(pr)
+        self.assertEqual((result, calls), (([], []), []))          # not even an effective POM
+        pr.close()
+
+    def test_compilers_that_cannot_take_the_flag_are_reported(self):
+        pr = self.project()
+        (changes, todo), _ = self.run_fix(pr, compiler="3.1")
+        self.assertEqual(len(todo), 2, todo)
+        self.assertIn("predates the `parameters` option", todo[0])
+        pr.close()
+        pr = self.project()
+        (changes, todo), _ = self.run_fix(pr, conf="<configuration><parameters>false</parameters></configuration>")
+        self.assertTrue(todo and all("switches `parameters` off" in x for x in todo), todo)
         pr.close()
 
 

@@ -35,20 +35,22 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.1"
+__version__ = "2.7.2"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.2", "Logins made in code (controllers, custom login filters) are saved in the session again - Spring Security 6 "
+              "lost them with the next request. Maven builds that do not inherit spring-boot-starter-parent compile with "
+              "-parameters (maven.compiler.parameters): Spring Framework 6.1+ needs the names for injection by parameter "
+              "name, @RequestParam/@PathVariable without a name, SpEL #names and @Query :names"),
     ("2.7.1", "The existing rows keep their format on Hibernate 6/7 (when the migration started on javax.persistence): "
               "booleans stay SMALLINT 1/0 on DB2, Instant/OffsetDateTime/ZonedDateTime stay in the JVM time zone instead of "
               "UTC, Duration stays BIGINT nanoseconds, Byte[]/Character[] attributes keep working - Hibernate's own settings in "
               "hibernate.properties, only for types the entities use and never over a setting of the project; DB2 DDL that "
               "declares BOOLEAN columns is reported instead. Security rules written for Spring Security 5 permit FORWARD "
               "and ERROR dispatches first (Security 6 authorizes them: errors of permitAll endpoints became an empty 401); "
-              "with CookieCsrfTokenRepository the CSRF token handling of Security 5 is configured (JavaScript clients got 403); "
-              "logins made in code (controllers, custom login filters) are saved in the session again (Security 6 lost "
-              "them with the next request)"),
+              "with CookieCsrfTokenRepository the CSRF token handling of Security 5 is configured (JavaScript clients got 403)"),
     ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
               "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
@@ -8666,6 +8668,87 @@ def fix_java_level(root: Path, java: int, exe: str, extra: list[str], env: dict)
     return changes
 
 
+_BOOT_PARENT = ("org.springframework.boot", "spring-boot-starter-parent")
+
+
+def _parameters_from_boot_parent(root: Path) -> bool:
+    """Every POM of the build inherits from spring-boot-starter-parent (directly or through a POM of the build) and none
+    switches the flag off: Boot's parent compiles with -parameters, nothing to check."""
+    poms = {p: read(p) or "" for p in build_files(root) if p.name == "pom.xml"}
+    own = {pom_coords(t) for t in poms.values()}
+    for t in poms.values():
+        pm = re.search(r"<parent>(.*?)</parent>", t, re.S)
+        par = (_first_tag(pm.group(1), "groupId"), _first_tag(pm.group(1), "artifactId")) if pm else None
+        if par != _BOOT_PARENT and par not in own or re.search(r"<parameters>\s*false|<maven\.compiler\.parameters>\s*false", t):
+            return False
+    return bool(poms)
+
+
+def _modules_without_parameters(root: Path, exe: str, extra: list[str], env: dict) -> list[tuple[Path, str]] | None:
+    """(module dir, compiler plugin version) of each module with Java sources that javac does not compile with
+    -parameters, from the effective POM; None when Maven cannot produce it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "e.xml"
+        code, _ = _effective_pom(root, exe, extra, env, out)
+        text = read(out) if out.exists() else ""
+    if code != 0 or not text:
+        return None
+    missing = []
+    for pj in re.finditer(r"<project\b[^>]*>(.*?)</project>", text, re.S):
+        body = pj.group(1)
+        src = _first_tag(body, "sourceDirectory")
+        if _first_tag(body, "packaging") == "pom" or not src or not any(Path(src).rglob("*.java")):
+            continue
+        plugins = re.sub(r"<pluginManagement>.*?</pluginManagement>", "", body, flags=re.S)
+        cm = re.search(r"<plugin>(?:(?!<plugin>).)*?<artifactId>maven-compiler-plugin</artifactId>(.*?)</plugin>", plugins, re.S)
+        conf = cm.group(1) if cm else ""
+        ver = _first_tag(conf, "version") or ""
+        on = re.search(r"<parameters>\s*true\s*</parameters>|<arg>\s*-parameters\s*</arg>|<compilerArgument>[^<]*-parameters", conf) \
+            or (not re.search(r"<parameters>", conf) and (not ver or vtuple(ver) >= (3, 6, 2))      # the property needs 3.6.2+
+                and re.search(r"<maven\.compiler\.parameters>\s*true\s*<", body))
+        if not on:
+            missing.append((Path(src).parent.parent.parent, ver))
+    return missing
+
+
+def fix_parameter_names(root: Path, exe: str, extra: list[str], env: dict) -> tuple[list[str], list[str]]:
+    """Spring Framework 6.1 (Boot 3.2+) no longer reads parameter names from the debug information of the class files.
+    Built without javac's -parameters, an application fails where Spring needs them: injection by parameter name
+    (NoUniqueBeanDefinitionException at startup), @RequestParam/@PathVariable without a name (500), SpEL #names in
+    @Cacheable/@PreAuthorize, @Query :names without @Param (verified on Boot 2.7 / 3.5 / 4.1). Boot's starter parent
+    sets the flag; builds on a company parent or the Boot BOM get maven.compiler.parameters=true, the property of the
+    maven-compiler-plugin flag."""
+    changes, todo = [], []
+    if not (root / "pom.xml").exists() or _parameters_from_boot_parent(root):
+        return changes, todo
+    missing = _modules_without_parameters(root, exe, extra, env)
+    if not missing:
+        return changes, todo
+    targets = [root / "pom.xml"]
+    for attempt in range(2):
+        for pom in targets:
+            t = read(pom) or ""
+            if re.search(r"<parameters>\s*false|<maven\.compiler\.parameters>\s*false", t):
+                continue                                    # switched off on purpose in this POM - reported below
+            new = pom_set_property(t, "maven.compiler.parameters", "true")
+            if write_if_changed(pom, t, new):
+                changes.append(f"{rel(pom, root)}: javac -parameters on (maven.compiler.parameters) - Spring Framework 6.1+ "
+                               f"needs parameter names in the class files: injection by parameter name, @RequestParam/"
+                               f"@PathVariable without a name, SpEL #names and @Query :names failed without it")
+        missing = _modules_without_parameters(root, exe, extra, env) or []
+        targets = [d / "pom.xml" for d, v in missing if (not v or vtuple(v) >= (3, 6, 2))         # modules outside the
+                   and (d / "pom.xml").exists() and (d / "pom.xml") not in targets]                # top POM's inheritance
+        if not targets:
+            break
+    for d, v in missing:
+        why = (f"maven-compiler-plugin {v} predates the `parameters` option (3.6.2) - upgrade it or add `-parameters` to "
+               f"<compilerArgs>" if v and vtuple(v) < (3, 6, 2) else "the compiler configuration switches `parameters` off")
+        todo.append(f"{rel(d / 'pom.xml', root) if d != root else 'pom.xml'}: javac still runs without -parameters ({why}); "
+                    f"Spring Framework 6.1+ cannot resolve parameter names (injection by name, @RequestParam without a "
+                    f"name, SpEL #names) - enable it")
+    return changes, todo
+
+
 # ---- strict gate: the project's real CI verification, separate from the ground-truth build -----------------------------
 _CI_FILES = (".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml", ".travis.yml", "Makefile")
 _CI_PROFILE_SKIP = re.compile(r"deploy|release|docker|sonar|publish|native|jib|helm|sign|gpg|site|it$|integration|e2e", re.I)
@@ -11843,6 +11926,10 @@ def cmd_migrate(a) -> int:
             todo_all += todo
             if builder.tool == "maven":
                 changes += fix_java_level(root, a.java, builder.exe, builder.extra, env)
+                if not (st.boot_line or "3.5").startswith("2"):
+                    pc_, pt_ = fix_parameter_names(root, builder.exe, builder.extra, env)
+                    changes += pc_
+                    todo_all += pt_
             for c in changes:
                 say(f"  fixer: {c}")
             changes = pre_changes + changes
@@ -12158,6 +12245,10 @@ def cmd_update(a) -> int:
                                    missing_refs=a.openjpa_missing_references, compat=compat)
         if info["tool"] == "maven":
             changes += fix_java_level(root, java, exe, extra, env)
+            if not line.startswith("2"):
+                pc_, pt_ = fix_parameter_names(root, exe, extra, env)
+                changes += pc_
+                todo += pt_
     for c in changes:
         say(f"  fixer: {c}")
     for t in todo:

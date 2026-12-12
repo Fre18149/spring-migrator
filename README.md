@@ -181,6 +181,13 @@ After the 3.5 recipes:
   401). When the project has such code, every security filter chain with a session (not `STATELESS`) gets
   `securityContext(securityContext -> securityContext.requireExplicitSave(false))`, the migration guide's opt-out.
   Token filters that authenticate every request, scheduled jobs and logouts do not count
+* **Parameter names for Spring Framework 6.1+**: Spring no longer reads parameter names from the debug information
+  of the class files. Compiled without javac's `-parameters`, injection by parameter name fails at startup
+  (`NoUniqueBeanDefinitionException`), `@RequestParam`/`@PathVariable` without a name answer 500, SpEL `#name` in
+  `@Cacheable`/`@PreAuthorize` and `:name` in `@Query` without `@Param` stop working. Boot's starter parent sets the
+  flag; Maven builds on a company parent or the Boot BOM get `maven.compiler.parameters=true` in the top POM (and in
+  modules that do not inherit it), checked against the effective POM. A compiler plugin older than 3.6.2 or a
+  configuration that switches `parameters` off is reported
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
 * **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
@@ -603,6 +610,9 @@ endpoints with 400/404/500, Boot 3.5 and 4.1 with an empty 401 - and with the ru
 client (GET for the `XSRF-TOKEN` cookie, POST it back) gets 200 on 2.7, no cookie and a rejected POST on 3.5/4.1,
 and 200 again with the generated CSRF handler; a login made in a controller or in a custom login filter keeps the user
 logged in on 2.7, is lost with the next request on 3.5/4.1 (401), and is kept again with the setting the tool adds.
+A build on the Boot BOM without the starter parent: an unnamed `@RequestParam` and injection by parameter name work on
+2.7, fail on 3.5/4.1 (500, `NoUniqueBeanDefinitionException`) and work again after the tool's POM change, also in a
+multi-module build with a module outside the top POM's inheritance.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
