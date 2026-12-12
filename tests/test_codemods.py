@@ -140,6 +140,53 @@ class NetflixTest(unittest.TestCase):
         self.assertIn("spring-cloud-starter-loadbalancer", pr["pom.xml"])
         pr.close()
 
+    def test_ribbon_settings_mapped(self):
+        pr = Project({
+            "pom.xml": pom("<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-netflix-ribbon</artifactId></dependency>"
+                           "<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-openfeign</artifactId></dependency>"),
+            "src/main/java/a/App.java": "package a;\n@SpringBootApplication\npublic class App {}\n",
+            "src/main/resources/application.properties": "\n".join([
+                "stores.ribbon.MaxAutoRetries=1", "stores.ribbon.MaxAutoRetriesNextServer=2", "stores.ribbon.OkToRetryOnAllOperations=true",
+                "stores.ribbon.ReadTimeout=5000", "ribbon.ServerListRefreshInterval=15000",
+                "users.ribbon.NFLoadBalancerRuleClassName=com.netflix.loadbalancer.RandomRule",
+                "billing.ribbon.NFLoadBalancerRuleClassName=com.acme.lb.MyRule",
+                "ribbon.eager-load.enabled=true", "ribbon.eager-load.clients=stores,users",
+                "secure.ribbon.IsSecure=true", "secure.ribbon.listOfServers=h:443", "ribbon.PoolMaxThreadsPerHost=10", ""])})
+        changes, todo = sm.cm_ribbon(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        lb = "spring.cloud.loadbalancer"
+        self.assertIn(f"{lb}.clients.stores.retry.max-retries-on-same-service-instance=1", props)
+        self.assertIn(f"{lb}.clients.stores.retry.max-retries-on-next-service-instance=2", props)
+        self.assertIn(f"{lb}.clients.stores.retry.retry-on-all-operations=true", props)
+        self.assertIn("spring.cloud.openfeign.client.config.stores.read-timeout=5000", props)
+        self.assertIn(f"{lb}.cache.ttl=15000ms", props)
+        self.assertIn(f"{lb}.eager-load.clients=stores,users", props)
+        self.assertIn("spring.cloud.discovery.client.simple.instances.secure[0].uri=https://h:443", props)
+        self.assertNotIn("ribbon", props.replace("spring-migrate", ""))
+        gen = pr["src/main/java/a/LoadBalancerRulesConfiguration.java"]
+        self.assertIn('@LoadBalancerClient(name = "users", configuration = RandomLoadBalancerConfiguration.class)', gen)
+        self.assertIn("return new RandomLoadBalancer(", gen)
+        self.assertIn("\nclass RandomLoadBalancerConfiguration {", gen)  # top level, not a member class: not picked up as configuration
+        self.assertEqual([x for x in todo if "ribbon" in x.lower()], [x for x in todo if "com.acme.lb.MyRule" in x])
+        self.assertTrue([x for x in todo if "com.acme.lb.MyRule" in x])
+        self.assertTrue([x for x in changes if "ribbon.PoolMaxThreadsPerHost" in x])
+        pr.close()
+
+    def test_zuul_settings_mapped(self):
+        pr = Project({
+            "pom.xml": pom("<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-netflix-zuul</artifactId></dependency>"),
+            "src/main/resources/application.properties": "zuul.routes.inv.url=http://inv\nzuul.host.connect-timeout-millis=2000\n"
+                                                         "zuul.host.socket-timeout-millis=10000\nzuul.add-host-header=true\n"
+                                                         "zuul.ignored-services=*\nzuul.ignored-patterns=/inv/admin/**\n"})
+        changes, todo = sm.cm_zuul(pr.root)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("spring.cloud.gateway.server.webmvc.http-client.connect-timeout=2000ms", props)
+        self.assertIn("spring.cloud.gateway.server.webmvc.http-client.read-timeout=10000ms", props)
+        self.assertIn("filters[4]=PreserveHostHeader", props)
+        self.assertEqual(len([x for x in todo if "zuul." in x]), 1, todo)  # only ignored-patterns
+        self.assertTrue([x for x in changes if "zuul.ignoredservices" in x])
+        pr.close()
+
     def test_hystrix_fallback_gets_throwable_and_props(self):
         pr = Project({
             "pom.xml": pom("<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-netflix-hystrix</artifactId></dependency>"),

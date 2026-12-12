@@ -5547,6 +5547,11 @@ def _ribbon_rule_bean(method: str, kind: str) -> str:
             f"        return new {cls}(factory.getLazyProvider(name, ServiceInstanceListSupplier.class), name);\n    }}")
 
 
+# Ribbon retry settings (per client or global) -> spring.cloud.loadbalancer[.clients.<name>].retry.*
+RIBBON_RETRY = {"maxautoretries": "max-retries-on-same-service-instance", "maxautoretriesnextserver": "max-retries-on-next-service-instance",
+                "oktoretryonalloperations": "retry-on-all-operations", "retryablestatuscodes": "retryable-status-codes"}
+
+
 def cm_ribbon(root: Path) -> tuple[list[str], list[str]]:
     changes, todo, mods = [], [], set()
     for p in java_sources(root):
@@ -5577,21 +5582,109 @@ def cm_ribbon(root: Path) -> tuple[list[str], list[str]]:
             changes.append(f"{rel(p, root)}: Ribbon -> Spring Cloud LoadBalancer")
         if re.search(r"\b(IRule|IPing|ServerList|ILoadBalancer|com\.netflix\.loadbalancer)\b", re.sub(r"^\s*import.*$", "", new, flags=re.M)):
             todo.append(f"{rel(p, root)}: custom Ribbon IRule/IPing/ServerList - implement ReactorServiceInstanceLoadBalancer / ServiceInstanceListSupplier")
+    builds = "".join(read(bf) or "" for bf in build_files(root))
+    feign = "openfeign" in builds or any("@FeignClient" in (read(p) or "") for p in java_sources(root, main_only=True))
+    gateway = re.search(r"zuul|gateway-server-webmvc|gateway-mvc", builds) is not None
+    annotated = {m.group(1) for p in java_sources(root, main_only=True)
+                 for m in re.finditer(r"@LoadBalancerClient\s*\(\s*(?:name\s*=\s*|value\s*=\s*)?\"([^\"]+)\"", read(p) or "")}
+    random_rule: dict[Path, set] = {}
     for f in config_files(root):
         c = ConfigFile(f)
-        hit = False
-        for e in c.keys_matching(r"(?:[\w-]+\.)?ribbon\.|spring\.cloud\.loadbalancer\.ribbon\."):
-            m = re.match(r"([\w-]+)\.ribbon\.listOfServers$", e["key"])
+        hit, mapped, dropped = False, [], []
+        entries = c.keys_matching(r"(?:[\w-]+\.)?ribbon\.|spring\.cloud\.loadbalancer\.ribbon\.")
+        secure = {m.group(1) for e in entries if (m := re.match(r"([\w-]+)\.ribbon\.IsSecure$", e["key"])) and e["value"].strip() == "true"}
+        eager = any(re.match(r"ribbon\.eager-?load\.enabled$", e["key"], re.I) and e["value"].strip() == "true" for e in entries)
+        for e in entries:
             doc = c.remove(e["key"]); hit = True
-            if m:
-                for i, srv in enumerate(x.strip() for x in e["value"].split(",") if x.strip()):
-                    c.put(f"spring.cloud.discovery.client.simple.instances.{m.group(1)}[{i}].uri",
-                          srv if "://" in srv else f"http://{srv}", doc=doc or 0)
-            elif not re.search(r"ribbon\.(eureka\.enabled|enabled)$", e["key"]):
-                todo.append(f"{rel(f, root)}: dropped Ribbon setting {e['key']}={e['value']} (configure spring.cloud.loadbalancer.* / client timeouts instead)")
+            m = re.match(r"(?:([\w-]+)\.)?ribbon\.(.+)$", e["key"])
+            client, prop = (m.group(1), m.group(2)) if m and not e["key"].startswith("spring.cloud.") else (None, "enabled")
+            np_, v = prop.replace("-", "").lower(), e["value"].strip()
+            lb = f"spring.cloud.loadbalancer.clients.{client}" if client else "spring.cloud.loadbalancer"
+            put = []
+            if np_ == "listofservers" and client:
+                for i, srv in enumerate(x.strip() for x in v.split(",") if x.strip()):
+                    put.append((f"spring.cloud.discovery.client.simple.instances.{client}[{i}].uri",
+                                srv if "://" in srv else ("https://" if client in secure else "http://") + srv))
+            elif np_ in RIBBON_RETRY:
+                put.append((f"{lb}.retry.{RIBBON_RETRY[np_]}", v))
+            elif np_ in ("connecttimeout", "readtimeout") and feign:
+                put.append((f"spring.cloud.openfeign.client.config.{client or 'default'}.{'connect' if np_ == 'connecttimeout' else 'read'}-timeout", v))
+            elif np_ in ("connecttimeout", "readtimeout") and gateway and not client:
+                put.append((f"spring.cloud.gateway.server.webmvc.http-client.{'connect' if np_ == 'connecttimeout' else 'read'}-timeout", v + "ms"))
+            elif np_ in ("maxtotalhttpconnections", "maxtotalconnections") and feign and not client:
+                put.append(("spring.cloud.openfeign.httpclient.max-connections", v))
+            elif np_ in ("maxhttpconnectionsperhost", "maxconnectionsperhost") and feign and not client:
+                put.append(("spring.cloud.openfeign.httpclient.max-connections-per-route", v))
+            elif np_ == "serverlistrefreshinterval":
+                put.append(("spring.cloud.loadbalancer.cache.ttl", v + "ms"))
+            elif np_ == "eagerload.clients" and eager:
+                put.append(("spring.cloud.loadbalancer.eager-load.clients", v))
+            elif np_ == "nfloadbalancerruleclassname":
+                rule = v.rsplit(".", 1)[-1]
+                if rule == "RandomRule" and (client or "<default>") not in annotated:
+                    random_rule.setdefault(module_of(f, root), set()).add(client)
+                    mapped.append(e["key"])
+                elif not v.startswith("com.netflix.loadbalancer."):
+                    todo.append(f"{rel(f, root)}: {e['key']}={v} - custom Ribbon rule: implement it as a ReactorServiceInstanceLoadBalancer "
+                                f"and register it with @LoadBalancerClient(name = \"{client or '...'}\", configuration = ...)")
+                else:
+                    dropped.append(f"{e['key']} ({rule} -> round robin)")
+            elif np_ in ("niwsserverlistclassname", "nfloadbalancerpingclassname") and not v.startswith("com.netflix."):
+                todo.append(f"{rel(f, root)}: {e['key']}={v} - custom Ribbon {'server list' if 'server' in np_ else 'ping'}: implement a "
+                            f"ServiceInstanceListSupplier (or use spring.cloud.loadbalancer.configurations=health-check)")
+            elif np_ not in ("eureka.enabled", "enabled", "issecure", "eagerload.enabled"):
+                dropped.append(e["key"])
+            for k, val in put:
+                c.put(k, val, doc=doc or 0)
+                mapped.append(e["key"])
         if hit and c.save():
             mods.add(module_of(f, root))
-            changes.append(f"{rel(f, root)}: Ribbon settings -> spring.cloud.discovery.client.simple / removed")
+            changes.append(f"{rel(f, root)}: Ribbon settings -> Spring Cloud LoadBalancer"
+                           + (f" ({len(set(mapped))} mapped)" if mapped else "")
+                           + (f"; removed (Ribbon-only, nothing reads them now): {', '.join(dropped)}" if dropped else ""))
+    for mod, clients in random_rule.items():
+        pkg, src_dir = main_package(mod)
+        if not pkg:
+            todo.append(f"{rel(mod, root)}: RandomRule for {', '.join(sorted(c or 'all clients' for c in clients))} - "
+                        f"register a RandomLoadBalancer with @LoadBalancerClient (no @SpringBootApplication found)")
+            continue
+        named = sorted(c for c in clients if c)
+        args = []
+        if named:
+            args.append("value = {" + ", ".join(f'@LoadBalancerClient(name = "{c}", configuration = RandomLoadBalancerConfiguration.class)'
+                                                for c in named) + "}")
+        if None in clients:
+            args.append("defaultConfiguration = RandomLoadBalancerConfiguration.class")
+        java = "\n".join(x for x in [
+            f"package {pkg};", "",
+            "import org.springframework.cloud.client.ServiceInstance;",
+            "import org.springframework.cloud.loadbalancer.annotation.LoadBalancerClient;" if named else None,
+            "import org.springframework.cloud.loadbalancer.annotation.LoadBalancerClients;",
+            "import org.springframework.cloud.loadbalancer.core.RandomLoadBalancer;",
+            "import org.springframework.cloud.loadbalancer.core.ReactorLoadBalancer;",
+            "import org.springframework.cloud.loadbalancer.core.ServiceInstanceListSupplier;",
+            "import org.springframework.cloud.loadbalancer.support.LoadBalancerClientFactory;",
+            "import org.springframework.context.annotation.Bean;",
+            "import org.springframework.context.annotation.Configuration;",
+            "import org.springframework.core.env.Environment;", "",
+            "/** Was ribbon.NFLoadBalancerRuleClassName=com.netflix.loadbalancer.RandomRule (spring-migrate). */",
+            "@Configuration(proxyBeanMethods = false)",
+            "@LoadBalancerClients(" + ", ".join(args) + ")",
+            "public class LoadBalancerRulesConfiguration {",
+            "}", "",
+            "/** Not a @Configuration on purpose: it is only used through @LoadBalancerClients, in each client's own context. */",
+            "class RandomLoadBalancerConfiguration {", "",
+            "    @Bean",
+            "    ReactorLoadBalancer<ServiceInstance> randomLoadBalancer(Environment environment, LoadBalancerClientFactory factory) {",
+            "        String name = environment.getProperty(LoadBalancerClientFactory.PROPERTY_NAME);",
+            "        return new RandomLoadBalancer(factory.getLazyProvider(name, ServiceInstanceListSupplier.class), name);",
+            "    }",
+            "}", ""] if x is not None)
+        target = src_dir / "LoadBalancerRulesConfiguration.java"
+        if not target.exists():
+            write_file(target, java)
+            mods.add(mod)
+            changes.append(f"{rel(target, root)}: RandomRule -> RandomLoadBalancer for {', '.join(c or 'all clients' for c in sorted(clients, key=str))}")
     for bf in list(build_files(root)):
         t = read(bf) or ""
         new, removed = build_remove_deps(bf, t, lambda g, a: "ribbon" in (a or "").lower())
@@ -5659,6 +5752,7 @@ def cm_zuul(root: Path) -> tuple[list[str], list[str]]:
         prefix = glob.get("zuul.prefix", "").rstrip("/")
         global_strip = glob.get("zuul.stripprefix", "true").lower() != "false"
         sensitive = glob.get("zuul.sensitiveheaders")
+        preserve_host = glob.get("zuul.addhostheader", "false").strip().lower() == "true"
         base = "spring.cloud.gateway.server.webmvc.routes"
         for i, (rid, r) in enumerate(routes.items()):
             path = prefix + (r.get("path") or f"/{rid}/**")
@@ -5675,6 +5769,8 @@ def cm_zuul(root: Path) -> tuple[list[str], list[str]]:
             hdrs = ["Cookie", "Set-Cookie", "Authorization"] if sens is None else [h.strip() for h in sens.split(",") if h.strip()]
             for h in hdrs:
                 filters.append(("RemoveResponseHeader=" if h.lower() == "set-cookie" else "RemoveRequestHeader=") + h)
+            if preserve_host:
+                filters.append("PreserveHostHeader")
             for j, fl in enumerate(filters):
                 c.put(f"{base}[{i}].filters[{j}]", fl, doc=doc)
             if uri.startswith("lb://"):
@@ -5682,9 +5778,23 @@ def cm_zuul(root: Path) -> tuple[list[str], list[str]]:
                     bt = read(bf) or ""
                     if "gateway-server-webmvc" in bt:
                         write_if_changed(bf, bt, build_add_dep(bf, bt, "org.springframework.cloud", "spring-cloud-starter-loadbalancer"))
+        http_client = "spring.cloud.gateway.server.webmvc.http-client"
+        info = []
         for k, v in glob.items():
-            if k not in ("zuul.prefix", "zuul.stripprefix", "zuul.sensitiveheaders"):
-                todo.append(f"{rel(f, root)}: dropped Zuul setting {k}={v} - no direct Gateway MVC equivalent")
+            if k in ("zuul.prefix", "zuul.stripprefix", "zuul.sensitiveheaders", "zuul.addhostheader"):
+                continue
+            if k in ("zuul.host.connecttimeoutmillis", "zuul.host.sockettimeoutmillis"):
+                c.put(f"{http_client}.{'connect' if 'connect' in k else 'read'}-timeout", v.strip() + "ms", doc=doc)
+            elif re.match(r"zuul\.ignoredpatterns", k) or (k == "zuul.retryable" and v.strip().lower() == "true") or \
+                    (k == "zuul.addproxyheaders" and v.strip().lower() == "false"):
+                todo.append(f"{rel(f, root)}: Zuul setting {k}={v} - "
+                            + ("paths it excluded are proxied now unless a route stops them" if "ignored" in k else
+                               "add the Retry filter to the routes that need it" if "retry" in k else
+                               "Gateway MVC adds X-Forwarded-* headers; switch the XForwardedRequestHeadersFilter off if they must not be sent"))
+            else:
+                info.append(k)  # Zuul-only: auto-routing, Hystrix isolation, thread pools, servlet path, connection pool
+        if info:
+            changes.append(f"{rel(f, root)}: removed Zuul-only settings (nothing reads them now): {', '.join(sorted(info))}")
         if c.save():
             changes.append(f"{rel(f, root)}: {len(routes)} Zuul route(s) -> spring.cloud.gateway.server.webmvc.routes "
                            f"(StripPrefix and Zuul's default sensitive-header stripping kept)")
