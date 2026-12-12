@@ -657,6 +657,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     if boot_line.startswith("4"):
         changes += fix_boot4_aspectj(root, stage_rev)
         changes += fix_sas_configurer_package(root)
+        uc, ut = fix_boot4_undertow(root)
+        changes += uc
+        todo_extra += ut
     if trailing_slash:
         changes += fix_trailing_slash(root)
     return changes, todo + todo2 + todo_extra
@@ -7755,6 +7758,60 @@ def fix_boot4_aspectj(root: Path, stage_rev: str | None) -> list[str]:
     return changes
 
 
+UNDERTOW_TO_TOMCAT = {  # server.undertow.<key> -> server.tomcat.<key>
+    "threads.worker": "threads.max", "worker-threads": "threads.max", "accesslog.enabled": "accesslog.enabled",
+    "accesslog.dir": "accesslog.directory", "accesslog.pattern": "accesslog.pattern", "accesslog.prefix": "accesslog.prefix",
+    "accesslog.suffix": "accesslog.suffix", "accesslog.rotate": "accesslog.rotate", "url-charset": "uri-encoding",
+    "max-parameters": "max-parameter-count", "no-request-timeout": "keep-alive-timeout",
+}
+
+
+def fix_boot4_undertow(root: Path) -> tuple[list[str], list[str]]:
+    """Boot 4 has no Undertow support (Undertow does not implement Servlet 6.1): the app moves to Tomcat, Boot's default -
+    the Undertow starter and the Tomcat exclusion go, server.undertow.* settings with a Tomcat counterpart are carried over."""
+    changes, todo = [], []
+    gone = lambda g, a: a == "spring-boot-starter-undertow"
+    for bf in build_files(root):
+        t = read(bf) or ""
+        if "spring-boot-starter-undertow" not in t:
+            continue
+        new, removed = build_remove_deps(bf, t, gone)
+        if bf.name == "pom.xml":
+            new = re.sub(r"[ \t]*<exclusion>\s*<groupId>org\.springframework\.boot</groupId>\s*<artifactId>spring-boot-starter-tomcat"
+                         r"</artifactId>\s*</exclusion>[ \t]*\r?\n?", "", new)
+            new = re.sub(r"[ \t]*<exclusions>\s*</exclusions>[ \t]*\r?\n?", "", new)
+        else:
+            new = re.sub(r"^[ \t]*(?:all\*\.)?exclude\b[^\n]*spring-boot-starter-tomcat[^\n]*\n", "", new, flags=re.M)
+            new = re.sub(r"(\))[ \t]*\{\s*\}", r"\1", new)  # implementation(...) { } left empty
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: Undertow -> Tomcat ({', '.join(removed) or 'spring-boot-starter-undertow'} and the "
+                           f"Tomcat exclusion removed) - Boot 4 has no Undertow support")
+    if not changes:
+        return changes, todo
+    for f in config_files(root):
+        c = ConfigFile(f)
+        dropped = []
+        for e in c.keys_matching(r"server\.undertow\."):
+            sub = e["key"][len("server.undertow."):]
+            doc = c.remove(e["key"])
+            target = UNDERTOW_TO_TOMCAT.get(sub)
+            if target and c.get("server.tomcat." + target) is None:
+                c.put("server.tomcat." + target, e["value"], doc=doc or 0)
+            elif not target:
+                dropped.append(f"{e['key']}={e['value']}")
+        if c.save():
+            changes.append(f"{rel(f, root)}: server.undertow.* -> server.tomcat.* where Tomcat has the same setting")
+        if dropped:
+            todo.append(f"{rel(f, root)}: removed Undertow settings without a Tomcat counterpart ({', '.join(dropped)}) - "
+                        "set the Tomcat equivalent if you relied on one (e.g. a request size limit)")
+    for p in java_sources(root):
+        s = read(p) or ""
+        names = sorted(set(re.findall(r"\b(Undertow\w*|io\.undertow\.\w+)", re.sub(r"^\s*import\s.*$", "", java_code_mask(s), flags=re.M))))
+        if names or re.search(r"^\s*import\s+(?:static\s+)?(?:io\.undertow\.|org\.springframework\.boot\.\S*\.undertow\.)", s, re.M):
+            todo.append(f"{rel(p, root)}: uses Undertow ({', '.join(names) or 'imports'}) - Boot 4 runs on Tomcat (or Jetty): "
+                        "port it to a WebServerFactoryCustomizer<TomcatServletWebServerFactory>")
+    return changes, todo
+
 # ---- springdoc: keep code and dependency on the same line (1.x Boot 2, 2.x Boot 3, 3.x Boot 4) -------------------
 SPRINGDOC_V2_CLASSES = {  # springdoc 1.x -> 2.x
     "org.springdoc.core.GroupedOpenApi": "org.springdoc.core.models.GroupedOpenApi",
@@ -10659,9 +10716,19 @@ _MISSING_RX = re.compile(r"'(?:build\.plugins\.plugin\[([\w.\-]+):([\w.\-]+)\]\.
                          r"for ([\w.\-]+):([\w.\-]+):\w+ is missing\.(?: @ line (\d+))?")
 
 
-def fill_management_gaps(root: Path, before: dict, exe: str, extra: list[str], env: dict) -> tuple[list[str], list[str]]:
-    """After a company parent/BOM upgrade: versions the old one managed but the new one does not are pinned (previous
-    version) where they are used, so Maven can read the build again. Each pin is reported."""
+# successors of artifacts a newer Boot line stopped managing (shown with the pin)
+UNMANAGED_SUCCESSORS = {
+    ("org.springframework.retry", "spring-retry"): "Spring Framework 7 has retry built in (@Retryable/@EnableResilientMethods in "
+                                                   "org.springframework.resilience, RetryTemplate in org.springframework.core.retry)",
+}
+
+
+def fill_management_gaps(root: Path, before: dict, exe: str, extra: list[str], env: dict,
+                         new_bom: str = "the new parent/BOM", old_bom: str = "the old company parent/BOM",
+                         target: str = "Boot 3 / Jakarta") -> tuple[list[str], list[str]]:
+    """After a parent/BOM upgrade (company parent/BOM, or Boot itself on the Boot 4 stages): versions the old one managed but
+    the new one does not are pinned (previous version) where they are used, so Maven can read the build again. Each pin
+    is reported. Boot's own artifacts are never pinned (a Boot module of another line breaks the app)."""
     changes, todo = [], []
     for _ in range(3):
         with tempfile.TemporaryDirectory() as tmp:
@@ -10679,23 +10746,28 @@ def fill_management_gaps(root: Path, before: dict, exe: str, extra: list[str], e
             if not m or not project_file or not project_file.exists():
                 continue
             plugin_a, g, a, lineno = m.group(2), m.group(3), m.group(4), m.group(5)
+            if g == "org.springframework.boot":
+                todo.append(f"{rel(project_file, root)}: {g}:{a} does not exist in {new_bom} - remove it or use its replacement")
+                continue
             v = (before["plugin_deps"].get((plugin_a, g, a)) if plugin_a else None) or before["deps"].get((g, a))
             if not v and plugin_a:
                 v = next((ver for (pa, gg, aa), ver in before["plugin_deps"].items() if (gg, aa) == (g, a)), None)
             if not v:
-                todo.append(f"{rel(project_file, root)}: {g}:{a} lost its managed version with the new parent/BOM and no previous version is known - set one")
+                todo.append(f"{rel(project_file, root)}: {g}:{a} lost its managed version with {new_bom} and no previous version is known - set one")
                 continue
             t = read(project_file) or ""
             new = _pin_version(t, g, a, v, plugin_a, int(lineno) if lineno else None)
             if write_if_changed(project_file, t, new):
                 fixed += 1
                 where = f" (dependency of plugin {plugin_a})" if plugin_a else ""
-                changes.append(f"{rel(project_file, root)}: pinned {g}:{a}:{v}{where} - the new parent/BOM no longer manages it")
-                todo.append(f"`{g}:{a}` was managed by the old company parent/BOM but not by the new one; pinned the previous version {v} "
-                            f"in {rel(project_file, root)}. Check that this version works with Boot 3 / Jakarta (or move to its successor).")
+                changes.append(f"{rel(project_file, root)}: pinned {g}:{a}:{v}{where} - {new_bom} no longer manages it")
+                succ = UNMANAGED_SUCCESSORS.get((g, a))
+                todo.append(f"`{g}:{a}` was managed by {old_bom} but not by {new_bom}; pinned the previous version {v} "
+                            f"in {rel(project_file, root)}. Check that this version works with {target} (or move to its successor"
+                            + (f": {succ})." if succ else ")."))
         if not fixed:
             break
-    return changes, todo
+    return changes, list(dict.fromkeys(todo))
 
 
 def _pin_version(text: str, g: str, a: str, v: str, plugin_a: str | None, lineno: int | None) -> str:
@@ -11220,6 +11292,9 @@ def cmd_migrate(a) -> int:
         t0 = time.time()
         changes = []
         wiring_before = wiring_snapshot(root)
+        # Boot 4 stopped managing some versions (spring-retry, ...): remember what the build resolves before the upgrade
+        boot_before = managed_versions(root, builder.exe, builder.extra, env) \
+            if (st.boot_line or "").startswith("4") and builder.tool == "maven" and (root / "pom.xml").exists() else None
         if st.key == OPENJPA_STAGE:
             stage_rev = git(root, "rev-parse", "HEAD").strip() if not a.no_git else None
             providers_before = jpa_provider_profiles(root)
@@ -11322,6 +11397,14 @@ def cmd_migrate(a) -> int:
             changes = pre_changes + changes
         if not st.java_fix:
             changes = changes + pre_changes if st.key != OPENJPA_STAGE else changes
+        if boot_before is not None and not (code != 0 or dl):
+            gc_, gt_ = fill_management_gaps(root, boot_before, builder.exe, builder.extra, env, new_bom=f"Spring Boot {st.boot_line}",
+                                            old_bom="Spring Boot 3.5" if st.boot_line == "4.0" else "the previous Boot line",
+                                            target=f"Boot {st.boot_line} / Spring Framework 7")
+            changes += gc_
+            todo_all += gt_
+            for c in gc_:
+                say(f"  deps: {c}")
         if not (code != 0 or dl):
             wc, wt = guard_wiring(root, wiring_before)
             for c in wc:

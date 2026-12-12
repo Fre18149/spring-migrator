@@ -2229,6 +2229,114 @@ class ManagementGapTest(unittest.TestCase):
         self.assertIn("<artifactId>jaxb2-basics-runtime</artifactId>\n      <version>1.11.1</version>", out)
         self.assertIn("<artifactId>jaxb2-basics</artifactId><version>1.11.1</version>", out)
 
+    def test_boot4_gaps_pin_previous_version_but_never_boot_modules(self):
+        pr = Project({"pom.xml": """<project>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.retry</groupId>
+      <artifactId>spring-retry</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-loader-tools</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"""})
+        pom_path = pr.root / "pom.xml"
+        calls = []
+
+        def fake_effective_pom(root, exe, extra, env, out):
+            calls.append(1)
+            if "<version>2.0.13</version>" in pom_path.read_text():
+                return 0, ""
+            return 1, (f"[ERROR]   The project a:app:1.0 ({pom_path}) has 2 errors\n"
+                       "[ERROR]     'dependencies.dependency.version' for org.springframework.retry:spring-retry:jar is missing. @ line 5, column 17\n"
+                       "[ERROR]     'dependencies.dependency.version' for org.springframework.boot:spring-boot-loader-tools:jar is missing. @ line 9, column 17\n")
+        before = {"deps": {("org.springframework.retry", "spring-retry"): "2.0.13",
+                           ("org.springframework.boot", "spring-boot-loader-tools"): "3.5.16"}, "plugin_deps": {}}
+        orig = sm._effective_pom
+        sm._effective_pom = fake_effective_pom
+        try:
+            changes, todo = sm.fill_management_gaps(pr.root, before, "mvn", [], {}, new_bom="Spring Boot 4.0",
+                                                    old_bom="Spring Boot 3.5", target="Boot 4.0 / Spring Framework 7")
+        finally:
+            sm._effective_pom = orig
+        pom = pr["pom.xml"]
+        self.assertIn("<artifactId>spring-retry</artifactId>\n      <version>2.0.13</version>", pom)
+        self.assertNotIn("3.5.16", pom)  # a Boot 3.5 module in a Boot 4 build would break the app
+        self.assertTrue([x for x in changes if "pinned org.springframework.retry:spring-retry:2.0.13 - Spring Boot 4.0 no longer manages it" in x], changes)
+        self.assertTrue([x for x in todo if "spring-boot-loader-tools does not exist in Spring Boot 4.0" in x], todo)
+        self.assertTrue([x for x in todo if "org.springframework.core.retry" in x], todo)  # successor named
+        self.assertEqual(len([x for x in todo if "spring-boot-loader-tools" in x]), 1, todo)
+        pr.close()
+
+
+class UndertowTest(unittest.TestCase):
+    def test_undertow_to_tomcat_maven(self):
+        pr = Project({
+            "pom.xml": pom("""<dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+      <exclusions>
+        <exclusion>
+          <groupId>org.springframework.boot</groupId>
+          <artifactId>spring-boot-starter-tomcat</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-undertow</artifactId>
+    </dependency>"""),
+            "src/main/resources/application.properties": "server.undertow.threads.worker=64\nserver.undertow.accesslog.dir=/logs\n"
+                                                         "server.undertow.max-http-post-size=10MB\nserver.port=8081\n",
+            "src/main/java/a/WebConfig.java": """
+                package a;
+                import org.springframework.boot.web.embedded.undertow.UndertowServletWebServerFactory;
+                public class WebConfig {
+                    UndertowServletWebServerFactory factory() { return new UndertowServletWebServerFactory(); }
+                }
+                """,
+            "src/main/java/a/App.java": "package a;\npublic class App {}\n"})
+        changes, todo = sm.fix_boot4_undertow(pr.root)
+        p = pr["pom.xml"]
+        self.assertNotIn("undertow", p)
+        self.assertNotIn("spring-boot-starter-tomcat", p)
+        self.assertNotIn("<exclusions>", p)
+        self.assertIn("<artifactId>spring-boot-starter-web</artifactId>", p)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("server.tomcat.threads.max=64", props)
+        self.assertIn("server.tomcat.accesslog.directory=/logs", props)
+        self.assertIn("server.port=8081", props)
+        self.assertNotIn("server.undertow", props)
+        self.assertTrue([x for x in todo if "max-http-post-size=10MB" in x], todo)
+        self.assertTrue([x for x in todo if "WebConfig.java" in x and "UndertowServletWebServerFactory" in x], todo)
+        self.assertFalse([x for x in todo if "App.java" in x], todo)
+        pr.close()
+
+    def test_undertow_to_tomcat_gradle(self):
+        pr = Project({"build.gradle": """plugins { id 'org.springframework.boot' version '3.5.16' }
+dependencies {
+    implementation('org.springframework.boot:spring-boot-starter-web') {
+        exclude module: 'spring-boot-starter-tomcat'
+    }
+    implementation 'org.springframework.boot:spring-boot-starter-undertow'
+}
+"""})
+        changes, todo = sm.fix_boot4_undertow(pr.root)
+        g = pr["build.gradle"]
+        self.assertIn("    implementation('org.springframework.boot:spring-boot-starter-web')\n}", g)
+        self.assertNotIn("undertow", g)
+        self.assertNotIn("tomcat", g)
+        pr.close()
+
+    def test_no_undertow_no_change(self):
+        pr = Project({"pom.xml": pom("<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>"),
+                      "src/main/resources/application.properties": "server.undertow.threads.worker=64\n"})
+        self.assertEqual(sm.fix_boot4_undertow(pr.root), ([], []))
+        pr.close()
+
 
 class EncodingTest(unittest.TestCase):
     def test_latin1_properties_keep_their_encoding(self):
