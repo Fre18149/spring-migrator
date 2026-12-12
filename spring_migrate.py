@@ -44,7 +44,9 @@ CHANGELOG = [
               "booleans stay SMALLINT 1/0 on DB2, Instant/OffsetDateTime/ZonedDateTime stay in the JVM time zone instead of "
               "UTC, Duration stays BIGINT nanoseconds, Byte[]/Character[] attributes keep working - Hibernate's own settings in "
               "hibernate.properties, only for types the entities use and never over a setting of the project; DB2 DDL that "
-              "declares BOOLEAN columns is reported instead"),
+              "declares BOOLEAN columns is reported instead. Security rules written for Spring Security 5 permit FORWARD "
+              "and ERROR dispatches first (Security 6 authorizes them: errors of permitAll endpoints became an empty 401); "
+              "with CookieCsrfTokenRepository the CSRF token handling of Security 5 is configured (JavaScript clients got 403)"),
     ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
               "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
@@ -668,6 +670,12 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         changes += hc
         todo_extra += ht
         changes += fix_xss_block(root)
+        dc2_, dt2_ = fix_security_dispatch_types(root)
+        changes += dc2_
+        todo_extra += dt2_
+        cc2_, ct2_ = fix_security_csrf_cookie(root)
+        changes += cc2_
+        todo_extra += ct2_
         changes += fix_batch5_launcher(root)
         changes += fix_response_error_handler(root)
     changes += fix_hibernate_props(root, db2_platform)
@@ -2853,10 +2861,7 @@ def fix_hibernate5_storage(root: Path) -> tuple[list[str], list[str]]:
     on Hibernate 6 before has its data in the Hibernate 6 format already), only for attribute types the entities use, and
     never over a setting the project makes itself or removed after spring-migrate added it."""
     changes, todo = [], []
-    base = migration_base(root)
-    if not base or not _persistence_module(root):
-        return changes, todo
-    if not git(root, "grep", "-l", "-E", r"javax\.persistence|org\.apache\.openjpa", base, "--", "*.java", "*.kt", check=False).strip():
+    if not _persistence_module(root) or not _base_matches(root, r"javax\.persistence|org\.apache\.openjpa"):
         return changes, todo
     types = _entity_attribute_types(root)
     state = read_state(root)
@@ -7858,6 +7863,125 @@ def fix_xss_block(root: Path) -> list[str]:
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: X-XSS-Protection block()/xssProtectionEnabled() -> headerValue(HeaderValue...)")
     return changes
+
+
+def _base_matches(root: Path, pattern: str, globs=("*.java", "*.kt")) -> bool:
+    """The commit the migration started from has a source file matching the (extended) regex."""
+    base = migration_base(root)
+    return bool(base) and bool(git(root, "grep", "-l", "-E", pattern, base, "--", *globs, check=False).strip())
+
+
+_DISPATCH_PERMIT = ".dispatcherTypeMatchers({t}.FORWARD, {t}.ERROR).permitAll()"
+
+
+def fix_security_dispatch_types(root: Path) -> tuple[list[str], list[str]]:
+    """Spring Security 6 authorizes every dispatch, Security 5 only the request itself: an error of a permitAll endpoint
+    (anonymous 400/404/500) now dispatches to /error under anyRequest().authenticated() and turns into an empty 401, a
+    controller's forward to a JSP view asks for a login (verified on Boot 2.7 / 3.5 / 4.1 over HTTP - MockMvc tests do not
+    see it, they make no error dispatch). Permitting FORWARD and ERROR dispatches first is the Spring Security migration
+    guide's way back: they only reach the error page and views of requests that were authorized already."""
+    changes, todo = [], []
+    if not _base_matches(root, r"WebSecurityConfigurerAdapter|\.authorizeRequests\s*\(|javax\.servlet"):
+        return changes, todo                       # the rules were written for Security 6 already
+    state = read_state(root)
+    done = set(state.get("security_dispatch_permits") or [])
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\.\s*authorize(?:Http)?Requests\s*\(", t) or rel(p, root) in done \
+                or re.search(r"dispatcherTypeMatchers|shouldFilterAllDispatcherTypes|filterSecurityInterceptorOncePerRequest", t):
+            continue
+        imported = add_import(t, "jakarta.servlet.DispatcherType")
+        typ = "DispatcherType" if re.search(r"(?m)^import\s+jakarta\.servlet\.(?:DispatcherType|\*)\s*;", imported) \
+            else "jakarta.servlet.DispatcherType"
+        permit = _DISPATCH_PERMIT.format(t=typ)
+        mask = java_code_mask(t)
+        edits = []
+        for m in re.finditer(r"\.\s*authorize(?:Http)?Requests\s*\(", mask):
+            i = m.end()
+            lm = re.match(r"\s*\)", mask[i:]) or re.match(r"\s*(\w+)\s*->\s*", mask[i:])
+            if lm and lm.lastindex is None:           # authorizeHttpRequests() - the registry chain follows
+                at = i + lm.end()
+            elif lm and mask[i + lm.end()] == "{":    # r -> { r.requestMatchers(...)...; }
+                at = i + lm.end() + 1
+                nl = re.match(r"[ \t]*\n([ \t]*)", mask[at:])
+                edits.append((at, "\n" + nl.group(1) + lm.group(1) + permit + ";" if nl else " " + lm.group(1) + permit + ";"))
+                continue
+            elif lm and re.match(re.escape(lm.group(1)) + r"\b\s*\.", mask[i + lm.end():]):   # r -> r.requestMatchers(...)...
+                at = i + lm.end() + len(lm.group(1))
+            else:
+                todo.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: Spring Security 6 also authorizes error and "
+                            f"forward dispatches - add `{permit.lstrip('.')}` as the first rule, else errors of permitAll "
+                            f"endpoints become 401")
+                continue
+            nxt = re.match(r"[ \t]*\n([ \t]*)\.", mask[at:])
+            edits.append((at, "\n" + nxt.group(1) + permit if nxt else permit))
+        if not edits:
+            continue
+        new = t
+        for at, text in sorted(edits, reverse=True):
+            new = new[:at] + text + new[at:]
+        new = add_import(new, "jakarta.servlet.DispatcherType")
+        write_file(p, new)
+        done.add(rel(p, root))
+        changes.append(f"{rel(p, root)}: FORWARD/ERROR dispatches permitted first ({len(edits)} rule set(s)) - Spring Security 6 "
+                       f"authorizes them, so errors of permitAll endpoints became 401 and forwards to views asked for a login")
+    if done != set(state.get("security_dispatch_permits") or []):
+        write_state(root, security_dispatch_permits=sorted(done))
+    return changes, todo
+
+
+_CSRF_HANDLER_METHOD = """
+    /**
+     * Added by spring-migrate: CSRF handling of Spring Security 5 for the cookie token repository - the token is loaded on
+     * every request (so the XSRF-TOKEN cookie is always there for JavaScript clients) and compared as sent. Spring Security 6
+     * creates the token lazily and expects it masked against BREACH, so clients that send the cookie value back got 403.
+     */
+    private static CsrfTokenRequestAttributeHandler security5CsrfTokenHandler() {
+        CsrfTokenRequestAttributeHandler handler = new CsrfTokenRequestAttributeHandler();
+        handler.setCsrfRequestAttributeName(null);
+        return handler;
+    }
+"""
+
+
+def fix_security_csrf_cookie(root: Path) -> tuple[list[str], list[str]]:
+    """CookieCsrfTokenRepository (JavaScript clients read the XSRF-TOKEN cookie and send it in X-XSRF-TOKEN): Spring
+    Security 6 sets the cookie only once something reads the token and accepts only the masked value - the POST of an SPA
+    gets 403 (verified on Boot 2.7 / 3.5 / 4.1 over HTTP). The migration guide's opt-out restores Security 5: a
+    CsrfTokenRequestAttributeHandler with no request attribute name. Only for rules written for Security 5."""
+    changes, todo = [], []
+    srcs = [p for p in java_sources(root, main_only=True)]
+    if not any("CookieCsrfTokenRepository" in (read(p) or "") for p in srcs) \
+            or not _base_matches(root, r"WebSecurityConfigurerAdapter|\.authorizeRequests\s*\(|javax\.servlet"):
+        return changes, todo
+    for p in srcs:
+        t = read(p) or ""
+        if ".csrfTokenRepository" not in t.replace(" ", "") or "csrfTokenRequestHandler" in t or "ServerHttpSecurity" in t:
+            continue
+        mask = java_code_mask(t)
+        edits = []
+        for m in re.finditer(r"\.\s*csrfTokenRepository\s*\(", mask):
+            depth, j = 1, m.end()
+            while j < len(mask) and depth:
+                depth += {"(": 1, ")": -1}.get(mask[j], 0)
+                j += 1
+            if depth or "HttpSession" in t[m.end():j]:
+                continue
+            line_start = mask.rfind("\n", 0, m.start()) + 1
+            own_line = not mask[line_start:m.start()].strip()
+            edits.append((j, ("\n" + mask[line_start:m.start()] if own_line else "") + ".csrfTokenRequestHandler(security5CsrfTokenHandler())"))
+        if not edits:
+            continue
+        new = t
+        for at, text in sorted(edits, reverse=True):
+            new = new[:at] + text + new[at:]
+        end = java_code_mask(new).rstrip().rfind("}")
+        new = new[:end].rstrip("\n") + "\n" + _CSRF_HANDLER_METHOD + new[end:]
+        new = add_import(new, "org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler")
+        write_file(p, new)
+        changes.append(f"{rel(p, root)}: CSRF token handler of Spring Security 5 for the cookie repository (Security 6 sets the "
+                       f"XSRF-TOKEN cookie lazily and expects a masked token - JavaScript clients got 403)")
+    return changes, todo
 
 
 _HANDLE_ERROR_RX = re.compile(r"(protected|public)(\s+)void\s+handleError\s*\(\s*((?:final\s+)?)ClientHttpResponse\s+(\w+)\s*,"

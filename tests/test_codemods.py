@@ -2382,6 +2382,124 @@ class Hibernate5StorageTest(unittest.TestCase):
         pr.close()
 
 
+class SecurityDispatchTypesTest(unittest.TestCase):
+    BASE = ("package a;\nimport org.springframework.security.config.annotation.web.configuration.WebSecurityConfigurerAdapter;\n"
+            "public class Sec extends WebSecurityConfigurerAdapter {}\n")
+    A = """
+        package a;
+
+        import org.springframework.context.annotation.Bean;
+        import org.springframework.security.config.Customizer;
+        import org.springframework.security.web.SecurityFilterChain;
+
+        public class Sec {
+            @Bean
+            SecurityFilterChain chain(HttpSecurity http) throws Exception {
+                http.csrf(csrf -> csrf.disable())
+                    .authorizeHttpRequests(requests -> requests
+                        .requestMatchers("/public/**").permitAll()
+                        .anyRequest().authenticated())
+                    .httpBasic(Customizer.withDefaults());
+                return http.build();
+            }
+        }
+        """
+    B = """
+        package a;
+
+        public class Other {
+            void one(HttpSecurity http) throws Exception {
+                http.authorizeHttpRequests(authorize -> authorize.anyRequest().authenticated());
+            }
+            void two(HttpSecurity http) throws Exception {
+                http.authorizeHttpRequests(a -> {
+                    a.requestMatchers("/x").permitAll();
+                    a.anyRequest().authenticated();
+                });
+            }
+            void three(HttpSecurity http) throws Exception {
+                http.authorizeHttpRequests()
+                    .requestMatchers("/a").permitAll()
+                    .anyRequest().authenticated();
+            }
+            void four(HttpSecurity http) throws Exception {
+                http.authorizeHttpRequests(this::rules);
+            }
+        }
+        """
+
+    def project(self, base_text):
+        pr = Project({"src/main/java/a/Sec.java": base_text})
+        import subprocess
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=pr.root, capture_output=True)
+        g("init", "-q"); g("add", "-A"); g("commit", "-qm", "base")
+        for name, text in (("Sec", self.A), ("Other", self.B)):     # the migrated code
+            (pr.root / f"src/main/java/a/{name}.java").write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+        return pr
+
+    def test_security5_projects_keep_unchecked_error_and_forward_dispatches(self):
+        pr = self.project(self.BASE)
+        changes, todo = sm.fix_security_dispatch_types(pr.root)
+        permit = ".dispatcherTypeMatchers(DispatcherType.FORWARD, DispatcherType.ERROR).permitAll()"
+        self.assertIn("import jakarta.servlet.DispatcherType;\nimport org.springframework.context.annotation.Bean;", pr["src/main/java/a/Sec.java"])
+        self.assertIn(f".authorizeHttpRequests(requests -> requests\n                {permit}\n"
+                      f"                .requestMatchers(\"/public/**\").permitAll()", pr["src/main/java/a/Sec.java"])
+        other = pr["src/main/java/a/Other.java"]
+        self.assertIn(f"http.authorizeHttpRequests(authorize -> authorize{permit}.anyRequest().authenticated());", other)
+        self.assertIn(f"http.authorizeHttpRequests(a -> {{\n            a{permit};\n            a.requestMatchers(\"/x\")", other)
+        self.assertIn(f"http.authorizeHttpRequests()\n            {permit}\n            .requestMatchers(\"/a\")", other)
+        self.assertIn("http.authorizeHttpRequests(this::rules);", other)
+        self.assertTrue(other.startswith("package a;\n\nimport jakarta.servlet.DispatcherType;\n"), other)
+        self.assertEqual(len(changes), 2, changes)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("src/main/java/a/Other.java:19:", todo[0])                      # this::rules - the original line
+        self.assertEqual(sm.fix_security_dispatch_types(pr.root), ([], []))           # idempotent
+        sec = pr["src/main/java/a/Sec.java"]                                           # removed by hand: stays removed
+        (pr.root / "src/main/java/a/Sec.java").write_text(sec.replace(f"                {permit}\n", ""), encoding="utf-8")
+        self.assertEqual(sm.fix_security_dispatch_types(pr.root)[0], [])
+        pr.close()
+
+    def test_projects_already_on_security6_are_left_alone(self):
+        pr = self.project("package a;\npublic class Sec {}\n")
+        self.assertEqual(sm.fix_security_dispatch_types(pr.root), ([], []))
+        pr.close()
+
+    def test_cookie_csrf_repository_keeps_security5_token_handling(self):
+        pr = self.project(self.BASE)
+        sec = textwrap.dedent("""
+            package a;
+
+            import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+
+            public class Sec {
+                SecurityFilterChain chain(HttpSecurity http) throws Exception {
+                    http.csrf(csrf -> csrf
+                            .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+                            .ignoringRequestMatchers("/hooks/**"))
+                        .httpBasic(Customizer.withDefaults());
+                    return http.build();
+                }
+
+                SecurityFilterChain api(HttpSecurity http) throws Exception {
+                    return http.csrf(c -> c.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())).build();
+                }
+            }
+            """).lstrip("\n")
+        (pr.root / "src/main/java/a/Sec.java").write_text(sec, encoding="utf-8")
+        changes, todo = sm.fix_security_csrf_cookie(pr.root)
+        out = pr["src/main/java/a/Sec.java"]
+        self.assertIn("                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())\n"
+                      "                .csrfTokenRequestHandler(security5CsrfTokenHandler())\n"
+                      "                .ignoringRequestMatchers(\"/hooks/**\"))", out)
+        self.assertIn("c.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse()).csrfTokenRequestHandler(security5CsrfTokenHandler())).build();", out)
+        self.assertIn("import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;", out)
+        self.assertIn("        handler.setCsrfRequestAttributeName(null);\n        return handler;\n    }\n}\n", out)
+        self.assertEqual(out.count("private static CsrfTokenRequestAttributeHandler security5CsrfTokenHandler()"), 1)
+        self.assertEqual((len(changes), todo), (1, []))
+        self.assertEqual(sm.fix_security_csrf_cookie(pr.root), ([], []))      # idempotent
+        pr.close()
+
+
 class UndertowTest(unittest.TestCase):
     def test_undertow_to_tomcat_maven(self):
         pr = Project({

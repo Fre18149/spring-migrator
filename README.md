@@ -164,6 +164,16 @@ After the 3.5 recipes:
   encoding, parameter count, idle timeout); versions Boot 4 no longer manages (e.g. `spring-retry` without the Spring
   Cloud BOM) are pinned to the version Boot 3.5 used and reported with their successor, so Maven can still read the
   build
+* **Spring Security 6 authorizes error and forward dispatches** (Security 5 only checked the request itself): an error
+  of a `permitAll` endpoint (anonymous 400/404/500) turned into an empty 401, and a controller's forward to a JSP view
+  asked for a login. Rules written for Security 5 get `dispatcherTypeMatchers(DispatcherType.FORWARD,
+  DispatcherType.ERROR).permitAll()` as their first rule, the Spring Security migration guide's way back (only the error
+  page and views of already authorized requests are reached that way). MockMvc tests cannot see the difference - they
+  make no error dispatch. A rule set passed as a method reference is reported
+* **CSRF with `CookieCsrfTokenRepository`** (JavaScript clients send the `XSRF-TOKEN` cookie back as `X-XSRF-TOKEN`):
+  Spring Security 6 sets the cookie only once something reads the token and accepts only masked tokens, so the clients'
+  POSTs got 403. The configuration gets Security 5's handling back (`CsrfTokenRequestAttributeHandler` without request
+  attribute name - the migration guide's opt-out) through a generated `security5CsrfTokenHandler()` method
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
 * **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
@@ -581,6 +591,10 @@ against the real Spring Security, Spring Cloud and Resilience4j jars. The settin
 existing rows were checked on Hibernate 6.6 and 7.4 against 5.6 (DB2's column types and Hibernate's UTC binding
 emulated on H2): same raw values in the columns, `ddl-auto=validate` passes, `= true` matches a `SMALLINT` 1; and a
 full `migrate` of a Boot 2.7 project whose test pins the stored values stays green up to 4.1.
+The dispatch rule was checked the same way over real HTTP: Boot 2.7 answers anonymous errors of `permitAll`
+endpoints with 400/404/500, Boot 3.5 and 4.1 with an empty 401 - and with the rule again like 2.7; an SPA-style
+client (GET for the `XSRF-TOKEN` cookie, POST it back) gets 200 on 2.7, no cookie and a rejected POST on 3.5/4.1,
+and 200 again with the generated CSRF handler.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
