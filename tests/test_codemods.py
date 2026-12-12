@@ -213,6 +213,117 @@ class NetflixTest(unittest.TestCase):
         self.assertIn("spring-cloud-dependencies", p)  # BOM added because none was present
         pr.close()
 
+    def test_hystrix_command_subclass_and_request_context(self):
+        pr = Project({
+            "pom.xml": pom("<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-netflix-hystrix</artifactId></dependency>"),
+            "src/main/java/a/GetUser.java": """
+                package a;
+                import com.netflix.hystrix.HystrixCommand;
+                import com.netflix.hystrix.HystrixCommandGroupKey;
+                import com.netflix.hystrix.HystrixCommandKey;
+                import com.netflix.hystrix.HystrixCommandProperties;
+                public class GetUser extends HystrixCommand<String> {
+                    private final String id;
+                    public GetUser(String id) {
+                        super(Setter.withGroupKey(HystrixCommandGroupKey.Factory.asKey("users"))
+                                .andCommandKey(HystrixCommandKey.Factory.asKey("user"))
+                                .andCommandPropertiesDefaults(HystrixCommandProperties.Setter()
+                                        .withCircuitBreakerSleepWindowInMilliseconds(3000)
+                                        .withExecutionTimeoutInMilliseconds(500)));
+                        this.id = id;
+                    }
+                    @Override
+                    protected String run() throws Exception {
+                        return "user " + id;
+                    }
+                    @Override
+                    protected String getFallback() {
+                        return "unknown";
+                    }
+                }
+                """,
+            "src/main/java/a/Svc.java": """
+                package a;
+                import java.util.concurrent.Future;
+                public class Svc {
+                    String one() { return new GetUser("1").execute(); }
+                    Future<String> two() { return new GetUser("2").queue(); }
+                }
+                """,
+            "src/main/java/a/ContextFilter.java": """
+                package a;
+                import com.netflix.hystrix.strategy.concurrency.HystrixRequestContext;
+                import java.io.IOException;
+                import javax.servlet.*;
+                public class ContextFilter implements Filter {
+                    @Override
+                    public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain) throws IOException, ServletException {
+                        HystrixRequestContext context = HystrixRequestContext.initializeContext();
+                        try {
+                            chain.doFilter(req, res);
+                        } finally {
+                            context.shutdown();
+                        }
+                    }
+                }
+                """})
+        changes, todo = sm.cm_hystrix(pr.root)
+        j = pr["src/main/java/a/GetUser.java"]
+        self.assertIn("public class GetUser {", j)
+        self.assertNotIn("com.netflix", j)
+        self.assertNotIn("super(", j)
+        self.assertNotIn("@Override", j)
+        self.assertIn('CircuitBreaker.of("user", CircuitBreakerConfig.custom()', j)
+        self.assertIn(".waitDurationInOpenState(Duration.ofSeconds(3))", j)
+        self.assertIn(".minimumNumberOfCalls(20).failureRateThreshold(50)", j)
+        self.assertIn("return CIRCUIT_BREAKER.executeCallable(this::run);", j)
+        self.assertIn("return getFallback();", j)
+        self.assertIn("public Future<String> queue() {", j)
+        self.assertIn("this.id = id;", j)
+        self.assertTrue([x for x in todo if "withExecutionTimeoutInMilliseconds(500)" in x], todo)
+        f = pr["src/main/java/a/ContextFilter.java"]
+        self.assertNotIn("Hystrix", f)
+        self.assertNotIn("finally", f)
+        self.assertIn("\n        chain.doFilter(req, res);\n    }", f)
+        self.assertFalse([x for x in todo if "still references Hystrix" in x], todo)
+        self.assertIn("spring-cloud-starter-circuitbreaker-resilience4j", pr["pom.xml"])
+        pr.close()
+
+    def test_hystrix_abstract_base_command(self):
+        pr = Project({
+            "pom.xml": pom("<dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-starter-netflix-hystrix</artifactId></dependency>"),
+            "src/main/java/a/BaseCommand.java": """
+                package a;
+                import com.netflix.hystrix.HystrixCommand;
+                import com.netflix.hystrix.HystrixCommandGroupKey;
+                public abstract class BaseCommand<T> extends HystrixCommand<T> {
+                    private static final Setter SETTER = Setter.withGroupKey(HystrixCommandGroupKey.Factory.asKey("base"));
+                    protected BaseCommand() {
+                        super(SETTER);
+                    }
+                }
+                """,
+            "src/main/java/a/Ping.java": """
+                package a;
+                public class Ping extends BaseCommand<String> {
+                    @Override
+                    protected String run() {
+                        return "pong";
+                    }
+                }
+                """})
+        changes, todo = sm.cm_hystrix(pr.root)
+        b = pr["src/main/java/a/BaseCommand.java"]
+        self.assertIn("public abstract class BaseCommand<T> {", b)
+        self.assertNotIn("SETTER", b)
+        self.assertIn("CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()", b)
+        self.assertIn("CIRCUIT_BREAKERS.circuitBreaker(getClass().getSimpleName()).executeCallable(this::run)", b)
+        self.assertIn("protected abstract T run() throws Exception;", b)
+        self.assertIn("throw new UnsupportedOperationException(\"No fallback available.\");", b)
+        self.assertNotIn("queue()", b)
+        self.assertIn("@Override", pr["src/main/java/a/Ping.java"])  # still overrides BaseCommand.run()
+        pr.close()
+
 
 class OAuth2Test(unittest.TestCase):
     RS = """

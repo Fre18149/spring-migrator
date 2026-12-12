@@ -5435,10 +5435,193 @@ def _add_throwable_param(text: str, method: str) -> str:
     return text
 
 
+# HystrixCommand API a converted subclass cannot keep (no Resilience4j counterpart on the command object)
+HYSTRIX_COMMAND_ONLY = r"getExecutionException|getFailedExecutionException|isResponseTimedOut|isCircuitBreakerOpen|isResponseFromFallback|" \
+                       r"isSuccessfulExecution|isFailedExecution|getExecutionEvents|getMetrics|getProperties|getCommandKey|getCommandGroup"
+
+
+# HystrixCommandProperties.Setter() -> CircuitBreakerConfig.Builder; defaults are Hystrix's
+HYSTRIX_SETTER_CB = {
+    "withCircuitBreakerRequestVolumeThreshold": "minimumNumberOfCalls",
+    "withCircuitBreakerErrorThresholdPercentage": "failureRateThreshold",
+    "withCircuitBreakerSleepWindowInMilliseconds": "waitDurationInOpenState",
+    "withMetricsRollingStatisticalWindowInMilliseconds": "slidingWindowSize",
+}
+HYSTRIX_CB_DEFAULTS = {"slidingWindowSize": "10", "minimumNumberOfCalls": "20", "failureRateThreshold": "50",
+                       "waitDurationInOpenState": "Duration.ofSeconds(5)"}
+# Setter() options for what Resilience4j does not have (isolation, request log/cache, metrics buckets): dropped
+HYSTRIX_SETTER_DROPPED = re.compile(r"withExecutionIsolation(?:Strategy|ThreadInterruptOn\w+|SemaphoreMaxConcurrentRequests)|"
+                                    r"withFallbackIsolationSemaphoreMaxConcurrentRequests|withRequest(?:Cache|Log)Enabled|withMetrics\w+")
+HYSTRIX_COMMAND_RX = re.compile(r"\b(class\s+(\w+)(?:\s*<[^>{]*>)?)\s+extends\s+(?:com\.netflix\.hystrix\.)?HystrixCommand\s*<")
+
+
+def _hystrix_cb_value(builder: str, value: str) -> str:
+    lit = value.strip().rstrip("Ll").replace("_", "")
+    if builder == "waitDurationInOpenState":
+        if lit.isdigit():
+            return f"Duration.ofSeconds({int(lit) // 1000})" if int(lit) % 1000 == 0 else f"Duration.ofMillis({int(lit)})"
+        return f"Duration.ofMillis({value.strip()})"
+    if builder == "slidingWindowSize":
+        return str(max(1, int(lit) // 1000)) if lit.isdigit() else f"Math.max(1, {value.strip()} / 1000)"
+    return value.strip()
+
+
+def _hystrix_command_class(t: str, start: int = 0, extended: frozenset = frozenset(), queue_used: bool = True):
+    """class X extends HystrixCommand<T> -> a plain class whose execute() (and queue(), when the project calls it) runs run()
+    through a Resilience4j CircuitBreaker configured like Hystrix: per command key, Hystrix's defaults (20 calls in 10 s,
+    50 % failures, open for 5 s) or the Setter().withCircuitBreaker*() values the command set.
+    Returns (new text or None, note, position to search on from (-1: no command left), todos)."""
+    m = HYSTRIX_COMMAND_RX.search(t, start)
+    if not m:
+        return None, "", -1, []
+    k = m.end() - 1
+    e = balanced(t, k, "<", ">")
+    rtype = t[k + 1:e].strip()
+    cls = m.group(2)
+    body_open = t.index("{", e)
+    body_close = balanced(t, body_open, "{", "}")
+    body = t[body_open + 1:body_close]
+    if re.search(r"\b(?:" + HYSTRIX_COMMAND_ONLY + r")\s*\(", body) or re.search(r"\b(?:observe|toObservable|resumeWithFallback)\s*\(", body):
+        return None, f"{cls} uses HystrixCommand API beyond run()/getFallback()", m.end(), []
+    mask = java_code_mask(t)
+    decl_start = max(mask.rfind(c, 0, m.start()) for c in ";{}") + 1
+    abstract = re.search(r"\babstract\b", mask[decl_start:m.start()]) is not None
+    key, cfg, todos, dropped, edits = None, dict(HYSTRIX_CB_DEFAULTS), [], [], set()
+    for s in re.finditer(r"\bsuper\s*\(", body):
+        se = balanced(body, s.end() - 1)
+        args = body[s.end():se]
+        im = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*", args)
+        field = im and re.search(r"^[ \t]*(?:(?:private|protected|public|static|final)\s+)*(?:HystrixCommand\.)?Setter\s+"
+                                 + im.group(1) + r"\s*=", body, re.M)
+        if field:  # super(SETTER): read the command's Setter field, then drop it
+            fe = _statement_end(java_code_mask(body), field.start(), len(body))
+            args = body[field.end():fe - 1]
+            edits.add((field.start(), fe))
+        elif not re.search(r"Hystrix|Setter", args):
+            return None, f"{cls}: super(...) without Hystrix keys", m.end(), []
+        km = re.search(r"HystrixCommandKey\.Factory\.asKey\s*\(\s*(\"[^\"]+\"|[^)]*)\)", args)
+        if km and km.group(1).startswith('"'):
+            key = km.group(1)[1:-1]
+        elif km:
+            todos.append(f"{cls}: the command key is computed ({km.group(1).strip()}) - the class has one circuit breaker now; "
+                         "key a CircuitBreakerRegistry by it if the keys must stay apart")
+        top = split_top_level(args)
+        if len(top) > 1 and not re.search(r"Hystrix|Setter", top[-1]):
+            todos.append(f"{cls}: the Hystrix execution timeout ({top[-1]} ms) is gone - Resilience4j does not time out synchronous calls")
+        pm = re.search(r"\.andCommandPropertiesDefaults\s*\(", args)
+        if pm:
+            pe = balanced(args, pm.end() - 1)
+            for wm in re.finditer(r"\.(with\w+)\s*\(", args[pm.end():pe]):
+                ws = pm.end() + wm.end() - 1
+                name, value = wm.group(1), args[ws + 1:balanced(args, ws)].strip()
+                if name in HYSTRIX_SETTER_CB:
+                    cfg[HYSTRIX_SETTER_CB[name]] = _hystrix_cb_value(HYSTRIX_SETTER_CB[name], value)
+                elif HYSTRIX_SETTER_DROPPED.fullmatch(name):
+                    dropped.append(name)
+                elif "Timeout" in name:
+                    todos.append(f"{cls}: {name}({value}) is gone - Resilience4j does not time out synchronous calls")
+                else:
+                    todos.append(f"{cls}: Hystrix setting {name}({value}) has no counterpart in the generated circuit breaker")
+        edits.add((s.start(), body.index(";", se) + 1))
+    for a_, b_ in sorted(edits, reverse=True):  # whole lines when the statement is alone on them
+        ls = body.rfind("\n", 0, a_) + 1
+        le = body.find("\n", b_)
+        le = len(body) if le == -1 else le
+        body = body[:ls] + body[le + 1:] if not body[ls:a_].strip() and not body[b_:le].strip() else body[:a_] + body[b_:]
+    decl = r"(?:protected|public)\s+(?:abstract\s+)?(?:final\s+)?[\w<>\[\],.? ]+?\s+{}\s*\(\s*\)"
+    has_fb = re.search(decl.format("getFallback"), body) is not None
+    has_run = re.search(decl.format("run"), body) is not None
+    general = abstract or cls in extended  # subclasses may override run()/getFallback()
+    body = re.sub(r"@Override\s+((?:protected|public)\s+(?:final\s+)?[\w<>\[\], ?.]+\s+(?:run|getFallback|getCacheKey)\s*\(\s*\))", r"\1", body)
+    ind = (re.search(r"\n([ \t]+)\S", body) or [None, "    "])[1]
+    cb_t = "CircuitBreaker" if "circuitbreaker.annotation.CircuitBreaker" not in t else "io.github.resilience4j.circuitbreaker.CircuitBreaker"
+    builder = [f".slidingWindowType(CircuitBreakerConfig.SlidingWindowType.TIME_BASED).slidingWindowSize({cfg['slidingWindowSize']})",
+               f".minimumNumberOfCalls({cfg['minimumNumberOfCalls']}).failureRateThreshold({cfg['failureRateThreshold']})",
+               f".waitDurationInOpenState({cfg['waitDurationInOpenState']}).build());"]
+    custom = cfg != HYSTRIX_CB_DEFAULTS
+    how = "the command's Hystrix settings" if custom else "Hystrix's defaults"
+    if key or not general:
+        key = key or cls
+        gen = [f"/** Hystrix command \"{key}\": one circuit breaker for all instances, {how} (spring-migrate). */",
+               f"private static final {cb_t} CIRCUIT_BREAKER = {cb_t}.of(\"{key}\", CircuitBreakerConfig.custom()"]
+        call = "CIRCUIT_BREAKER.executeCallable(this::run)"
+    else:  # Hystrix keyed commands by class name (getClass().getSimpleName()): one breaker per subclass
+        gen = [f"/** Hystrix commands: one circuit breaker per command class, {how} (spring-migrate). */",
+               "private static final CircuitBreakerRegistry CIRCUIT_BREAKERS = CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()"]
+        call = "CIRCUIT_BREAKERS.circuitBreaker(getClass().getSimpleName()).executeCallable(this::run)"
+    gen += ["        " + x for x in builder] + [""]
+    if general and not has_run and abstract:
+        gen += ["/** Was HystrixCommand.run(). */", f"protected abstract {rtype} run() throws Exception;", ""]
+    if general and not has_fb:
+        gen += ["/** Was HystrixCommand.getFallback(): override it to return a value when run() fails or the circuit is open. */",
+                f"protected {rtype} getFallback() {{",
+                "    throw new UnsupportedOperationException(\"No fallback available.\");", "}", ""]
+    gen += ["/** Was HystrixCommand.execute(): run() through the circuit breaker" +
+            (", getFallback() when it fails or the circuit is open. */" if has_fb or general else ". */"),
+            f"public {rtype} execute() {{", "    try {", f"        return {call};"]
+    if has_fb:
+        gen += ["    } catch (Exception e) {", "        return getFallback();", "    }"]
+    elif general:
+        gen += ["    } catch (Exception e) {", "        try {", "            return getFallback();",
+                "        } catch (UnsupportedOperationException noFallback) {",
+                "            if (e instanceof RuntimeException) {", "                throw (RuntimeException) e;", "            }",
+                "            throw new IllegalStateException(e);", "        }", "    }"]
+    else:
+        gen += ["    } catch (RuntimeException e) {", "        throw e;", "    } catch (Exception e) {",
+                "        throw new IllegalStateException(e);", "    }"]
+    gen += ["}"]
+    if queue_used:
+        gen += ["", "/** Was HystrixCommand.queue(): execute() on a pool of 10 threads, like Hystrix's default thread pool. */",
+                f"public Future<{rtype}> queue() {{", "    return CompletableFuture.supplyAsync(this::execute, QUEUE);", "}", "",
+                "private static final ExecutorService QUEUE = Executors.newFixedThreadPool(10, runnable -> {",
+                f"    Thread thread = new Thread(runnable, \"{key or cls}-queue\");", "    thread.setDaemon(true);",
+                "    return thread;", "});"]
+    body = body.rstrip() + "\n\n" + "\n".join((ind + x) if x else "" for x in gen) + "\n"
+    head = m.group(1) + t[e + 1:body_open].rstrip() + " {"
+    new = t[:m.start()] + head + body + t[body_close:]
+    imps = ["io.github.resilience4j.circuitbreaker.CircuitBreakerConfig", "java.time.Duration"]
+    imps += ["io.github.resilience4j.circuitbreaker.CircuitBreaker"] if "CIRCUIT_BREAKER =" in body and cb_t == "CircuitBreaker" else []
+    imps += ["io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry"] if "CIRCUIT_BREAKERS =" in body else []
+    imps += ["java.util.concurrent.CompletableFuture", "java.util.concurrent.ExecutorService", "java.util.concurrent.Executors",
+             "java.util.concurrent.Future"] if queue_used else []
+    for imp in imps:
+        new = add_import(new, imp)
+    if dropped:
+        todos.append(f"{cls}: dropped Hystrix settings without counterpart ({', '.join(sorted(set(dropped)))}) - "
+                     "Resilience4j runs the call on the caller's thread")
+    # search on after the converted class (everything behind it is unchanged)
+    return new, f"{cls} -> Resilience4j circuit breaker \"{key or cls + ' (per class)'}\" ({how})", len(new) - (len(t) - body_close), todos
+
+
+def _drop_hystrix_request_context(t: str) -> str:
+    """HystrixRequestContext only served Hystrix request caching/collapsing: drop its set-up and shutdown."""
+    m = re.search(r"(?:final\s+)?HystrixRequestContext\s+(\w+)\s*=\s*HystrixRequestContext\.initializeContext\s*\(\s*\)\s*;[ \t]*\n?", t)
+    if not m:
+        return re.sub(r"[ \t]*HystrixRequestContext\.initializeContext\s*\(\s*\)\s*;[ \t]*\n?", "", t)
+    var = m.group(1)
+    t = t[:m.start()] + t[m.end():]
+    t = re.sub(r"[ \t]*(?:if\s*\(\s*" + var + r"\s*!=\s*null\s*\)\s*)?" + var + r"\s*\.\s*shutdown\s*\(\s*\)\s*;[ \t]*\n?", "", t)
+    # try { X } finally { } -> X
+    for fm in reversed(list(re.finditer(r"\btry\s*\{", t))):
+        te = balanced(t, fm.end() - 1, "{", "}")
+        rest = re.match(r"\s*finally\s*\{\s*\}", t[te + 1:])
+        if rest:
+            inner = t[fm.end():te]
+            lines = inner.strip("\n").split("\n")
+            dedent = [ln[4:] if ln.startswith("    ") else ln for ln in lines]
+            line_start = t.rfind("\n", 0, fm.start()) + 1
+            t = t[:line_start] + "\n".join(dedent).rstrip() + t[te + 1 + rest.end():]
+    return re.sub(r"(\bcatch\s*\([^)]*\)\s*\{[^{}]*\})\s*finally\s*\{\s*\}", r"\1", t)  # try { } catch { } finally { }
+
+
 def cm_hystrix(root: Path) -> tuple[list[str], list[str]]:
     changes, todo, props, mods = [], [], [], set()
-    for p in java_sources(root):
-        t = read(p) or ""
+    sources = {p: read(p) or "" for p in java_sources(root)}
+    commands = {m.group(2) for t in sources.values() if "HystrixCommand" in t for m in HYSTRIX_COMMAND_RX.finditer(t)}
+    extended = frozenset(c for c in commands if any(re.search(r"\bextends\s+(?:[\w.]+\.)?" + c + r"\b", t) for t in sources.values()))
+    queue_used = bool(commands) and any(re.search(r"\.queue\s*\(\s*\)", t) for t in sources.values())
+    converted = set()
+    for p, t in sources.items():
         if "Hystrix" not in t and "EnableCircuitBreaker" not in t:
             continue
         new = t
@@ -5469,13 +5652,42 @@ def cm_hystrix(root: Path) -> tuple[list[str], list[str]]:
             if fb:
                 new = _add_throwable_param(new, fb)
             new = add_import(new, "io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker")
+        pos, manual = 0, False
+        while pos >= 0:
+            cmd, note, pos, cmd_todo = _hystrix_command_class(new, pos, extended, queue_used)
+            if cmd:
+                new = cmd
+                converted.add(note.split()[0])
+                changes.append(f"{rel(p, root)}: HystrixCommand subclass {note}")
+                todo += [f"{rel(p, root)}: {x}" for x in cmd_todo]
+                km = re.search(r'circuit breaker "([^" ]+)"', note)
+                if km and any(ConfigFile(f).keys_matching(r"hystrix\.command\." + re.escape(km.group(1)) + r"\.") for f in config_files(root)):
+                    todo.append(f"{rel(p, root)}: hystrix.command.{km.group(1)}.* is configured - the circuit breaker of that command "
+                                "is built in code now: put the values into its CircuitBreakerConfig")
+            elif note:
+                manual = True
+                todo.append(f"{rel(p, root)}: {note} - rewrite it with CircuitBreakerFactory/CircuitBreaker by hand")
+        if "HystrixRequestContext" in new and not re.search(r"HystrixRequestCache|@CacheResult|HystrixCollapser|@HystrixCollapser", new):
+            new = _drop_hystrix_request_context(new)
+        # javanica request caching: Resilience4j has none - every call goes to the method (same results, more calls)
+        for ann in ("CacheResult", "CacheRemove", "CacheKey"):
+            new, n = remove_annotation(new, ann)
+            if n:
+                changes.append(f"{rel(p, root)}: @{ann} removed (Hystrix request cache; no Resilience4j counterpart)")
         new = remove_import(new, r"com\.netflix\.hystrix\.[\w.]+|org\.springframework\.cloud\.netflix\.hystrix\.[\w.]+|"
                                  r"org\.springframework\.cloud\.client\.circuitbreaker\.EnableCircuitBreaker")
         if write_if_changed(p, t, new):
             mods.add(module_of(p, root))
             changes.append(f"{rel(p, root)}: Hystrix -> Resilience4j (@CircuitBreaker, fallback signature)")
-        if re.search(r"\bHystrix\w*\b", re.sub(r"^\s*import.*$", "", new, flags=re.M)):
-            todo.append(f"{rel(p, root)}: still references Hystrix API (HystrixRequestContext, HystrixCommand subclasses...) - rewrite with CircuitBreakerFactory")
+        code = re.sub(r"^\s*import\s.*$", "", java_code_mask(new), flags=re.M)
+        if re.search(r"\bHystrix\w*\b", code) and not manual:
+            todo.append(f"{rel(p, root)}: still references Hystrix API ({', '.join(sorted(set(re.findall(r'Hystrix\w*', code))))}) - "
+                        f"rewrite with CircuitBreakerFactory")
+    if converted:  # callers of converted commands: observe()/toObservable() (RxJava) have no counterpart
+        names = "|".join(map(re.escape, sorted(converted)))
+        for p, t in sources.items():
+            if re.search(r"\b(?:" + names + r")\b", t) and re.search(r"\.(?:observe|toObservable)\s*\(\s*\)", t):
+                todo.append(f"{rel(p, root)}: calls observe()/toObservable() on a converted Hystrix command - use execute() or queue()")
     # configuration files: hystrix.command.<key>.<prop>
     for f in config_files(root):
         c = ConfigFile(f)
