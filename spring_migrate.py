@@ -35,11 +35,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.1", "The existing rows keep their format on Hibernate 6/7 (when the migration started on javax.persistence): "
+              "booleans stay SMALLINT 1/0 on DB2, Instant/OffsetDateTime/ZonedDateTime stay in the JVM time zone instead of "
+              "UTC - Hibernate's own settings in hibernate.properties, only for types the entities use and never over a "
+              "setting of the project; DB2 DDL that declares BOOLEAN columns is reported instead"),
     ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
               "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
@@ -635,6 +639,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
+        sc2_, st2_ = fix_hibernate5_storage(root)
+        changes += sc2_
+        todo_extra += st2_
         nc_, nt_ = fix_native_scalar_queries(root, hibernate5=False)
         changes += nc_
         todo_extra += nt_
@@ -2751,6 +2758,140 @@ def fix_hibernate_legacy_settings(root: Path) -> tuple[list[str], list[str]]:
                             and re.match(r"\s*[\w.\-]+\s*=", lines[i + 1]) and not s.lstrip().startswith("#"):
                         todo.append(f"BLOCKING: {rel(f, root)}:{i + 1}: `{s.strip()}` misses the `|` before the line break - the next "
                                     f"entry is glued onto its value ({lines[i + 1].strip()[:60]})")
+    return changes, todo
+
+
+# Hibernate 6/7 write three kinds of attributes differently from Hibernate 5 and OpenJPA, so the existing schema and its rows
+# no longer match. Hibernate's own settings restore the old mapping (verified on Hibernate 6.6 and 7.4 against 5.6: same raw
+# values, ddl-auto=validate passes against SMALLINT/TIMESTAMP columns, HQL `= true` matches the SMALLINT 1).
+#   key, value, attribute types it is for, why (comment in hibernate.properties)
+_HIBERNATE5_STORAGE = (
+    ("hibernate.type.preferred_boolean_jdbc_type", "SMALLINT", ("boolean", "Boolean"),
+     "booleans stay SMALLINT 1/0 on DB2, as Hibernate 5 and OpenJPA created and wrote them - Hibernate 6+ maps them to\n"
+     "# BOOLEAN on DB2 11+ (schema validation fails, queries compare the SMALLINT columns with true/false)"),
+    ("hibernate.type.preferred_instant_jdbc_type", "TIMESTAMP", ("Instant",),
+     "Instant is written as a TIMESTAMP in the JVM time zone (hibernate.jdbc.time_zone if set), as Hibernate 5 did -\n"
+     "# Hibernate 6+ writes the UTC time, which shifts new rows against existing ones by the zone offset"),
+    ("hibernate.timezone.default_storage", "NORMALIZE", ("OffsetDateTime", "ZonedDateTime", "OffsetTime"),
+     "OffsetDateTime/ZonedDateTime are normalized to the JVM time zone (hibernate.jdbc.time_zone if set), as Hibernate 5\n"
+     "# did - Hibernate 6.2+ normalizes them to UTC, or expects TIMESTAMP WITH TIME ZONE columns where the database has them"),
+)
+_DB2_HINT_RX = re.compile(r"jdbc:db2:|\bDB2\w*Dialect\b|\bcom\.ibm\.db2\b|\bdb2jcc\w*|<artifactId>\s*jcc\s*</artifactId>|"
+                          r"\bDB2Dictionary\b|\bMODE=DB2\b|\bDb2Container\b|\bspring\.jpa\.database\s*[=:]\s*[\"']?db2\b", re.I)
+# a field of an entity class: annotations, modifiers, type, name (static/transient fields do not match)
+_ENTITY_FIELD_RX = re.compile(r"(?m)^[ \t]*((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s+)*)(?:(?:private|protected|public|final)\s+)*"
+                              r"([\w.]+)(?:\s*<[^;=(){}]*>)?\s+\w+\s*(?:=[^;]*)?;")
+
+
+def _entity_attribute_types(root: Path) -> set[str]:
+    """Simple type names of the persistent fields of @Entity/@MappedSuperclass/@Embeddable classes."""
+    out = set()
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass|Embeddable)\b", t):
+            continue
+        mask = java_code_mask(t)
+        for m in _ENTITY_FIELD_RX.finditer(mask):
+            if mask.count("{", 0, m.start()) - mask.count("}", 0, m.start()) == 1 and "Transient" not in m.group(1):
+                out.add(m.group(2).rsplit(".", 1)[-1])
+    return out
+
+
+def _uses_db2(root: Path) -> bool:
+    for p in walk(root):
+        if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".gradle", ".kts", ".java", ".env", ".conf", ".toml") \
+                and _DB2_HINT_RX.search(read(p) or ""):
+            return True
+    dd = original_openjpa_settings(root).get("openjpa.jdbc.DBDictionary", "")
+    return bool(re.match(r"\s*db2\b", dd, re.I) or "DB2Dictionary" in dd)
+
+
+def _boolean_ddl(root: Path) -> tuple[list[str], list[str]]:
+    """(main, test) DDL files that declare BOOLEAN columns: SQL scripts and Liquibase changelogs."""
+    main, test = [], []
+    for p in walk(root):
+        if p.suffix == ".sql":
+            t = re.sub(r"--[^\n]*|/\*.*?\*/", "", read(p) or "", flags=re.S)
+            hit = re.search(r"\bBOOLEAN\b", t, re.I)
+        elif p.suffix in (".xml", ".yaml", ".yml", ".json"):
+            t = read(p) or ""
+            hit = "databaseChangeLog" in t and re.search(r"""\btype["']?\s*[=:]\s*["']?boolean\b""", t, re.I)
+        else:
+            continue
+        if hit:
+            (test if "/src/test/" in p.as_posix() else main).append(rel(p, root))
+    return main, test
+
+
+def _hibernate_properties_file(root: Path) -> Path:
+    """src/main/resources/hibernate.properties of the persistence module (where the generated OpenJPA classes live), or
+    the project's only existing one - two of them on one classpath would hide each other."""
+    existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
+    found = _persistence_module(root)
+    mod = module_of(existing[0], root) if existing else (found[0] if found else root)
+    hp = mod / "src/main/resources/hibernate.properties"
+    if not hp.exists():
+        others = [p for p in walk(root) if p.name == "hibernate.properties" and p.parent.as_posix().endswith("/src/main/resources")]
+        if len(others) == 1:
+            return others[0]
+    return hp
+
+
+def fix_hibernate5_storage(root: Path) -> tuple[list[str], list[str]]:
+    """Keep how Hibernate 5 / OpenJPA stored booleans (DB2) and Instant/OffsetDateTime/ZonedDateTime: the rows already in
+    the database were written that way. Only when the migration started on JPA 2 (javax.persistence - a project that ran
+    on Hibernate 6 before has its data in the Hibernate 6 format already), only for attribute types the entities use, and
+    never over a setting the project makes itself or removed after spring-migrate added it."""
+    changes, todo = [], []
+    base = migration_base(root)
+    if not base or not _persistence_module(root):
+        return changes, todo
+    if not git(root, "grep", "-l", "-E", r"javax\.persistence|org\.apache\.openjpa", base, "--", "*.java", "*.kt", check=False).strip():
+        return changes, todo
+    types = _entity_attribute_types(root)
+    state = read_state(root)
+    done = set(state.get("hibernate5_storage") or [])
+    texts = [read(p) or "" for p in walk(root) if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java", ".kt", ".groovy")
+             and "/src/test/" not in p.as_posix()]
+    hp = _hibernate_properties_file(root)
+    hpt = read(hp) or "" if hp.exists() else ""
+    add, written = [], []
+    for key, value, for_types, why in _HIBERNATE5_STORAGE:
+        used = sorted(set(for_types) & types)
+        leaf = key.split(".", 2)[-1] if key.startswith("hibernate.type.") else "default_storage"
+        if not used or key in done or any(re.search(r"(?<![a-z])" + leaf.replace("_", "[._]") + r"(?![a-z])", t, re.I) for t in texts):
+            continue
+        if key.endswith("boolean_jdbc_type"):
+            if not _uses_db2(root):
+                continue                           # BOOLEAN columns on other databases are the same in Hibernate 5 and 6/7
+            ddl_main, ddl_test = _boolean_ddl(root)
+            if ddl_main:
+                todo.append(f"{', '.join(ddl_main[:3])} declare(s) BOOLEAN columns: Hibernate 6/7 map boolean attributes to BOOLEAN "
+                            f"on DB2 11+, while tables created by Hibernate 5/OpenJPA use SMALLINT 1/0 - set {key}=SMALLINT in "
+                            f"{rel(hp, root)} if the entities' tables use SMALLINT, else map the SMALLINT ones with "
+                            f"@JdbcTypeCode(SqlTypes.SMALLINT)")
+                continue
+            if ddl_test:
+                todo.append(f"{', '.join(ddl_test[:3])} declare(s) BOOLEAN columns for the tests: booleans are SMALLINT now (like the "
+                            f"DB2 tables, {key}=SMALLINT) - use SMALLINT there if the tests validate the schema")
+        add.append(f"# spring-migrate: {why}\n{key}={value}\n")
+        written.append(key)
+        changes.append(f"{rel(hp, root)}: {key}={value} (keeps the Hibernate 5 storage of {'/'.join(used)} attributes for the "
+                       f"existing rows)")
+    if not add:
+        return changes, todo
+    hp.parent.mkdir(parents=True, exist_ok=True)
+    write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "") + "".join(add))
+    for tp in (p for p in walk(root) if p.name == "hibernate.properties" and p.parent.as_posix().endswith("/src/test/resources")):
+        tt = read(tp) or ""                         # hides the main one in the tests: same settings there
+        extra = [a for a, k in zip(add, written) if not re.search(rf"(?m)^\s*{re.escape(k)}\s*[=:]", tt)]
+        if extra:
+            write_file(tp, (tt.rstrip("\n") + "\n\n" if tt.strip() else "") + "".join(extra))
+            changes.append(f"{rel(tp, root)}: same settings for the tests (it hides {rel(hp, root)} on the test classpath)")
+    if not (state.get("boot_line") or "2").startswith("2"):
+        todo.append(f"this branch ran on Hibernate 6/7 before {rel(hp, root)} got {', '.join(written)}: rows it wrote into test "
+                    f"databases in the meantime are stored the Hibernate 6 way - recreate or fix them")
+    write_state(root, hibernate5_storage=sorted(done | set(written)))
     return changes, todo
 
 
@@ -11166,7 +11307,7 @@ RECIPE_PROPS_4_1 = "org.openrewrite.java.spring.boot4.SpringBootProperties_4_1"
 def plan_stages(target: str, java: int, junit4: bool, spring_v: str, extra_recipes: list[str], openjpa: bool = False) -> list[Stage]:
     sp, mj, tf = f"{R_SPRING}:{spring_v}", f"{R_MIGRATE}:RELEASE", f"{R_TESTING}:RELEASE"
     arts = [sp] + ([tf] if junit4 else [])
-    stages = [Stage("1-boot-2.7-latest", "Spring Boot 2.7.13 -> latest 2.7.x (safe checkpoint)", [RECIPE_2_7], [sp])]
+    stages = [Stage("1-boot-2.7-latest", "Spring Boot 2.7 -> latest 2.7.x (safe checkpoint)", [RECIPE_2_7], [sp])]
     if openjpa:
         stages.append(Stage(OPENJPA_STAGE, "OpenJPA -> Hibernate (on Boot 2.7 / Hibernate 5.6, before the Spring 6 jump)", [], []))
     r3 = [RECIPE_3_5, RECIPE_JAVA[java]] + ([RECIPE_JUNIT5] if junit4 else [])

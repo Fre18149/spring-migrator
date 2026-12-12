@@ -2309,6 +2309,74 @@ class GeneratedIdMergeTest(unittest.TestCase):
         pr.close()
 
 
+class Hibernate5StorageTest(unittest.TestCase):
+    ENTITY = ("package a;\nimport javax.persistence.*;\nimport java.time.*;\n@Entity\npublic class Ev {\n"
+              "    private static final Boolean DEFAULT = true;\n    @Id private Long id;\n    @Column(nullable = false)\n"
+              "    private boolean active;\n    private Instant createdAt;\n    OffsetDateTime seenAt;\n"
+              "    @Transient private ZonedDateTime cached;\n}\n")
+
+    def project(self, files, migrate=True):
+        pr = Project(files)
+        import subprocess
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=pr.root, capture_output=True)
+        g("init", "-q"); g("add", "-A"); g("commit", "-qm", "base")
+        if migrate:                                   # the working tree is on Boot 3 now, the base commit on javax
+            for p in pr.root.rglob("*.java"):
+                p.write_text(p.read_text(encoding="utf-8").replace("javax.persistence", "jakarta.persistence"), encoding="utf-8")
+        return pr
+
+    def test_db2_project_keeps_hibernate5_storage(self):
+        pr = self.project({"pom.xml": pom("<dependency><groupId>com.ibm.db2</groupId><artifactId>jcc</artifactId></dependency>"),
+                           "src/main/java/a/Ev.java": self.ENTITY,
+                           "src/main/resources/application.properties": "spring.datasource.url=jdbc:db2://db:50000/APP\n",
+                           "src/test/resources/hibernate.properties": "hibernate.show_sql=true\n",
+                           "src/test/resources/schema.sql": "create table ev (id bigint, active boolean not null); -- H2\n"})
+        changes, todo = sm.fix_hibernate5_storage(pr.root)
+        hp = pr["src/main/resources/hibernate.properties"]
+        self.assertIn("\nhibernate.type.preferred_boolean_jdbc_type=SMALLINT\n", hp)
+        self.assertIn("\nhibernate.type.preferred_instant_jdbc_type=TIMESTAMP\n", hp)
+        self.assertIn("\nhibernate.timezone.default_storage=NORMALIZE\n", hp)
+        self.assertTrue(hp.startswith("# spring-migrate: booleans stay SMALLINT"), hp)
+        self.assertIn("hibernate.type.preferred_instant_jdbc_type=TIMESTAMP", pr["src/test/resources/hibernate.properties"])
+        self.assertEqual(len(changes), 4, changes)
+        self.assertEqual(len(todo), 1, todo)          # the BOOLEAN column of the test schema
+        self.assertIn("src/test/resources/schema.sql", todo[0])
+        self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))       # idempotent
+        # removed by hand after spring-migrate added it: stays removed
+        (pr.root / "src/main/resources/hibernate.properties").write_text(hp.replace("hibernate.timezone.default_storage=NORMALIZE\n", ""))
+        self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))
+        pr.close()
+
+    def test_only_what_the_project_needs(self):
+        pr = self.project({"pom.xml": pom("<dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId></dependency>"),
+                           "src/main/java/a/Ev.java": self.ENTITY,
+                           "src/main/resources/application.yml": "spring:\n  jpa:\n    properties:\n      hibernate:\n"
+                                                                 "        timezone:\n          default_storage: NORMALIZE_UTC\n"})
+        changes, todo = sm.fix_hibernate5_storage(pr.root)
+        hp = pr["src/main/resources/hibernate.properties"]
+        self.assertIn("hibernate.type.preferred_instant_jdbc_type=TIMESTAMP", hp)
+        self.assertNotIn("preferred_boolean_jdbc_type", hp)                  # not DB2: booleans are the same in 5 and 6
+        self.assertNotIn("default_storage", hp)                              # the project configures it itself
+        self.assertEqual((len(changes), todo), (1, []), changes)
+        pr.close()
+
+    def test_db2_boolean_ddl_and_projects_already_on_jakarta(self):
+        files = {"pom.xml": pom(), "src/main/java/a/Ev.java": self.ENTITY.replace("    private Instant createdAt;\n    OffsetDateTime seenAt;\n", ""),
+                 "src/main/resources/application.properties": "spring.jpa.database-platform=org.hibernate.dialect.DB2Dialect\n",
+                 "src/main/resources/db/migration/V2__flag.sql": "alter table ev add column archived boolean default false;\n"}
+        pr = self.project(files)
+        changes, todo = sm.fix_hibernate5_storage(pr.root)
+        self.assertEqual(changes, [])
+        self.assertTrue(todo and "V2__flag.sql" in todo[0] and "@JdbcTypeCode(SqlTypes.SMALLINT)" in todo[0], todo)
+        self.assertFalse(pr.exists("src/main/resources/hibernate.properties"))
+        pr.close()
+        files["src/main/java/a/Ev.java"] = self.ENTITY.replace("javax.persistence", "jakarta.persistence")
+        del files["src/main/resources/db/migration/V2__flag.sql"]
+        pr = self.project(files, migrate=False)       # ran on Hibernate 6 before: its data is stored the Hibernate 6 way
+        self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))
+        pr.close()
+
+
 class UndertowTest(unittest.TestCase):
     def test_undertow_to_tomcat_maven(self):
         pr = Project({

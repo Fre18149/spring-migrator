@@ -94,7 +94,7 @@ review the plan, edit `dependency-plan.json` and pass it with the *dependency-pl
 |---|---|
 | preflight | JDK check, clean-tree check, scan. Stops only on findings that are still manual *and* blockers (`--force` to continue) |
 | baseline | build + tests on the original code, so old failures are not blamed on the migration (`--skip-baseline`) |
-| 1 | 2.7.13 -> latest 2.7.x (safe checkpoint) |
+| 1 | 2.7.x -> latest 2.7.x (safe checkpoint) |
 | 1b | **OpenJPA -> Hibernate** on Boot 2.7 / Hibernate 5.6 (only when OpenJPA is detected) |
 | 2 | legacy-library codemods, then Boot 3.5: Spring 6, Jakarta EE 10, Security 6, Hibernate 6, Java 17/21, JUnit 4->5 |
 | 3 | Boot 4.0: Spring 7, modular starters, Security 7 |
@@ -166,6 +166,14 @@ After the 3.5 recipes:
   build
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
+* **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
+  wrote the data): Hibernate 6/7 map booleans to `BOOLEAN` on DB2 11+ (the existing columns are `SMALLINT` 1/0, so
+  `ddl-auto=validate` fails and queries compare them with `true`/`false`), write `Instant` as UTC and normalize
+  `OffsetDateTime`/`ZonedDateTime` to UTC (Hibernate 5 used the JVM time zone - new rows would be shifted against the
+  existing ones by the zone offset). Hibernate's own settings for the old mapping go into `hibernate.properties`:
+  `hibernate.type.preferred_boolean_jdbc_type=SMALLINT` (DB2 only; when your DDL declares `BOOLEAN` columns it is
+  reported instead), `hibernate.type.preferred_instant_jdbc_type=TIMESTAMP`, `hibernate.timezone.default_storage=NORMALIZE`
+  - each only for attribute types your entities use, never over a setting of your own, and not again after you removed it
 * springdoc kept consistent: OpenRewrite moves springdoc code to 2.x packages already in the Boot 2.7 stage and only
   upgrades springdoc dependencies that carry their own version. The tool keeps code and dependency on the same line
   after every stage (1.x on Boot 2.7, 2.x on 3.5, 3.x on 4.x): artifact renames (`springdoc-openapi-ui` ->
@@ -536,6 +544,8 @@ with file:line, the report repeats them, and a leftover reference fails the stag
 * Hibernate 6.6: code that creates an entity with a generated id, sets the id and saves/merges it (reported with
   file:line) - `merge()` now throws `OptimisticLockException` when no row has that id, where 5.6 inserted a new row; only
   the code knows whether it meant an update or an insert
+* DB2 with `BOOLEAN` columns in your DDL scripts (reported): which tables still use `SMALLINT` is only known to the
+  database - set `preferred_boolean_jdbc_type=SMALLINT` or map those attributes with `@JdbcTypeCode(SqlTypes.SMALLINT)`
 * behaviour only tests can show: ID sequences and schema mapping against your real database; lazy loading; references
   to rows that do not exist (no foreign keys); the end-of-report checklist
 
