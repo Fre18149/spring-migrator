@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import spring_migrate as sm  # noqa: E402
 
 sm.OFFLINE = True
+sm.STRICT_FIXERS = True       # a fix's exception fails the test instead of becoming a TODO in the report
 
 
 class Project:
@@ -4371,8 +4372,8 @@ class HangGuardTest(unittest.TestCase):
 
     def test_silent_build_is_stopped_with_its_children(self):
         import os
-        old = sm.IDLE_TIMEOUT
-        sm.IDLE_TIMEOUT = 3
+        old = sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW
+        sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW = 3, 1
         log = Path(tempfile.mkdtemp()) / "x.log"
         try:
             # a parent that prints once and waits on a child that hangs: both must be gone afterwards
@@ -4381,10 +4382,11 @@ class HangGuardTest(unittest.TestCase):
                                             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); "
                                             "print('child', c.pid, flush=True); c.wait()"], Path("."), log, dict(os.environ))
         finally:
-            sm.IDLE_TIMEOUT = old
+            sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW = old
         self.assertEqual(sm.TIMEOUT_EXIT, code)
         text = log.read_text()
         self.assertIn("STOPPED: no output", text)
+        self.assertIn("no CPU use", text)
         self.assertIn("STOPPED", out)
         child = int(re.search(r"child (\d+)", text).group(1))
         if os.name != "nt":
@@ -4402,6 +4404,27 @@ class HangGuardTest(unittest.TestCase):
                 time.sleep(0.1)
             else:
                 self.fail("the hanging child process of the build is still running")
+
+    def test_silent_but_computing_build_gets_more_time(self):
+        """OpenRewrite prints nothing while it applies the recipes: CPU use is not a hang - up to IDLE_BUSY_FACTOR x idle."""
+        import os
+        old = sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW, sm.IDLE_BUSY_FACTOR
+        log = Path(tempfile.mkdtemp()) / "x.log"
+        try:
+            sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW, sm.IDLE_BUSY_FACTOR = 1, 1, 10
+            code, out = self.quiet(sm.run, [sys.executable, "-c", "import time\nt = time.time()\n"
+                                            "while time.time() - t < 5: pass\nprint('done', flush=True)"],
+                                   Path("."), log, dict(os.environ))
+            self.assertEqual(0, code, log.read_text())
+            self.assertIn("keeps computing", out)
+            sm.IDLE_BUSY_FACTOR = 3                     # silent and busy beyond 3 x idle: an endless loop
+            code, out = self.quiet(sm.run, [sys.executable, "-c", "while True: pass"], Path("."), log, dict(os.environ))
+            self.assertEqual(sm.TIMEOUT_EXIT, code)
+            self.assertIn("although it kept computing", log.read_text())
+        finally:
+            sm.IDLE_TIMEOUT, sm.IDLE_CPU_WINDOW, sm.IDLE_BUSY_FACTOR = old
+        self.assertGreater(sm._ps_seconds("1-02:03:04.5"), 93784)
+        self.assertEqual(65.25, sm._ps_seconds("1:05.25"))
 
     def test_finished_build_returns_its_exit_code(self):
         import os
@@ -4551,3 +4574,101 @@ class HangGuardTest(unittest.TestCase):
         with log.open("a") as fh:
             fh.write("com.ibm.db2.jcc.am.DisconnectNonTransientConnectionException: ERRORCODE=-4499\n")
         self.assertEqual(4, sm._count_env_problems(log, off, hits, first)[1])     # only the new part is read
+
+    def test_statement_scanner_on_truncated_code(self):
+        """Fuzzing found KeyError/IndexError in _match_close for code cut off after try/do/catch/switch."""
+        src = textwrap.dedent("""\
+            void m() {
+                try (var r = open()) { a(); } catch (IOException e) { b(); } finally { c(); }
+                do { x++; } while (x < 3);
+                switch (k) { case 1: y(); break; default: z(); }
+                if (a) b(); else { c(); }
+                synchronized (this) { d(); }
+            }""")
+        for cut in range(len(src) + 1):
+            for text in (src[:cut], src[:cut] + "E", src[:cut] + "}" + src[cut:]):
+                mask = sm.java_code_mask(text)
+                for i in range(len(mask) + 2):
+                    self.assertGreaterEqual(sm._match_close(mask, i), i if i < len(mask) else 0)
+                sm._block_statements(mask, 0, len(mask))
+                sm._compound_parts(mask, 0, len(mask))
+                b = mask.find("{")
+                if b >= 0:
+                    sm._block_statements(mask, b + 1, sm._match_close(mask, b))
+        self.assertEqual(4, sm._match_close("(a())", 0))
+        self.assertEqual(3, sm._match_close("x (y", 2))                   # never closed: the last index
+        self.assertEqual(0, sm._match_close("x", 0))                      # no bracket: i itself
+
+    def test_a_failing_fix_is_reported_not_fatal(self):
+        pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
+        log_dir = Path(tempfile.mkdtemp())
+
+        def fix_boom(root: Path) -> "tuple[list[str], list[str]]":
+            for p in sm.java_sources(root):
+                raise KeyError("x")
+            return [], []
+        fix_boom.__annotations__["return"] = "tuple[list[str], list[str]]"
+        guarded = sm._isolated(fix_boom, True)
+        old_dir, sm.STRICT_FIXERS, sm._STALL["dir"] = sm._STALL["dir"], False, log_dir
+        n = len(sm.FIXER_ERRORS)
+        try:
+            (changes, todo), out = self.quiet(guarded, pr.root)
+        finally:
+            sm.STRICT_FIXERS, sm._STALL["dir"] = True, old_dir
+        self.assertEqual([], changes)
+        self.assertEqual(1, len(todo))
+        self.assertIn("fix_boom stopped at src/main/java/a/A.java (KeyError: 'x' in fix_boom:", todo[0])
+        self.assertIn("[warn] internal error", out)
+        self.assertEqual(todo, sm.FIXER_ERRORS[n:])
+        self.assertIn("KeyError", (log_dir / "fixer-errors.log").read_text())
+        del sm.FIXER_ERRORS[n:]
+        with self.assertRaises(KeyError):                                 # STRICT_FIXERS: the exception itself
+            guarded(pr.root)
+        wrapped = [n for n, f in vars(sm).items() if n.startswith(sm._FIXER_PREFIXES) and hasattr(f, "__wrapped__")]
+        self.assertGreater(len(wrapped), 80)
+        self.assertIn("fix_early_persists", wrapped)
+        self.assertIn("cm_legacy_oauth2", wrapped)
+        pr.close()
+
+    def test_resource_server_that_cannot_be_read_is_left_alone(self):
+        """Fuzzing: a cut-off class (no `class X {`, or a configure body without its closing brace) crashed the codemod."""
+        head = textwrap.dedent("""\
+            package a;
+            import org.springframework.security.oauth2.config.annotation.web.configuration.EnableResourceServer;
+            import org.springframework.security.oauth2.config.annotation.web.configuration.ResourceServerConfigurerAdapter;
+            @EnableResourceServer
+            public class Rs extends ResourceServerConfigurerAdapter""")
+        for text in (head + "\n", head + " {\n    @Override\n    public void configure(HttpSecurity http) throws Exception {\n"
+                                         "        http.authorizeRequests().anyRequest().authenticated();\n"):
+            pr = Project({"pom.xml": "<project/>", "src/main/java/a/Rs.java": text})
+            (changes, todo), _ = self.quiet(sm.cm_legacy_oauth2, pr.root)
+            self.assertEqual(text, (pr.root / "src/main/java/a/Rs.java").read_text())
+            self.assertTrue(any("ResourceServerConfigurerAdapter not converted" in t for t in todo), todo)
+            pr.close()
+
+    def test_original_openjpa_settings_with_few_git_calls(self):
+        """One `git show` per file of the pre-migration commit took minutes on large projects (more on Windows)."""
+        import subprocess
+        files = {"pom.xml": "<project/>",
+                 "src/main/resources/application.properties": "openjpa.jdbc.DBDictionary=db2(batchLimit=100)\n",
+                 "src/main/java/a/Cfg.java": 'class Cfg { void m(java.util.Map p) { p.put("openjpa.DataCache", "true"); } }\n',
+                 "src/test/resources/application.properties": "openjpa.Log=SQL=TRACE\n"}
+        files.update({f"src/main/resources/other{i}.properties": f"k{i}=v\n" for i in range(40)})
+        pr = Project(files)
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=pr.root, capture_output=True)
+        g("init", "-q"); g("add", "-A"); g("commit", "-qm", "base")
+        (pr.root / "src/main/resources/application.properties").write_text("hibernate.dialect=x\n")
+        (pr.root / "src/main/java/a/Cfg.java").write_text("class Cfg {}\n")
+        g("commit", "-qam", "chore(migration): stage 1b")
+        calls, real = [], sm.git_run
+        sm.git_run = lambda root, *a: calls.append(a) or real(root, *a)
+        try:
+            got = sm.original_openjpa_settings(pr.root)
+            again = sm.original_openjpa_settings(pr.root)
+        finally:
+            sm.git_run = real
+        self.assertEqual({"openjpa.jdbc.DBDictionary": "db2(batchLimit=100)", "openjpa.DataCache": "true"}, got)
+        self.assertEqual(got, again)
+        self.assertLessEqual(len([c for c in calls if "show" in c]), 2)   # the two files with openjpa.*, read once
+        self.assertLessEqual(len(calls), 10)
+        pr.close()

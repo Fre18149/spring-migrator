@@ -368,14 +368,20 @@ gate (without tests): with a 10-minute test suite a migration from 2.7 to 4.1 ta
 builds write to `<report>/logs/`; on the console a line every 5 minutes says how long the running build has taken and
 what it did last (module, test class, download), and each stage ends with its duration.
 
-- A build or OpenRewrite run that **writes nothing for 30 minutes** is treated as hung (a test waiting on a lock, a
-  database or a socket; a repository that accepts the connection and never answers): the JVMs print their thread dumps
-  into its log (forked test JVMs' are copied in from surefire's `.dumpstream` files), the process tree is stopped and
-  the stage fails, naming the last activity. `--idle-timeout MINUTES` changes the limit (0 = never; the context smoke
-  test stops after at most 10 minutes), `--build-timeout MINUTES` limits any single build.
+- A build or OpenRewrite run that **writes nothing for 30 minutes and uses no CPU** is treated as hung (a test waiting
+  on a lock, a database or a socket; a repository that accepts the connection and never answers): the JVMs print their
+  thread dumps into its log (forked test JVMs' are copied in from surefire's `.dumpstream` files), the process tree is
+  stopped and the stage fails, naming the last activity. One that is silent but keeps computing (OpenRewrite prints
+  nothing while it applies the recipes to a large project) gets up to three times as long. `--idle-timeout MINUTES`
+  changes the limit (0 = never; the context smoke test stops after at most 10 minutes), `--build-timeout MINUTES`
+  limits any single build.
 - Ctrl+C, closing the terminal, `kill` and the dashboard's cancel also stop the running build.
 - The tool's own steps between the builds print a line when one takes longer than 5 minutes (the function it is in);
   the Python stacks go to `logs/python-stall-stacks.log` every 10 minutes while one stalls.
+- A code fix that fails on something it does not expect (a `.java` template or test fixture that is not compilable
+  Java, a construct it misreads) does not end the run: its error and stack go to `logs/fixer-errors.log`, the report
+  lists it under TODO with the file it stopped at, and the migration goes on without that fix. All fixes are run
+  against thousands of damaged Java files in testing so that this stays the exception.
 - Maven Central and SDKMAN (latest versions) are asked with a time limit; a host that does not answer is not asked again
   in the same run (`--offline` skips them). Dependency detection gives each repository request at most 5 minutes.
 - The checkpoint commits skip commit hooks and signing (a hook that runs a frontend lint or a GPG passphrase prompt

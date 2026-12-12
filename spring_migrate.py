@@ -35,11 +35,19 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.6"
+__version__ = "2.7.7"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.7", "A build or OpenRewrite run that prints nothing but keeps the CPU busy (OpenRewrite on a large project) "
+              "is not taken for hung: it gets up to three times the idle limit; one that waits without CPU use is "
+              "stopped as before"),
+    ("2.7.7", "A fix that fails on unexpected code no longer ends the migration: the error goes into "
+              "logs/fixer-errors.log, the report lists it as TODO and the run goes on (tested by running all fixes on "
+              "thousands of damaged Java files); the OpenJPA settings of the pre-migration commit are read with one git "
+              "command instead of one per file (thousands of git processes per stage on large projects - minutes, on "
+              "Windows far longer); Java sources are scanned about 14 times faster"),
     ("2.7.6", "Long runs end and say what they do: builds and OpenRewrite show their progress every 5 minutes and are "
               "stopped with the JVMs' thread dumps in their log after 30 minutes without output (--idle-timeout, "
               "--build-timeout; Ctrl+C, a closed terminal and the dashboard's cancel stop them too); a parser loop on an "
@@ -2806,17 +2814,29 @@ def parse_openjpa_settings(text: str) -> dict:
     return out
 
 
+_BASE_OPENJPA_FILES: dict = {}
+
+
+def _openjpa_files_at(root: Path, base: str) -> dict:
+    """Configuration and Java files (not tests) that mention openjpa.* at commit base - read once per commit, with one
+    `git grep` (one `git show` per file of a large project took minutes, more on Windows)."""
+    key = (str(root), base)
+    if key not in _BASE_OPENJPA_FILES:
+        files = {}
+        hits = git(root, "-c", "core.quotepath=off", "grep", "-l", "-F", "-e", "openjpa.", base, "--",
+                   "*.properties", "*.yml", "*.yaml", "*.xml", "*.java", check=False)
+        for line in hits.splitlines():
+            n = line[len(base) + 1:] if line.startswith(base + ":") else line
+            if n and "/test/" not in n:
+                files[n] = git(root, "show", f"{base}:{n}", check=False)
+        _BASE_OPENJPA_FILES[key] = files
+    return dict(_BASE_OPENJPA_FILES[key])
+
+
 def original_openjpa_settings(root: Path) -> dict:
     """The OpenJPA settings the project had before the migration (its pre-migration commit), plus any still present."""
-    files = {}
     base = migration_base(root)
-    if base:
-        names = git(root, "ls-tree", "-r", "--name-only", base, check=False).split("\n")
-        for n in names:
-            if n.endswith((".properties", ".yml", ".yaml", ".xml", ".java")) and "/test/" not in n:
-                txt = git(root, "show", f"{base}:{n}", check=False)
-                if "openjpa." in txt:
-                    files[n] = txt
+    files = _openjpa_files_at(root, base) if base else {}
     for p in walk(root):
         if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java") and "/src/test/" not in p.as_posix():
             txt = read(p) or ""
@@ -3488,22 +3508,32 @@ _FLUSHING_OPS = ("saveAndFlush", "saveAllAndFlush")
 _STMT_KEYWORDS = ("if", "for", "while", "switch", "try", "synchronized", "do")
 
 
+# The literals and comments _nq_skip_literal skips, as one regular expression (same spans: a text block ends at the first
+# """ without a backslash before it, a string or char literal at its unescaped quote, each one at the end of the text
+# when it is not closed) - the per-character scan took most of a large project's fix time.
+_LITERAL_RX = re.compile(r'"""(?:[\s\S]*?(?<!\\)"""|[\s\S]*)'
+                         r'|"(?:\\[\s\S]?|[^"\\])*"?'
+                         r"|'(?:\\[\s\S]?|[^'\\])*'?"
+                         r'|//[^\n]*'
+                         r'|/\*(?:[\s\S]*?\*/|[\s\S]*)')
+
+
+def _blank(m: "re.Match") -> str:
+    s = m.group(0)
+    return " " * len(s) if "\n" not in s else "\n".join(" " * len(x) for x in s.split("\n"))
+
+
 def java_code_mask(text: str) -> str:
     """The source with string/char literals, text blocks and comments blanked out (same length, newlines kept)."""
-    out, i = [], 0
-    while i < len(text):
-        j = _nq_skip_literal(text, i)
-        if j != i:
-            out.append("".join(c if c == "\n" else " " for c in text[i:j]))
-            i = j
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
+    return _LITERAL_RX.sub(_blank, text)
 
 
 def _match_close(mask: str, i: int) -> int:
-    """Index of the bracket closing the one at i ('(', '[' or '{'), in masked source."""
+    """Index of the bracket closing the one at i ('(', '[' or '{'), in masked source; the last index when it is never
+    closed. Never smaller than i: without an opening bracket at i (source that does not compile, or a scan that took a
+    wrong turn) it returns i, so callers that continue after the result still move forward."""
+    if not 0 <= i < len(mask) or mask[i] not in "([{":
+        return max(i, 0)
     opening, closing = mask[i], {"(": ")", "[": "]", "{": "}"}[mask[i]]
     depth = 0
     for j in range(i, len(mask)):
@@ -3517,6 +3547,7 @@ def _match_close(mask: str, i: int) -> int:
 
 
 def _skip_ws(mask: str, i: int, end: int) -> int:
+    end = min(end, len(mask))
     while i < end and mask[i].isspace():
         i += 1
     return i
@@ -3529,6 +3560,8 @@ def _word_at(mask: str, i: int) -> str:
 
 def _statement_end(mask: str, i: int, end: int) -> int:
     """End (exclusive) of the Java statement starting at i."""
+    if i >= min(end, len(mask)):
+        return i
     if mask[i] == "{":
         return _match_close(mask, i) + 1
     kw = _word_at(mask, i)
@@ -3903,18 +3936,13 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
 
 
 def java_string_literals(text: str) -> list[str]:
-    out, i = [], 0
-    while i < len(text):
-        j = _nq_skip_literal(text, i)
-        if j != i:
-            lit = text[i:j]
-            if lit.startswith('"""'):
-                out.append(lit[3:-3])
-            elif lit.startswith('"'):
-                out.append(lit[1:-1])
-            i = j
-        else:
-            i += 1
+    out = []
+    for m in _LITERAL_RX.finditer(text):
+        lit = m.group(0)
+        if lit.startswith('"""'):
+            out.append(lit[3:-3])
+        elif lit.startswith('"'):
+            out.append(lit[1:-1])
     return out
 
 
@@ -6700,7 +6728,7 @@ def cm_zuul(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
-def cm_netflix(root: Path):
+def cm_netflix(root: Path) -> tuple[list[str], list[str]]:
     c1, t1 = cm_hystrix(root)
     c2, t2 = cm_ribbon(root)
     c3, t3 = cm_zuul(root)
@@ -7238,6 +7266,12 @@ def cm_legacy_oauth2(root: Path) -> tuple[list[str], list[str]]:
             new, _ = remove_annotation(new, "EnableResourceServer")
             new = re.sub(r"\s+extends\s+ResourceServerConfigurerAdapter\b", "", new)
             # drop configure(ResourceServerSecurityConfigurer)
+            cls = re.search(r"\bclass\s+\w+[^{]*\{", new)
+            if not cls or any(balanced(new, m.end() - 1, "{", "}") < 0 for m in re.finditer(
+                    r"\bvoid\s+configure\s*\([^)]*\)(?:\s*throws\s+[\w.]+)?\s*\{", new)):
+                todo.append(f"{rel(p, root)}: ResourceServerConfigurerAdapter not converted - the class could not be read "
+                            f"(unbalanced braces?); convert it to a SecurityFilterChain bean by hand")
+                continue
             for m in reversed(list(re.finditer(r"(?:@Override\s+)?public\s+void\s+configure\s*\(\s*(?:final\s+)?ResourceServerSecurityConfigurer\s+\w+\s*\)(?:\s*throws\s+[\w.]+)?\s*\{", new))):
                 e = balanced(new, m.end() - 1, "{", "}")
                 body = new[m.end():e]
@@ -13983,11 +14017,71 @@ def say(msg: str):
     print(msg, flush=True)
 
 
+# A fix that fails on code it did not expect (a construct it misreads, a .java file that is a template or a test
+# fixture) must not end a migration that has run for an hour: the error goes with its stack into logs/fixer-errors.log,
+# the report lists it under TODO, and the migration goes on without that fix. The tests set STRICT_FIXERS to see it.
+STRICT_FIXERS = False
+FIXER_ERRORS: list[str] = []
+_FIXER_PREFIXES = ("fix_", "cm_", "openjpa_", "report_", "migrate_")
+
+
+def _fixer_failed(name: str, root, e: Exception) -> str:
+    import traceback
+    tb, where, path = e.__traceback__, "?", None
+    while tb is not None:                       # innermost frame, and the file the fix was working on (its `p`)
+        f = tb.tb_frame
+        if isinstance(f.f_locals.get("p"), Path):
+            path = f.f_locals["p"]
+        where = f"{f.f_code.co_name}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    on = f" at {rel(path, root) if isinstance(root, Path) else path}" if path else ""
+    msg = (f"internal error: {name} stopped{on} ({type(e).__name__}: {str(e)[:120]} in {where}) - the rest of this "
+           f"fix was skipped; check by hand what it covers, and please report it with logs/fixer-errors.log")
+    stack = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+    log_dir = _STALL.get("dir")
+    if log_dir is not None:
+        with (log_dir / "fixer-errors.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"== {dt.datetime.now():%H:%M:%S} {name}{on}\n{stack}\n")
+    else:
+        print(stack, file=sys.stderr)
+    say(f"[warn] {msg}")
+    FIXER_ERRORS.append(msg)
+    return msg
+
+
+def _isolated(fn, pair: bool):
+    import functools
+
+    @functools.wraps(fn)
+    def run_isolated(*args, **kw):
+        try:
+            return fn(*args, **kw)
+        except MigrationError:
+            raise
+        except Exception as e:                  # not KeyboardInterrupt / SystemExit
+            if STRICT_FIXERS:
+                raise
+            msg = _fixer_failed(fn.__name__, args[0] if args else None, e)
+            return ([], [msg]) if pair else []
+    return run_isolated
+
+
+def _isolate_fixer_errors():
+    """Wrap every fix (fix_*, cm_*, openjpa_*, ... returning (changes, todo) or changes) in _isolated."""
+    g = globals()
+    for name, fn in list(g.items()):
+        if name.startswith(_FIXER_PREFIXES) and callable(fn) and getattr(fn, "__module__", None) == __name__ \
+                and not hasattr(fn, "__wrapped__"):
+            ret = str((getattr(fn, "__annotations__", None) or {}).get("return"))
+            if ret in ("tuple[list[str], list[str]]", "list[str]"):
+                g[name] = _isolated(fn, ret.startswith("tuple"))
+
+
 # The tool's own steps (the code changes between the builds) print what they changed when they finish. While one takes
 # long, a progress line names the function it is in; faulthandler writes the Python stacks into the report's logs when
 # a step stalls - also while a regular expression holds the interpreter lock, when no Python thread can print.
 PY_STALL = 10 * 60
-_STALL: dict = {"file": None, "last": time.time()}
+_STALL: dict = {"file": None, "last": time.time(), "dir": None}
 
 
 def _stall_watch(on: bool):
@@ -14027,6 +14121,7 @@ def _progress_thread():
 def start_stall_diagnostics(log_dir: Path):
     """Progress lines for long Python steps; Python stacks into log_dir/python-stall-stacks.log when a step stalls."""
     import threading
+    _STALL["dir"] = log_dir
     if _STALL["file"] is None:
         log_dir.mkdir(parents=True, exist_ok=True)
         _STALL["file"] = (log_dir / "python-stall-stacks.log").open("w", encoding="utf-8")   # faulthandler writes to its fd
@@ -14047,6 +14142,11 @@ def build_env(java_home: str | None) -> dict:
 # treated as hung (a test waiting on a lock, a socket or a database; a download without read timeout): the JVMs print
 # their thread dumps into the log, the process tree is stopped and the step fails with TIMEOUT_EXIT.
 IDLE_TIMEOUT = 30 * 60          # --idle-timeout (minutes, 0 = never)
+# Silent is not always hung: OpenRewrite prints nothing while it applies the recipes, which takes long on a large
+# project. A command that has been silent for the idle limit but keeps the CPU busy (a quarter of a core, measured over
+# IDLE_CPU_WINDOW seconds) gets up to IDLE_BUSY_FACTOR times the limit; one that waits (a lock, a socket) is stopped.
+IDLE_CPU_WINDOW = 60
+IDLE_BUSY_FACTOR = 3
 SMOKE_IDLE_TIMEOUT = 10 * 60    # the context smoke test: a context that prints nothing for 10 minutes is not starting
 BUILD_TIMEOUT = 0               # --build-timeout (minutes, 0 = no limit)
 HEARTBEAT = 5 * 60
@@ -14127,6 +14227,63 @@ def _stop_tree(proc: "subprocess.Popen", dump: bool = False):
         pass
 
 
+def _ps_seconds(t: str) -> float:
+    """ps cputime ([[dd-]hh:]mm:ss[.ss]) in seconds."""
+    days, _, t = t.rpartition("-")
+    secs = 0.0
+    for part in t.split(":"):
+        secs = secs * 60 + float(part)
+    return secs + (int(days) * 86400 if days else 0)
+
+
+def _tree_cpu_seconds(proc: "subprocess.Popen") -> "float | None":
+    """CPU seconds the command and the processes it started have used so far (None when it cannot be told). Tells a
+    build that computes without printing (OpenRewrite applying recipes to a large project) from one that waits."""
+    try:
+        if sys.platform.startswith("linux"):
+            total = 0
+            for d in os.listdir("/proc"):
+                if not d.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{d}/stat", "rb") as f:
+                        st = f.read().decode("ascii", "replace")
+                except OSError:
+                    continue
+                fields = st[st.rfind(")") + 2:].split()
+                if len(fields) > 14 and int(fields[2]) == proc.pid:     # its process group (_popen: a session of its own)
+                    total += sum(int(x) for x in fields[11:15])          # utime, stime, cutime, cstime
+            return total / os.sysconf("SC_CLK_TCK")
+        if os.name == "posix":
+            out = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True, text=True, timeout=30,
+                                 stdin=subprocess.DEVNULL).stdout
+            return sum(_ps_seconds(t) for g, t in (line.split() for line in out.splitlines() if len(line.split()) == 2)
+                       if g == str(proc.pid))
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                              "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) "
+                              "$($_.UserModeTime + $_.KernelModeTime)\" }"],
+                             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout
+        kids: dict = {}
+        cpu: dict = {}
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) == 3 and all(x.isdigit() for x in f):
+                kids.setdefault(int(f[1]), []).append(int(f[0]))
+                cpu[int(f[0])] = int(f[2])
+        if proc.pid not in cpu:
+            return None
+        total, todo, seen = 0, [proc.pid], set()
+        while todo:
+            pid = todo.pop()
+            if pid not in seen:
+                seen.add(pid)
+                total += cpu.get(pid, 0)
+                todo += kids.get(pid, [])
+        return total / 1e7                                               # 100 ns units
+    except Exception:
+        return None
+
+
 def _append_thread_dumps(cwd: Path, log: Path, since: float):
     """Forked test JVMs write their thread dumps into surefire/failsafe .dumpstream files: copy them into the log, where
     they show which test waited on what."""
@@ -14165,6 +14322,7 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
         _stall_watch(False)
         reason = None
         scanned, env_hits, first_env, env_warned = start_size, 0, "", False
+        cpu_probe, busy_said = None, False
         try:
             while True:
                 try:
@@ -14174,14 +14332,33 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
                     pass
                 now = time.time()
                 try:
-                    cur = log.stat().st_size
+                    cur = os.fstat(fh.fileno()).st_size     # through the handle the build writes to (exact on Windows too)
                 except OSError:
                     cur = size
                 if cur != size:
-                    size, last_growth = cur, now
+                    size, last_growth, cpu_probe, busy_said = cur, now, None, False
                 if idle and now - last_growth > idle:
-                    reason = f"no output for {_minutes(now - last_growth)} - it looks hung (--idle-timeout to change)"
-                elif limit and now - t0 > limit:
+                    if cpu_probe is None:
+                        cpu = _tree_cpu_seconds(proc)
+                        cpu_probe = (now, cpu)
+                        if cpu is None:
+                            reason = f"no output for {_minutes(now - last_growth)} - it looks hung (--idle-timeout to change)"
+                    elif now - cpu_probe[0] >= IDLE_CPU_WINDOW:
+                        cpu = _tree_cpu_seconds(proc)
+                        busy = cpu is not None and cpu - cpu_probe[1] >= 0.25 * (now - cpu_probe[0])
+                        if busy and now - last_growth <= idle * IDLE_BUSY_FACTOR:
+                            if not busy_said:
+                                busy_said = True
+                                say(f"    ... {what}: no output for {_minutes(now - last_growth)}, but it keeps computing - "
+                                    f"waiting (at most {_minutes(idle * IDLE_BUSY_FACTOR)} without output)")
+                            cpu_probe = (now, cpu)
+                        elif busy:
+                            reason = (f"no output for {_minutes(now - last_growth)} although it kept computing - an endless "
+                                      f"loop? (--idle-timeout to change)")
+                        else:
+                            reason = (f"no output for {_minutes(now - last_growth)} and no CPU use - it waits for something "
+                                      f"(--idle-timeout to change)")
+                if not reason and limit and now - t0 > limit:
                     reason = f"still running after {_minutes(now - t0)} (--build-timeout)"
                 if reason:
                     _stop_tree(proc, dump=True)
@@ -14291,6 +14468,10 @@ def rewrite_had_download_failures(log: Path) -> list[str]:
 GIT_TIMEOUT = 30 * 60
 
 
+_GIT_READ_ONLY = {"show", "log", "rev-parse", "ls-tree", "ls-files", "grep", "diff", "cat-file", "status", "describe",
+                  "rev-list", "merge-base", "show-ref", "for-each-ref", "blame", "shortlog", "name-rev"}
+
+
 def git_run(root: Path, *args: str) -> "subprocess.CompletedProcess":
     """git without a terminal (a credential or passphrase prompt fails instead of waiting unseen). The tool's checkpoint
     commits skip commit hooks (lint-staged, pre-commit: slow, or fail on generated messages) and signing (a GPG/SSH
@@ -14298,14 +14479,18 @@ def git_run(root: Path, *args: str) -> "subprocess.CompletedProcess":
     pre = ["-c", "commit.gpgsign=false"] if args and args[0] == "commit" else []
     post = ["--no-verify"] if args and args[0] == "commit" else []
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    fs_changed()
+    sub = next((a for k, a in enumerate(args) if not a.startswith("-") and (k == 0 or args[k - 1] != "-c")), "")
+    writes = sub not in _GIT_READ_ONLY
+    if writes:
+        fs_changed()
     try:
         return subprocess.run(["git", *pre, *args, *post], cwd=root, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", stdin=subprocess.DEVNULL, env=env, timeout=GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise MigrationError(f"git {' '.join(args[:2])} did not finish within {GIT_TIMEOUT // 60} min")
     finally:
-        fs_changed()
+        if writes:
+            fs_changed()
 
 
 def git(root: Path, *args: str, check=True) -> str:
@@ -14920,6 +15105,7 @@ def cmd_migrate(a) -> int:
     # ---- report ----------------------------------------------------------
     post = scan(root)
     (report_dir / "scan-after.md").write_text(render_scan(post, "Post-migration scan"), encoding="utf-8")
+    todo_all += [m for m in FIXER_ERRORS if m not in todo_all]
     write_report(report_dir, root, a, pre, post, results, todo_all, failed_stage, branch if not a.no_git else None, dep_plan)
     say(f"\n[done] report: {report_dir/'MIGRATION_REPORT.md'}")
     if failed_stage and rewrite_failed:
@@ -15526,8 +15712,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ask the repositories again (default: reuse a check from the last 24 h and Maven's cached version lists)")
     for sp_ in (m, up, dp):
         sp_.add_argument("--idle-timeout", type=float, metavar="MINUTES",
-                         help=f"stop a build (or OpenRewrite) that writes no output for this long - a hung test or download - "
-                              f"after printing the JVMs' thread dumps into its log (default {IDLE_TIMEOUT // 60}; the context "
+                         help=f"stop a build (or OpenRewrite) that writes no output and uses no CPU for this long - a hung "
+                              f"test or download - after printing the JVMs' thread dumps into its log; one that keeps "
+                              f"computing gets {IDLE_BUSY_FACTOR} times as long (default {IDLE_TIMEOUT // 60}; the context "
                               f"smoke test: at most {SMOKE_IDLE_TIMEOUT // 60}; 0 = never)")
         sp_.add_argument("--build-timeout", type=float, metavar="MINUTES",
                          help="stop any single build that runs longer than this (default: no limit)")
@@ -15590,6 +15777,8 @@ def _main(argv=None) -> int:
         print(f"interrupted (in {_stack_where(tb.tb_frame) if tb else '?'})", file=sys.stderr)
         return 130
 
+
+_isolate_fixer_errors()
 
 if __name__ == "__main__":
     sys.exit(main())
