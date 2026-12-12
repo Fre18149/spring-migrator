@@ -239,6 +239,61 @@ class OAuth2Test(unittest.TestCase):
         pr.close()
 
 
+    AS = """
+        package a;
+        import org.springframework.beans.factory.annotation.Value;
+        import org.springframework.context.annotation.Bean;
+        import org.springframework.context.annotation.Configuration;
+        import org.springframework.security.oauth2.config.annotation.configurers.ClientDetailsServiceConfigurer;
+        import org.springframework.security.oauth2.config.annotation.web.configuration.AuthorizationServerConfigurerAdapter;
+        import org.springframework.security.oauth2.config.annotation.web.configuration.EnableAuthorizationServer;
+        import org.springframework.security.oauth2.provider.token.store.JwtAccessTokenConverter;
+        @Configuration
+        @EnableAuthorizationServer
+        public class Auth extends AuthorizationServerConfigurerAdapter {
+            @Value("${jwt.signing-key}") private String signingKey;
+            @Override
+            public void configure(ClientDetailsServiceConfigurer clients) throws Exception {
+                clients.inMemory().withClient("svc").secret("{noop}s").authorizedGrantTypes("client_credentials").scopes("read");
+            }
+            @Bean
+            public JwtAccessTokenConverter accessTokenConverter() {
+                JwtAccessTokenConverter converter = new JwtAccessTokenConverter();
+                converter.setSigningKey(signingKey);
+                return converter;
+            }
+        }
+        """
+
+    def _auth_server(self, props):
+        pr = Project({"pom.xml": pom(self.DEP), "src/main/java/a/Auth.java": self.AS,
+                      "src/main/resources/application.properties": props})
+        changes, todo = sm.cm_authorization_server(pr.root)
+        return pr, pr["src/main/java/a/Auth.java"], changes, todo
+
+    def test_auth_server_pem_key_from_config(self):
+        pr, j, changes, todo = self._auth_server("jwt.signing-key=-----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY-----\n")
+        self.assertIn("KeyPair keyPair = pemKeyPair((signingKey).trim());", j)
+        self.assertIn("static KeyPair pemKeyPair(String pem)", j)
+        self.assertIn(".keyID(UUID.nameUUIDFromBytes(keyPair.getPublic().getEncoded()).toString())", j)  # same kid on every instance
+        self.assertNotIn("KeyPairGenerator", j)
+        self.assertFalse([x for x in todo if "signing key" in x.lower() or "PEM" in x], todo)
+        pr.close()
+
+    def test_auth_server_key_set_per_environment(self):
+        pr, j, changes, todo = self._auth_server("jwt.signing-key=${JWT_KEY}\n")
+        self.assertIn('if (legacyKey.startsWith("-----BEGIN")) {', j)
+        self.assertIn("context.getJwsHeader().algorithm(MacAlgorithm.HS256);", j)
+        self.assertIn("import com.nimbusds.jose.jwk.JWK;", j)
+        pr.close()
+
+    def test_auth_server_hmac_key_trimmed(self):
+        pr, j, changes, todo = self._auth_server("jwt.signing-key=s3cr3t\n")
+        self.assertIn("byte[] secret = (signingKey).trim().getBytes(StandardCharsets.UTF_8);", j)
+        self.assertNotIn("pemKeyPair", j)
+        pr.close()
+
+
 class JpaTest(unittest.TestCase):
     def test_jpql_positional(self):
         pr = Project({"src/main/java/a/Repo.java": """
@@ -2420,6 +2475,7 @@ class R {
         r = pr["src/main/java/a/R.java"]
         self.assertIn('q.setHint("javax.persistence.loadgraph", em.getEntityGraph("detail"));', r)
         self.assertNotIn("openjpa", r)
+        self.assertNotIn("org.hibernate.query.Query", r)  # only needed for the unwrap that went away
         self.assertEqual(todo, [])
         pr.close()
 

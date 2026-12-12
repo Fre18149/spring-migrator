@@ -5730,7 +5730,7 @@ HMAC_DECODER_BEAN = """
     /** Added by spring-migrate: the legacy resource server verified HMAC-signed JWTs with a shared key. */
     @Bean
     public JwtDecoder jwtDecoder(@Value("${app.legacy-oauth2.jwt.hmac-secret}") String secret) {
-        return NimbusJwtDecoder.withSecretKey(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256")).build();
+        return NimbusJwtDecoder.withSecretKey(new SecretKeySpec(secret.trim().getBytes(StandardCharsets.UTF_8), "HmacSHA256")).build();
     }
 """
 
@@ -6049,13 +6049,18 @@ def _sas_class(pkg: str, cls: str, fields: list[str], clients: list[str], key: d
     imps = list(SAS_IMPORTS)
     if encoder:
         imps.append("org.springframework.security.crypto.password.PasswordEncoder")
-    if key["kind"] == "hmac":
+    if key["kind"] in ("hmac", "either"):
         imps += ["com.nimbusds.jose.JWSAlgorithm", "com.nimbusds.jose.jwk.OctetSequenceKey", "java.nio.charset.StandardCharsets",
                  "javax.crypto.spec.SecretKeySpec", "org.springframework.security.oauth2.jose.jws.MacAlgorithm"]
-    else:
+    if key["kind"] != "hmac":
         imps += ["com.nimbusds.jose.jwk.RSAKey", "java.security.KeyPair", "java.security.interfaces.RSAPrivateKey", "java.security.interfaces.RSAPublicKey"]
         if key["kind"] == "keystore":
             imps += ["java.io.InputStream", "java.security.KeyStore", "java.security.PrivateKey", "org.springframework.core.io.ClassPathResource"]
+        elif key["kind"] in ("pem", "either"):
+            imps += ["java.security.KeyFactory", "java.security.interfaces.RSAPrivateCrtKey", "java.security.spec.PKCS8EncodedKeySpec",
+                     "java.security.spec.RSAPublicKeySpec", "java.util.Arrays", "java.util.Base64"]
+            if key["kind"] == "either":
+                imps.append("com.nimbusds.jose.jwk.JWK")
         else:
             imps += ["java.security.KeyPairGenerator"]
     if any("@Value" in f for f in fields):
@@ -6104,7 +6109,7 @@ def _sas_class(pkg: str, cls: str, fields: list[str], clients: list[str], key: d
         out += ["    /** Same HMAC key the legacy JwtAccessTokenConverter signed with, so existing resource servers still verify tokens. */",
             "    @Bean",
             "    public JWKSource<SecurityContext> jwkSource() {",
-            f"        byte[] secret = ({key['expr']}).getBytes(StandardCharsets.UTF_8);",
+            f"        byte[] secret = ({key['expr']}).trim().getBytes(StandardCharsets.UTF_8);",
             "        OctetSequenceKey jwk = new OctetSequenceKey.Builder(new SecretKeySpec(secret, \"HmacSHA256\"))",
             "                .keyID(UUID.nameUUIDFromBytes(secret).toString()).algorithm(JWSAlgorithm.HS256).build();",
             "        return new ImmutableJWKSet<>(new JWKSet(jwk));",
@@ -6117,8 +6122,41 @@ def _sas_class(pkg: str, cls: str, fields: list[str], clients: list[str], key: d
             "            context.getClaims().claim(\"client_id\", context.getRegisteredClient().getClientId());",
             "        };",
             "    }"]
+    elif key["kind"] == "either":
+        out += ["    /** The key the legacy JwtAccessTokenConverter signed with: a PEM private key means RSA, anything else is an HMAC secret. */",
+            "    @Bean",
+            "    public JWKSource<SecurityContext> jwkSource() throws Exception {",
+            f"        String legacyKey = ({key['expr']}).trim();",
+            "        JWK jwk;",
+            "        if (legacyKey.startsWith(\"-----BEGIN\")) {",
+            "            KeyPair keyPair = pemKeyPair(legacyKey);",
+            "            jwk = new RSAKey.Builder((RSAPublicKey) keyPair.getPublic()).privateKey((RSAPrivateKey) keyPair.getPrivate())",
+            "                    .keyID(UUID.nameUUIDFromBytes(keyPair.getPublic().getEncoded()).toString()).build();",
+            "        } else {",
+            "            byte[] secret = legacyKey.getBytes(StandardCharsets.UTF_8);",
+            "            jwk = new OctetSequenceKey.Builder(new SecretKeySpec(secret, \"HmacSHA256\"))",
+            "                    .keyID(UUID.nameUUIDFromBytes(secret).toString()).algorithm(JWSAlgorithm.HS256).build();",
+            "        }",
+            "        return new ImmutableJWKSet<>(new JWKSet(jwk));",
+            "    }",
+            "",
+            "    @Bean",
+            "    public OAuth2TokenCustomizer<JwtEncodingContext> legacyTokenCustomizer() {",
+            f"        boolean hmac = !({key['expr']}).trim().startsWith(\"-----BEGIN\");",
+            "        return context -> {",
+            "            if (hmac) {",
+            "                context.getJwsHeader().algorithm(MacAlgorithm.HS256);",
+            "            }",
+            "            context.getClaims().claim(\"client_id\", context.getRegisteredClient().getClientId());",
+            "        };",
+            "    }"]
     else:
-        if key["kind"] == "keystore":
+        if key["kind"] == "pem":
+            out += ["    /** Same RSA key (PEM) the legacy JwtAccessTokenConverter signed with, so existing resource servers still verify tokens. */",
+                "    @Bean",
+                "    public JWKSource<SecurityContext> jwkSource() throws Exception {",
+                f"        KeyPair keyPair = pemKeyPair(({key['expr']}).trim());"]
+        elif key["kind"] == "keystore":
             out += ["    /** Same key pair the legacy server loaded from its keystore. */",
                 "    @Bean",
                 "    public JWKSource<SecurityContext> jwkSource() throws Exception {",
@@ -6129,14 +6167,16 @@ def _sas_class(pkg: str, cls: str, fields: list[str], clients: list[str], key: d
                 f"        PrivateKey privateKey = (PrivateKey) keyStore.getKey({key['alias']}, ({key['keypass']}).toCharArray());",
                 f"        KeyPair keyPair = new KeyPair(keyStore.getCertificate({key['alias']}).getPublicKey(), privateKey);"]
         else:
-            out += ["    /** TODO(spring-migrate): generated key pair - tokens become invalid on restart. Load a persistent key (keystore/vault). */",
+            out += ["    /** In-memory key pair, like the random key the legacy JwtAccessTokenConverter used when no signing key was set:",
+                "     *  tokens become invalid on restart and differ per instance - load a persistent key if that matters. */",
                 "    @Bean",
                 "    public JWKSource<SecurityContext> jwkSource() throws Exception {",
                 "        KeyPairGenerator generator = KeyPairGenerator.getInstance(\"RSA\");",
                 "        generator.initialize(2048);",
                 "        KeyPair keyPair = generator.generateKeyPair();"]
+        kid = "UUID.randomUUID()" if key["kind"] == "rsa" else "UUID.nameUUIDFromBytes(keyPair.getPublic().getEncoded())"
         out += ["        RSAKey rsaKey = new RSAKey.Builder((RSAPublicKey) keyPair.getPublic()).privateKey((RSAPrivateKey) keyPair.getPrivate())",
-            "                .keyID(UUID.randomUUID().toString()).build();",
+            f"                .keyID({kid}.toString()).build();",
             "        return new ImmutableJWKSet<>(new JWKSet(rsaKey));",
             "    }",
             "",
@@ -6153,9 +6193,65 @@ def _sas_class(pkg: str, cls: str, fields: list[str], clients: list[str], key: d
         "                .tokenIntrospectionEndpoint(\"/oauth/check_token\")",
         "                .tokenRevocationEndpoint(\"/oauth/revoke\")",
         "                .build();",
-        "    }",
-        "}", ""]
+        "    }"]
+    if key["kind"] in ("pem", "either"):
+        out += PEM_KEY_PAIR_METHODS
+    out += ["}", ""]
     return "\n".join(out)
+
+
+# JwtAccessTokenConverter.setSigningKey accepted a PEM private key in PKCS#8 or PKCS#1 form; the JDK reads PKCS#8 only,
+# so a PKCS#1 key is wrapped into a PKCS#8 PrivateKeyInfo first (DER: version 0, rsaEncryption, OCTET STRING).
+PEM_KEY_PAIR_METHODS = [
+    "",
+    "    /** The PEM private key the legacy JwtAccessTokenConverter accepted: PKCS#8 (BEGIN PRIVATE KEY) or PKCS#1 (BEGIN RSA PRIVATE KEY). */",
+    "    static KeyPair pemKeyPair(String pem) throws Exception {",
+    "        byte[] key = Base64.getMimeDecoder().decode(pem.replace(\"\\\\n\", \"\\n\").replaceAll(\"-----[A-Z ]+-----\", \"\"));",
+    "        if (pem.contains(\"BEGIN RSA PRIVATE KEY\")) {",
+    "            byte[] rsaEncryption = {0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d,",
+    "                    0x01, 0x01, 0x01, 0x05, 0x00};",
+    "            byte[] octets = der(0x04, key);",
+    "            byte[] info = Arrays.copyOf(rsaEncryption, rsaEncryption.length + octets.length);",
+    "            System.arraycopy(octets, 0, info, rsaEncryption.length, octets.length);",
+    "            key = der(0x30, info);",
+    "        }",
+    "        KeyFactory rsa = KeyFactory.getInstance(\"RSA\");",
+    "        RSAPrivateCrtKey privateKey = (RSAPrivateCrtKey) rsa.generatePrivate(new PKCS8EncodedKeySpec(key));",
+    "        return new KeyPair(rsa.generatePublic(new RSAPublicKeySpec(privateKey.getModulus(), privateKey.getPublicExponent())), privateKey);",
+    "    }",
+    "",
+    "    /** DER tag-length-value. */",
+    "    private static byte[] der(int tag, byte[] value) {",
+    "        int n = value.length;",
+    "        int lengthBytes = n < 0x80 ? 0 : n < 0x100 ? 1 : n < 0x10000 ? 2 : 3;",
+    "        byte[] out = new byte[2 + lengthBytes + n];",
+    "        out[0] = (byte) tag;",
+    "        out[1] = (byte) (lengthBytes == 0 ? n : 0x80 | lengthBytes);",
+    "        for (int i = 0; i < lengthBytes; i++) {",
+    "            out[2 + i] = (byte) (n >>> (8 * (lengthBytes - 1 - i)));",
+    "        }",
+    "        System.arraycopy(value, 0, out, 2 + lengthBytes, n);",
+    "        return out;",
+    "    }"]
+
+
+def _signing_key_kind(root: Path, text: str, expr: str) -> str:
+    """'pem', 'hmac' or 'either' for JwtAccessTokenConverter.setSigningKey(expr): a key starting with -----BEGIN is an RSA
+    private key, anything else an HMAC secret. A @Value field is resolved in the config files; 'either' when it cannot be."""
+    if '"' in expr:
+        return "pem" if "BEGIN" in expr else "hmac"
+    m = re.fullmatch(r"(?:this\.)?(\w+)", expr.strip())
+    vm = m and re.search(r"@Value\s*\(\s*\"\$\{([^}:]+)(?::([^}]*))?\}\"\s*\)\s*(?:private|protected|public)?\s*(?:final\s+)?String\s+"
+                         + re.escape(m.group(1)) + r"\b", text)
+    if not vm:
+        return "either"
+    values = [v for f in config_files(root, include_test=False) if (v := ConfigFile(f).get(vm.group(1))) is not None]
+    if not values and vm.group(2) is not None:
+        values = [vm.group(2)]
+    if not values or any(re.search(r"\$\{", v) for v in values):
+        return "either"  # set per environment (variable, vault, placeholder): decided at startup
+    kinds = {"pem" if "BEGIN" in v else "hmac" for v in values}
+    return kinds.pop() if len(kinds) == 1 else "either"
 
 
 def cm_authorization_server(root: Path) -> tuple[list[str], list[str]]:
@@ -6184,12 +6280,11 @@ def cm_authorization_server(root: Path) -> tuple[list[str], list[str]]:
         if ks:
             key = {"kind": "keystore", "path": ks.group(1), "storepass": ks.group(2), "alias": ks.group(3), "keypass": ks.group(4) or ks.group(2),
                    "type": "PKCS12" if ks.group(1).lower().endswith((".p12", ".pfx")) else "JKS"}
-        elif sk and "BEGIN" not in sk.group(1):
-            key = {"kind": "hmac", "expr": sk.group(1)}
         elif sk:
-            todo.append(f"{where}: PEM signing key - load it into an RSAKey for the JWKSource (generated key used for now)")
-        else:
-            todo.append(f"{where}: no persistent signing key found - the generated JWKSource uses an in-memory RSA key")
+            key = {"kind": _signing_key_kind(root, t, sk.group(1)), "expr": sk.group(1)}
+        elif re.search(r"\.setKeyPair\s*\(", t):
+            todo.append(f"{where}: setKeyPair(...) with a key pair not loaded by KeyStoreKeyFactory - build the RSAKey in the generated "
+                        f"jwkSource() from that same KeyPair (an in-memory key is used for now)")
         opaque = "JwtAccessTokenConverter" not in t
         fields = [f.group(0) for f in re.finditer(r"@Value\s*\(\s*\"[^\"]*\"\s*\)\s*(?:private|protected|public)?\s*[\w.<>]+\s+\w+\s*;", t)]
         encoder = any(re.search(r"\bPasswordEncoder\s+\w+\s*\(", read(x) or "") for x in srcs) and any(
@@ -6203,8 +6298,10 @@ def cm_authorization_server(root: Path) -> tuple[list[str], list[str]]:
             todo.append(f"{where}: TokenEnhancer - move the extra claims into the generated legacyTokenCustomizer bean")
         client_src = [_sas_client(c, encoder, todo, where, opaque) for c in clients]
         write_file(p, _sas_class(pkg, cls, fields, client_src, key, encoder, default_chain=not others))
-        changes.append(f"{where}: @EnableAuthorizationServer -> Spring Authorization Server ({len(clients)} client(s), "
-                       f"{'HMAC key kept' if key['kind'] == 'hmac' else 'keystore key kept' if key['kind'] == 'keystore' else 'generated RSA key'}, "
+        kept = {"hmac": "HMAC key kept", "keystore": "keystore key kept", "pem": "PEM RSA key kept",
+                "either": "signing key kept (RSA if it is PEM, else HMAC - decided at startup like JwtAccessTokenConverter)",
+                }.get(key["kind"], "in-memory RSA key like the legacy random key")
+        changes.append(f"{where}: @EnableAuthorizationServer -> Spring Authorization Server ({len(clients)} client(s), {kept}, "
                        f"legacy /oauth/* endpoint paths kept)")
         todo.append(f"{where}: /oauth/check_token now answers RFC 7662 introspection (active/scope/client_id), not the legacy check_token format")
         for bf in build_files(root):
@@ -6357,7 +6454,10 @@ def cm_openjpa_api(root: Path) -> tuple[list[str], list[str]]:
             new = add_import(new, "org.hibernate.query.Query")
         new = remove_import(new, r"org\.apache\.openjpa\.persistence\.OpenJPAPersistence")
         new, n_fp = _fetch_plan_to_load_graph(new)
-        new = drop_unused_imports(new, [i for i in java_imports(new) if i.startswith("org.apache.openjpa.")])
+        # OpenJPA imports, and Hibernate imports added above whose only use was rewritten away (e.g. by the fetch plan)
+        added = set(java_imports(new)) - set(java_imports(t))
+        new = drop_unused_imports(new, [i for i in java_imports(new)
+                                        if i.startswith("org.apache.openjpa.") or (i in added and i.startswith("org.hibernate."))])
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: OpenJPA EntityManager/Query/Factory API -> Hibernate Session/Query/SessionFactory (unwrap)"
                            + (f"; {n_fp} query fetch group(s) -> load graph hint (the @FetchGroup is a @NamedEntityGraph now)" if n_fp else ""))
