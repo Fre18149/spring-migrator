@@ -592,6 +592,24 @@ class JpaTest(unittest.TestCase):
         self.assertIn("x.a = ?1 or x.b = ?2", pr["src/main/resources/META-INF/orm.xml"])
         pr.close()
 
+    def test_jpql_positional_leaves_spel_alone(self):
+        spel = ("select h from H h where h.day = :#{#day == null ? null : #day.toLocalDate()} "
+                "and h.n = ?#{[1]?.intValue()} and h.c = :c")
+        pr = Project({"src/main/java/a/Repo.java": f"""
+            package a;
+            public interface Repo {{
+                @Query("{spel}")
+                Object find(@Param("day") java.sql.Date day, Integer n, @Param("c") String c);
+                @Query("select h from H h where h.a = ?#{{[0]?.longValue()}} and h.b = ?")
+                Object mixed(Integer a, String b);
+            }}
+            """})
+        sm.cm_jpql_positional(pr.root)
+        j = pr["src/main/java/a/Repo.java"]
+        self.assertIn(spel, j)
+        self.assertIn("h.a = ?#{[0]?.longValue()} and h.b = ?1", j)
+        pr.close()
+
     ENTITY = """
         package a;
         import javax.persistence.*;
@@ -3405,6 +3423,289 @@ class Jackson2JsonTest(unittest.TestCase):
                       "src/main/java/a/App.java": self.APP, "src/main/java/a/dto/Dto.java": self.DTO})
         self.assertEqual(([], []), sm.fix_jackson2_json(pr.root))
         self.assertFalse(pr.exists("src/main/java/a/Jackson2JsonConfiguration.java"))
+        pr.close()
+
+
+class QueryParameterTypesTest(unittest.TestCase):
+    PRM = """
+        package a;
+
+        @Entity
+        @NamedQuery(name = "Prm.byZeit", query = "select p from Prm p where p.zeit < :z")
+        public class Prm {
+            @Id private Long id;
+            private Integer qty;
+            private Short small;
+            private BigDecimal amount;
+            private LocalDate datum;
+            private LocalDateTime zeit;
+            private LocalTime uhr;
+            private String code;
+        }
+        """
+    HOLDER = "package a;\n\nimport java.util.Date;\n\npublic class Holder {\n    public Date getFrom() { return null; }\n}\n"
+    DAO = """
+        package a;
+
+        import java.sql.Timestamp;
+        import java.util.Calendar;
+        import java.util.Date;
+
+        public class PrmDao {
+            private static final String BY_QTY = "select p from Prm p where p.qty = :q and p.id in :ids";
+            private EntityManager em;
+
+            List<Prm> byDatum(Date d) {
+                return em.createQuery("select p from Prm p where p.datum = :d or (:d is null and p.datum is null)", Prm.class)
+                        .setParameter("d", d)
+                        .getResultList();
+            }
+
+            List<Prm> byFilter(Holder f, Calendar c) {
+                TypedQuery<Prm> q = em.createQuery("select p from Prm p where p.datum >= :from and p.datum < :to", Prm.class);
+                q.setParameter("from", f.getFrom());
+                q.setParameter("to", c);
+                return q.getResultList();
+            }
+
+            List<Prm> byQty(Long q, List<Integer> ids) {
+                return em.createQuery(BY_QTY, Prm.class).setParameter("q", q).setParameter("ids", ids).getResultList();
+            }
+
+            List<?> other(Timestamp ts, long small, java.sql.Time t) {
+                em.createQuery("select p from Prm p where p.small = :s").setParameter("s", small).getResultList();
+                em.createQuery("select p from Prm p where p.amount > :a and p.id = :id").setParameter("a", 2).setParameter("id", 1);
+                em.createQuery("select p from Prm p where p.uhr = ?1").setParameter(1, t);
+                return em.createNamedQuery("Prm.byZeit", Prm.class).setParameter("z", ts).getResultList();
+            }
+
+            List<Prm> untouched(LocalDate d, Date x, String code) {
+                em.createQuery("select p from Prm p where upper(p.code) = :c and p.datum = :d").setParameter("c", code).setParameter("d", d);
+                return em.createQuery("select p from Prm p where p.datum = :x or p.zeit = :x", Prm.class).setParameter("x", x).getResultList();
+            }
+        }
+        """
+    REPO = """
+        package a;
+
+        import java.util.Collection;
+        import java.util.Date;
+
+        public interface PrmRepo extends JpaRepository<Prm, Long>, BaseRepo {
+            List<Prm> findByDatum(Date d);
+
+            /** Between two days. */
+            @Override
+            @Transactional(readOnly = true)
+            List<Prm> findByDatumBetweenAndQtyOrderByIdDesc(Date from, Date to, Long qty);
+
+            Page<Prm> findByZeitBefore(Date d, Pageable pageable);
+
+            long countByIdIn(Collection<Integer> ids);
+
+            List<Prm> findAllByDatum(Date d);
+
+            List<Prm> findByCodeAndDatumIsNull(String code);
+
+            @Query("select p from Prm p where p.datum = :d and p.qty = :q")
+            List<Prm> qDatum(@Param("d") Date d, @Param("q") long q);
+
+            @Query(value = "select p from Prm p where p.datum <= ?1", countQuery = "select count(p) from Prm p where p.datum <= ?1")
+            Page<Prm> qPage(Date d, Pageable pageable);
+        }
+        """
+
+    def project(self):
+        return Project({"src/main/java/a/Prm.java": self.PRM, "src/main/java/a/Holder.java": self.HOLDER,
+                        "src/main/java/a/PrmDao.java": self.DAO, "src/main/java/a/PrmRepo.java": self.REPO})
+
+    def test_hibernate5(self):
+        pr = self.project()
+        changes, todo = sm.fix_query_parameter_types(pr.root, 5)
+        self.assertEqual([], todo)
+        dao, repo = pr["src/main/java/a/PrmDao.java"], pr["src/main/java/a/PrmRepo.java"]
+        for x in ('.setParameter("d", d == null ? null : new java.sql.Date(d.getTime()).toLocalDate())',
+                  'q.setParameter("from", java.util.Optional.ofNullable(f.getFrom()).map(v -> new java.sql.Date(v.getTime())'
+                  '.toLocalDate()).orElse(null));',
+                  'q.setParameter("to", c == null ? null : new java.sql.Date(c.getTimeInMillis()).toLocalDate());',
+                  '.setParameter("q", q == null ? null : q.intValue()).setParameter("ids", ids == null ? null : '
+                  'ids.stream().map(Integer::longValue).collect(java.util.stream.Collectors.toList()))',
+                  '.setParameter("s", (short) small)', '.setParameter("a", java.math.BigDecimal.valueOf(2)).setParameter("id", 1L)',
+                  '.setParameter(1, t == null ? null : t.toLocalTime())',
+                  '.setParameter("z", ts == null ? null : ts.toLocalDateTime())',
+                  '.setParameter("c", code).setParameter("d", d)', '.setParameter("x", x)'):
+            self.assertIn(x, dao)
+        for x in ("    default List<Prm> findByDatum(Date d) {\n"
+                  "        return readAllByDatum(d == null ? null : new java.sql.Date(d.getTime()).toLocalDate());\n    }\n\n"
+                  "    List<Prm> readAllByDatum(LocalDate d);",
+                  "    /** Between two days. */\n    @Override\n    default List<Prm> findByDatumBetweenAndQtyOrderByIdDesc(Date from, "
+                  "Date to, Long qty) {\n        return findAllByDatumBetweenAndQtyOrderByIdDesc(",
+                  "    @Transactional(readOnly = true)\n    List<Prm> findAllByDatumBetweenAndQtyOrderByIdDesc(LocalDate from, "
+                  "LocalDate to, Integer qty);",
+                  "return findAllByZeitBefore(d == null ? null : new java.sql.Timestamp(d.getTime()).toLocalDateTime(), pageable);",
+                  "    long countAllByIdIn(Collection<Long> ids);",
+                  "    List<Prm> queryAllByDatum(LocalDate d);",
+                  "    List<Prm> findByCodeAndDatumIsNull(String code);",
+                  '@Query("select p from Prm p where p.datum = :#{#d == null ? null : new java.sql.Date(#d.getTime())'
+                  '.toLocalDate()} and p.qty = :#{#q.intValue()}")',
+                  '@Query(value = "select p from Prm p where p.datum <= ?#{[0] == null ? null : new java.sql.Date([0].getTime())'
+                  '.toLocalDate()}", countQuery = "select count(p) from Prm p where p.datum <= ?#{[0] == null ? null : '
+                  'new java.sql.Date([0].getTime()).toLocalDate()}")',
+                  "import java.time.LocalDate;\nimport java.time.LocalDateTime;\nimport java.util.Collection;"):
+            self.assertIn(x, repo)
+        self.assertEqual(17, len(changes), changes)
+        self.assertEqual(([], []), sm.fix_query_parameter_types(pr.root, 5))
+        self.assertEqual(([], []), sm.fix_query_parameter_types(pr.root, 7))
+        pr.close()
+
+    def test_hibernate6_only_dates(self):
+        pr = self.project()
+        changes, _ = sm.fix_query_parameter_types(pr.root, 6)
+        dao, repo = pr["src/main/java/a/PrmDao.java"], pr["src/main/java/a/PrmRepo.java"]
+        for x in ('.setParameter("q", q).setParameter("ids", ids)', '.setParameter("s", small)',
+                  '.setParameter("a", 2).setParameter("id", 1)', '.setParameter("z", ts == null ? null : ts.toLocalDateTime())'):
+            self.assertIn(x, dao)
+        self.assertIn("    long countByIdIn(Collection<Integer> ids);", repo)
+        self.assertIn("List<Prm> findAllByDatumBetweenAndQtyOrderByIdDesc(LocalDate from, LocalDate to, Long qty);", repo)
+        self.assertIn("p.qty = :q\")", repo)
+        self.assertEqual(11, len(changes), changes)
+        pr.close()
+
+    def test_no_entities_or_unknown_types(self):
+        pr = Project({"src/main/java/a/Dao.java": self.DAO})
+        self.assertEqual(([], []), sm.fix_query_parameter_types(pr.root, 5))
+        pr.close()
+        pr = Project({"src/main/java/a/Prm.java": self.PRM, "src/main/java/a/Dao.java": """
+            package a;
+
+            class Dao {
+                List<Prm> q(EntityManager em, Object o) {
+                    return em.createQuery("select p from Prm p where p.datum = :d").setParameter("d", o).setParameter("e", compute()).getResultList();
+                }
+                List<Prm> r(EntityManager em, List<Date> ds) {
+                    return em.createQuery("select p from Prm p where p.datum in :ds").setParameter("ds", ds).getResultList();
+                }
+            }
+            """})
+        self.assertEqual(([], []), sm.fix_query_parameter_types(pr.root, 5))
+        pr.close()
+
+
+class JpqlAvgTypesTest(unittest.TestCase):
+    STAT = """
+        package a;
+
+        @Entity
+        @NamedQuery(name = "Stat.avgAll", query = "select avg(s.qty) from Stat s")
+        public class Stat {
+            @Id private Long id;
+            private Integer qty;
+            private int count;
+            private Long total;
+            private Short small;
+            private BigDecimal amount;
+            private Double ratio;
+            private String name;
+            @ManyToOne private Stat parent;
+        }
+        """
+    DAO = """
+        package a;
+
+        public class StatDao {
+            private static final String AVG_QTY = "select avg(s.qty) from Stat s where s.name = :n";
+            private static final String AVG_SQL = "select avg(s.qty) from Stat s";
+            private static final String AVG_NATIVE = "select avg(s.qty) from Stat s";
+            private EntityManager em;
+            private JdbcTemplate jdbc;
+
+            Integer a() { return (Integer) em.createQuery("select avg(s.qty) from Stat s").getSingleResult(); }
+            Long b() { return em.createQuery("select avg(s.total) from Stat s where s.parent.qty > 1", Long.class).getSingleResult(); }
+            Double c() { return em.createQuery("select avg(s.qty) from Stat s", Double.class).getSingleResult(); }
+            List<?> d() { return em.createQuery("select s.name, avg(s.small), avg(s.amount), avg(s.ratio), avg(s.count) from Stat s group by s.name").getResultList(); }
+            List<StatDto> e() {
+                return em.createQuery("select new a.StatDto(s.name, avg(s.qty)) from Stat s "
+                        + "group by s.name having avg(s.qty) > 2", StatDto.class).getResultList();
+            }
+            Object f() { return em.createQuery(AVG_QTY).setParameter("n", "x").getSingleResult(); }
+            Object g() { return jdbc.queryForObject(AVG_SQL, Integer.class); }
+            Object h() { return em.createNativeQuery(AVG_NATIVE).getSingleResult(); }
+            Object i() { return em.createQuery("select cast(avg(s.qty) as integer) from Stat s").getSingleResult(); }
+            Object j() { return em.createQuery("select s from Stat s where s.qty > (select avg(x.qty) from Stat x)").getResultList(); }
+            Object k() { return em.createQuery("select avg(s.parent.qty) from Stat s").getSingleResult(); }
+        }
+        """
+    REPO = """
+        package a;
+
+        public interface StatRepository extends JpaRepository<Stat, Long> {
+            @Query("select avg(s.qty) from Stat s")
+            Integer avgInt();
+            @Query("select avg(s.qty) from Stat s")
+            Optional<Long> avgOpt();
+            @Query("select avg(s.qty) from Stat s group by s.name")
+            List<Integer> avgList();
+            @Query("select avg(s.qty) from Stat s")
+            Double avgDouble();
+            @Query("select s.name as name, avg(s.qty) as avg from Stat s group by s.name")
+            List<NameAvg> view();
+            @Query(value = "select avg(qty) from stat", nativeQuery = true)
+            Integer nat();
+        }
+        """
+    ORM = ('<entity-mappings>\n  <named-query name="Stat.avgXml">\n    <query><![CDATA[select avg(s.qty) from Stat s '
+           'where s.qty < 10]]></query>\n  </named-query>\n</entity-mappings>\n')
+
+    def project(self, db2=False):
+        files = {"src/main/java/a/Stat.java": self.STAT, "src/main/java/a/StatDao.java": self.DAO,
+                 "src/main/java/a/StatRepository.java": self.REPO, "src/main/resources/META-INF/orm.xml": self.ORM}
+        if db2:
+            files["src/main/resources/application.properties"] = "spring.datasource.url=jdbc:db2://db:50000/app\n"
+        return Project(files)
+
+    def test_casts_where_the_result_is_read(self):
+        pr = self.project()
+        changes, todo = sm.fix_jpql_avg_types(pr.root)
+        dao, repo = pr["src/main/java/a/StatDao.java"], pr["src/main/java/a/StatRepository.java"]
+        self.assertIn('(Integer) em.createQuery("select cast(avg(s.qty) as integer) from Stat s")', dao)
+        self.assertIn('"select cast(avg(s.total) as long) from Stat s where s.parent.qty > 1", Long.class', dao)
+        self.assertIn('"select avg(s.qty) from Stat s", Double.class', dao)                 # Hibernate's Double is wanted
+        self.assertIn('"select s.name, cast(avg(s.small) as short), avg(s.amount), avg(s.ratio), '
+                      'cast(avg(s.count) as integer) from Stat s group by s.name"', dao)
+        self.assertIn('"select new a.StatDto(s.name, cast(avg(s.qty) as integer)) from Stat s "\n'
+                      '                + "group by s.name having avg(s.qty) > 2"', dao)  # comparisons: DB2 only
+        self.assertIn('AVG_QTY = "select cast(avg(s.qty) as integer) from Stat s where s.name = :n"', dao)
+        self.assertIn('AVG_SQL = "select avg(s.qty) from Stat s"', dao)                     # not a JPQL query
+        self.assertIn('AVG_NATIVE = "select avg(s.qty) from Stat s"', dao)
+        self.assertIn('"select cast(avg(s.qty) as integer) from Stat s").getSingleResult(); }\n    Object j', dao)
+        self.assertIn('"select s from Stat s where s.qty > (select avg(x.qty) from Stat x)"', dao)
+        self.assertIn('"select cast(avg(s.parent.qty) as integer) from Stat s"', dao)
+        self.assertIn('query = "select cast(avg(s.qty) as integer) from Stat s")', pr["src/main/java/a/Stat.java"])
+        # Spring Data converts a Double to the declared whole-number type itself (cutting the fraction off, as OpenJPA)
+        self.assertIn('@Query("select avg(s.qty) from Stat s")\n    Integer avgInt();', repo)
+        self.assertIn('@Query("select avg(s.qty) from Stat s")\n    Optional<Long> avgOpt();', repo)
+        self.assertIn('@Query("select avg(s.qty) from Stat s group by s.name")\n    List<Integer> avgList();', repo)
+        self.assertIn('@Query("select cast(avg(s.qty) as integer) from Stat s")\n    Double avgDouble();', repo)
+        self.assertIn('"select s.name as name, cast(avg(s.qty) as integer) as avg from Stat s group by s.name"', repo)
+        self.assertIn('"select avg(qty) from stat", nativeQuery = true', repo)
+        self.assertIn("<![CDATA[select cast(avg(s.qty) as integer) from Stat s where s.qty < 10]]>",
+                      pr["src/main/resources/META-INF/orm.xml"])
+        self.assertEqual(len(changes), 10, changes)
+        self.assertEqual(todo, [])
+        self.assertTrue(all("Hibernate returns a Double" in c for c in changes), changes)
+        before = {f: pr[f] for f in ("src/main/java/a/StatDao.java", "src/main/java/a/StatRepository.java")}
+        self.assertEqual(sm.fix_jpql_avg_types(pr.root), ([], []))                         # idempotent
+        self.assertEqual(before, {f: pr[f] for f in before})
+        pr.close()
+
+    def test_db2_comparisons(self):
+        pr = self.project(db2=True)
+        changes, _ = sm.fix_jpql_avg_types(pr.root)
+        dao = pr["src/main/java/a/StatDao.java"]
+        self.assertIn('"group by s.name having cast(avg(s.qty) as integer) > 2"', dao)
+        self.assertIn('"select s from Stat s where s.qty > (select cast(avg(x.qty) as integer) from Stat x)"', dao)
+        self.assertEqual(len(changes), 11, changes)
+        self.assertTrue(any("in a comparison - on DB2" in c for c in changes), changes)
         pr.close()
 
 

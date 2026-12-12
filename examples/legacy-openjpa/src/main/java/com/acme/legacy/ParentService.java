@@ -1,5 +1,8 @@
 package com.acme.legacy;
 
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import javax.persistence.EntityManager;
 import javax.persistence.PersistenceContext;
@@ -10,11 +13,23 @@ import org.springframework.transaction.annotation.Transactional;
 public class ParentService {
     @PersistenceContext
     private EntityManager em;
+    private final HolidayRepository holidays;
+
+    public ParentService(HolidayRepository holidays) {
+        this.holidays = holidays;
+    }
 
     @Transactional
     public void init() {
         if (em.find(Owner.class, 1L) != null) {
             return;
+        }
+        for (long i = 1; i <= 2; i++) {
+            Holiday h = new Holiday();
+            h.setId(i);
+            h.setObserved(LocalDate.of(2024, 12, 23 + (int) i));
+            h.setWeight((int) i);
+            em.persist(h);
         }
         Owner o = new Owner();
         o.setId(1L);
@@ -88,6 +103,29 @@ public class ParentService {
             ids.add(p.getId());
         }
         return ids;
+    }
+
+    @Transactional(readOnly = true)
+    public String holidays(Date day) {
+        List<String> out = new ArrayList<>();
+        out.add(String.valueOf(em.createQuery("select count(h) from Holiday h where h.observed <= :day and h.id >= :min", Long.class)
+                .setParameter("day", day)
+                .setParameter("min", 1)
+                .getSingleResult()));
+        out.add(String.valueOf(holidays.findByObservedBefore(day).size()));
+        out.add(String.valueOf(holidays.onDay(day, 2L).size()));
+        return String.join(",", out);
+    }
+
+    @Transactional(readOnly = true)
+    public String averages() {
+        Integer two = (Integer) em.createQuery("select avg(h.weight) from Holiday h where h.weight = 2").getSingleResult();
+        int sum = 0;
+        for (Object row : em.createQuery("select h.observed, avg(h.weight) from Holiday h group by h.observed order by h.observed")
+                .getResultList()) {
+            sum += (Integer) ((Object[]) row)[1];
+        }
+        return two + "," + sum + "," + holidays.averageWeight();
     }
 
     @Transactional

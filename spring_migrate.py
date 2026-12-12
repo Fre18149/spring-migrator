@@ -35,11 +35,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.4"
+__version__ = "2.7.5"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.5", "OpenJPA -> Hibernate: query parameters of another type than the attribute are converted where they are "
+              "bound, as OpenJPA did (Date/Timestamp/Calendar/Time for java.time attributes, whole numbers of another "
+              "width on Hibernate 5.6) - in setParameter calls, in repository @Query methods (Spring Data expressions) "
+              "and for derived query methods (renamed query method + converting default method); avg() of whole-number "
+              "attributes is cast back to the attribute's type where the result is read (OpenJPA's type, DB2's value), "
+              "on DB2 also in comparisons; JDBC-style '?' numbering leaves Spring Data expressions (?#{...}, :#{...}) "
+              "alone"),
     ("2.7.4", "OpenJPA -> Hibernate: entities leave their transaction detached as with OpenJPA "
               "(spring.jpa.open-in-view=false), JSON of entities as with OpenJPA (Jackson's Hibernate module: unloaded "
               "associations null instead of HTTP 500, @Transient getters kept), null checks of lazy associations in "
@@ -662,6 +669,12 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             dc3_, dt3_ = fix_distinct_order_by(root)
             changes += dc3_
             todo_extra += dt3_
+            pc_, pt_ = fix_query_parameter_types(root, 7 if boot_line.startswith("4") else 6)
+            changes += pc_
+            todo_extra += pt_
+            ac_, at_ = fix_jpql_avg_types(root)
+            changes += ac_
+            todo_extra += at_
         ec2_, et2_ = fix_entity_json(root, 7 if boot_line.startswith("4") else 6)
         changes += ec2_
         todo_extra += et2_
@@ -1457,6 +1470,12 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     c, _ = fix_native_result_casts(root)
     changes += c
     c, t = fix_distinct_order_by(root)
+    changes += c
+    todo += t
+    c, t = fix_query_parameter_types(root, 5)
+    changes += c
+    todo += t
+    c, t = fix_jpql_avg_types(root)
     changes += c
     todo += t
     c, t = fix_entity_json(root, 5, from_openjpa=True)
@@ -5831,15 +5850,30 @@ def cm_pin_generated_ids(root: Path, mode: str = "hibernate5") -> tuple[list[str
 
 # ---- JPQL '?' parameters ------------------------------------------------------
 def _number_qmarks(literal_body: str, counter: list) -> str:
-    out, inq = [], False
-    for i, c in enumerate(literal_body):
+    """JDBC-style ? -> ?1, ?2, ... outside string literals and Spring Data expressions (:#{...}, ?#{...}, whose SpEL
+    may use ?: and ?.)."""
+    out, inq, i, n = [], False, 0, len(literal_body)
+    while i < n:
+        c = literal_body[i]
+        if not inq and c in "#$" and literal_body.startswith("{", i + 1):
+            j, depth = i + 1, 0
+            while j < n:
+                depth += (literal_body[j] == "{") - (literal_body[j] == "}")
+                if depth == 0:
+                    break
+                j += 1
+            out.append(literal_body[i:j + 1])
+            i = j + 1
+            continue
         if c == "'":
             inq = not inq
-        if c == "?" and not inq and not (i + 1 < len(literal_body) and literal_body[i + 1].isdigit()):
+        nxt = literal_body[i + 1] if i + 1 < n else ""
+        if c == "?" and not inq and not nxt.isdigit() and nxt != "#":
             counter[0] += 1
             out.append(f"?{counter[0]}")
         else:
             out.append(c)
+        i += 1
     return "".join(out)
 
 
@@ -10977,8 +11011,8 @@ def _distinct_order_by_fix(query: str, model: "EntityModel"):
                                       "ties": sum(1 for it in items if not it[4]) > 1})
 
 
-def _method_returns_page(t: str, e: int) -> bool:
-    """The method declared after the annotation whose closing parenthesis is at e returns a Spring Data Page."""
+def _method_return_type(t: str, e: int) -> str | None:
+    """The return type of the method declared after the annotation whose closing parenthesis is at e."""
     i = e + 1
     while True:
         am = re.match(r"\s*@[\w.]+\s*", t[i:])
@@ -10988,10 +11022,18 @@ def _method_returns_page(t: str, e: int) -> bool:
         if t[i:i + 1] == "(":
             j = balanced(t, i)
             if j == -1:
-                return False
+                return None
             i = j + 1
     sig = re.match(r"\s*([^;{}()=@]*?)\b\w+\s*\(", t[i:])
-    return bool(sig and re.search(r"(?<![\w.])Page\s*<", sig.group(1)))
+    if not sig:
+        return None
+    ret = re.sub(r"\b(?:public|protected|abstract|default|static|final|synchronized)\s+", "", sig.group(1))
+    return re.sub(r"^\s*<[^<>]*>\s*", "", ret).strip() or None
+
+
+def _method_returns_page(t: str, e: int) -> bool:
+    """The method declared after the annotation whose closing parenthesis is at e returns a Spring Data Page."""
+    return bool(re.search(r"(?<![\w.])Page\s*<", _method_return_type(t, e) or ""))
 
 
 def fix_distinct_order_by(root: Path, apply: bool = True) -> tuple[list[str], list[str]]:
@@ -11091,6 +11133,825 @@ def fix_distinct_order_by(root: Path, apply: bool = True) -> tuple[list[str], li
 def check_distinct_order_by(root: Path) -> list[str]:
     """Every `select distinct ... order by <not selected>` (nothing changed)."""
     return fix_distinct_order_by(root, apply=False)[1]
+
+
+# ---- avg() of whole-number attributes: OpenJPA kept the attribute's type, Hibernate returns a Double -------------------
+# Verified with OpenJPA 3.2 and Hibernate 5.6/6.6/7.4: OpenJPA returned the average of an Integer attribute (7 and 8) as
+# Integer 7 - the fraction cut off; Long and Short attributes likewise - Hibernate as Double 7.5, so (Integer) casts,
+# createQuery(q, Integer.class) and `select new Dto(..., avg(x))` (OpenJPA only found constructors taking the
+# attribute's type, Number or Object) fail. Hibernate also averages a whole-number column as a double on DB2 (5.6:
+# AvgWithArgumentCastFunction, 6+: avg_castingNonDoubleArguments), where OpenJPA's plain AVG of an INTEGER column was an
+# INTEGER, in comparisons as well. cast(avg(x) as integer) has OpenJPA's type on every version and, on DB2 (its cast
+# cuts the fraction off too), OpenJPA's value; H2 rounds instead. Spring Data converts a Double to a declared Integer/
+# Long/Short return type (also Optional and List elements) by cutting the fraction off - OpenJPA's value on every
+# database - so a repository query that selects only the average for such a method stays as it is.
+_AVG_CAST = {"Integer": "integer", "int": "integer", "Long": "long", "long": "long", "Short": "short", "short": "short"}
+_SPRING_CONVERTS_AVG = re.compile(r"(?:(?:Optional|List)<)?(?:Integer|int|Long|long|Short|short|BigInteger)>?")
+_FRACTION_CLASS = re.compile(r"(?:java\.lang\.)?(?:Double|double|Float|float)|(?:java\.math\.)?BigDecimal")
+
+
+def _jpql_select_list(q: str):
+    """(start, end) of the top-level select list of a JPQL query (string literals masked), or None."""
+    m = re.match(r"\s*select\s+(?:distinct\s+)?", q, re.I)
+    if not m:
+        return None
+    depth = 0
+    for i in range(m.end(), len(q)):
+        depth += (q[i] == "(") - (q[i] == ")")
+        if depth == 0 and q[i] in "fF" and not (q[i - 1].isalnum() or q[i - 1] in "_.") and re.match(r"from\b", q[i:], re.I):
+            return m.end(), i
+    return None
+
+
+def _avg_occurrences(query: str, model: "EntityModel") -> list[dict]:
+    """avg(<whole-number attribute>) of a JPQL query that is not cast yet: start/end of avg(...), path, attribute type,
+    cast target and, inside the top-level select list, item = (index, number of items, the item is the average alone)
+    and ctor = True inside `new X(...)`."""
+    q = _mask_jpql_strings(query)
+    aliases = _jpql_aliases(query, model)
+    sel = _jpql_select_list(q)
+    items = _item_spans(q[sel[0]:sel[1]], sel[0]) if sel else []
+    out = []
+    for m in re.finditer(r"(?<![\w.])avg\s*\(", q, re.I):
+        close = _match_close(q, m.end() - 1)
+        am = re.fullmatch(r"\s*(?:distinct\s+)?([A-Za-z_]\w*(?:\.\w+)+)\s*", q[m.end():close], re.I)
+        if not am or q[close:close + 1] != ")" or re.search(r"(?i)\bcast\s*\(\s*$", q[:m.start()]):
+            continue
+        ft = model.path_type(aliases, am.group(1))
+        typ = (ft[0] if ft else "").replace("java.lang.", "")
+        if typ not in _AVG_CAST:
+            continue
+        occ = {"start": m.start(), "end": close + 1, "path": am.group(1), "type": typ, "target": _AVG_CAST[typ],
+               "item": None, "ctor": False}
+        k = next((n for n, (a, b) in enumerate(items) if a <= m.start() < b), None)
+        if k is not None:
+            a, b = items[k]
+            item = q[a:b]
+            al = re.search(r"\)\s+(?:as\s+)?\w+$", item, re.I)
+            bare = item[:al.start() + 1] if al else item
+            occ["item"] = (k, len(items), " ".join(bare.split()) == " ".join(q[m.start():close + 1].split()))
+            occ["ctor"] = bool(re.match(r"new\s+[\w.]+\s*\(", item, re.I))
+        out.append(occ)
+    return out
+
+
+def _typed_query_uses(root: Path) -> dict[str, set]:
+    """createNamedQuery("name", X.class) / createQuery(CONSTANT, X.class) / createNativeQuery(CONSTANT) / @Query(CONSTANT)
+    anywhere in the sources: {query name or constant: {result class, '' when untyped, 'native', '@Query'}}."""
+    out: dict[str, set] = {}
+    for p in java_sources(root):
+        raw = read(p) or ""
+        t = java_code_mask(raw)
+        for m in re.finditer(r"\.\s*create(Named|Native)?Query\s*\(\s*", t):
+            k = m.end()
+            if raw[k:k + 1] == '"':
+                e = skip_java_literal(raw, k)
+                key = raw[k + 1:e - 1]
+            else:
+                im = re.match(r"(?:[\w$]+\.)*([\w$]+)\s*(?=[,)])", t[k:])
+                if not im:
+                    continue
+                key, e = im.group(1), k + im.end()
+            cm = re.match(r"\s*,\s*([\w.]+)\s*\.\s*class\s*\)", t[e:])
+            out.setdefault(key, set()).add("native" if m.group(1) == "Native" else cm.group(1) if cm else "")
+        for m in re.finditer(r"@(?:[\w.]+\.)?Query\s*\(\s*(?:value\s*=\s*)?(?:[\w$]+\.)*([A-Za-z_$][\w$]*)\s*[,)]", t):
+            out.setdefault(m.group(1), set()).add("@Query")
+    return out
+
+
+def _avg_result_target(occ: dict, route: tuple) -> str | None:
+    """Cast target for an average in the select list, by how the query is run: ('query', result class or None),
+    ('repository', declared return type), ('named' / 'constant', {result classes of its createNamedQuery / createQuery
+    uses})."""
+    kind, info = route
+    if occ["ctor"]:
+        return occ["target"]
+    if kind == "repository":
+        ret = re.sub(r"\s+|java\.lang\.|java\.util\.|java\.math\.", "", info or "")
+        if occ["item"][1] == 1 and occ["item"][2] and _SPRING_CONVERTS_AVG.fullmatch(ret):
+            return None
+        return occ["target"]
+    classes = ({info} if info else set()) if kind == "query" else set(info or ())
+    if "@Query" in classes or any(_FRACTION_CLASS.fullmatch(c) for c in classes if occ["item"][1] == 1):
+        return None
+    whole = {_AVG_CAST.get(c.replace("java.lang.", "")) for c in classes} - {None}
+    return next(iter(whole)) if occ["item"][1] == 1 and len(whole) == 1 else occ["target"]
+
+
+def _avg_query_edits(query: str, model: "EntityModel", route: tuple, db2: bool) -> tuple[list, list[str]]:
+    """Edits (position, insert) wrapping the averages of one query in cast(... as T), and their descriptions."""
+    edits, what = [], []
+    if route[0] == "constant" and (not route[1] or route[1] & {"native", "@Query"}):
+        return edits, what          # a constant counts as JPQL only when it is passed to createQuery
+    for occ in _avg_occurrences(query, model):
+        target = _avg_result_target(occ, route) if occ["item"] else (occ["target"] if db2 else None)
+        if not target:
+            continue
+        edits += [(occ["start"], "cast("), (occ["end"], f" as {target})")]
+        what.append(f"avg({occ['path']}) -> cast(avg({occ['path']}) as {target})"
+                    + ("" if occ["item"] else " in a comparison"))
+    return edits, what
+
+
+_AVG_WHY = ("OpenJPA returned the average of a whole-number attribute as that type with the fraction cut off, Hibernate "
+            "returns a Double ((Integer) casts, typed queries and `new Dto(...)` fail); the value is OpenJPA's on DB2, whose "
+            "cast cuts the fraction off as well (H2 rounds)")
+_AVG_WHY_DB2 = ("on DB2 OpenJPA's AVG of a whole-number column was a whole number, Hibernate averages it as a double")
+
+
+def fix_jpql_avg_types(root: Path) -> tuple[list[str], list[str]]:
+    """JPQL avg() of Integer/Long/Short attributes (projects migrated from OpenJPA): wrapped in cast(... as integer|long|
+    short) where the result is read - in createQuery / @NamedQuery / orm.xml queries and query constants, and in
+    repository queries unless Spring Data converts the result to the declared type itself - and, on DB2, in
+    comparisons."""
+    changes: list[str] = []
+    model = uses = db2 = None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"(?i)\bavg\s*\(", t):
+            continue
+        if model is None:
+            model, uses, db2 = EntityModel(root), _typed_query_uses(root), _uses_db2(root)
+        sites = []                     # (literals [(start, end, text)] in t, route, line)
+        pos = 0
+        while True:
+            qm = _QUERY_START_RX.search(t, pos)
+            if not qm:
+                break
+            e = balanced(t, qm.end() - 1)
+            if e == -1:
+                break
+            span, pos = t[qm.end():e], e
+            if "Native" in qm.group(0) or re.search(r"nativeQuery\s*=\s*true", span):
+                continue
+            lits = [(qm.end() + a, qm.end() + b, x) for a, b, x in _query_argument_literals(span)]
+            if qm.group(0).startswith("@Query"):
+                route = ("repository", _method_return_type(t, e))
+            elif qm.group(0).startswith("@NamedQuery"):
+                nm = re.search(r"\bname\s*=\s*\"([^\"]+)\"", span)
+                route = ("named", uses.get(nm.group(1), set()) if nm else set())
+            else:
+                cm = re.search(r",\s*([\w.]+)\s*\.\s*class\s*$", span)
+                route = ("query", cm.group(1) if cm else None)
+            sites.append((lits, route, t.count("\n", 0, qm.start()) + 1))
+        for m in re.finditer(r"\bstatic\s+final\s+String\s+(\w+)\s*=\s*((?:\"(?:\\.|[^\"\\])*\"|\"\"\".*?\"\"\"|\s|\+)+);",
+                             t, re.S):
+            lits = [(m.start(2) + lm.start(g), m.start(2) + lm.end(g), lm.group(g))
+                    for lm in re.finditer(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', m.group(2), re.S)
+                    for g in [1 if lm.group(1) is not None else 2]]
+            sites.append((lits, ("constant", uses.get(m.group(1), set())), t.count("\n", 0, m.start()) + 1))
+        edits = []
+        for lits, route, line in sorted(sites, key=lambda x: x[2]):
+            query, offs = "", []
+            for a, b, txt in lits:
+                offs.append(len(query))
+                query += txt + " "
+            if not re.search(r"(?i)\bavg\s*\(", query) or not re.match(r"\s*select\b", query, re.I):
+                continue
+            qedits, what = _avg_query_edits(query, model, route, db2)
+            fedits = []
+            for q, ins in qedits:
+                f = next((a + (q - o) for (a, b, txt), o in zip(lits, offs) if o <= q <= o + len(txt)), None)
+                if f is None:
+                    fedits = []
+                    break
+                fedits.append((f, ins))
+            if fedits:
+                edits += fedits
+                why = _AVG_WHY if any("comparison" not in w for w in what) else _AVG_WHY_DB2
+                changes.append(f"{rel(p, root)}:{line}: JPQL {'; '.join(what)} - {why}")
+        if edits:
+            new = t
+            for f, ins in sorted(edits, key=lambda x: x[0], reverse=True):
+                new = new[:f] + ins + new[f:]
+            write_file(p, new)
+    for p in walk(root):
+        if not (p.name == "orm.xml" or (p.suffix == ".xml" and "<named-query" in (read(p) or ""))):
+            continue
+        t = read(p) or ""
+        if not re.search(r"(?i)\bavg\s*\(", t):
+            continue
+        if model is None:
+            model, uses, db2 = EntityModel(root), _typed_query_uses(root), _uses_db2(root)
+        edits = []
+        for m in re.finditer(r"<named-query\b[^>]*\bname\s*=\s*\"([^\"]+)\"[^>]*>\s*<query>(\s*(?:<!\[CDATA\[)?)(.*?)(?:\]\]>\s*)?</query>",
+                             t, re.S):
+            qedits, what = _avg_query_edits(m.group(3), model, ("named", uses.get(m.group(1), set())), db2)
+            if qedits:
+                edits += [(m.start(3) + q, ins) for q, ins in qedits]
+                why = _AVG_WHY if any("comparison" not in w for w in what) else _AVG_WHY_DB2
+                changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: named query {m.group(1)}: "
+                               f"{'; '.join(what)} - {why}")
+        if edits:
+            new = t
+            for f, ins in sorted(edits, key=lambda x: x[0], reverse=True):
+                new = new[:f] + ins + new[f:]
+            write_file(p, new)
+    return changes, []
+
+
+# --- JPQL parameters bound with another type than the attribute's: OpenJPA converted the value, Hibernate rejects it ---
+
+_PARAM_REF_RX = re.compile(r"(?<![\w:]):(\w+)|\?(\d+)")
+_JPQL_PATH = r"(?<![\w.:])([A-Za-z_]\w*(?:\.\w+)+)"
+_JPQL_CMP = r"(?:<>|!=|<=|>=|=|<|>)"
+_JPQL_ENDS = r"\s*(?:$|\)|,|\b(?:and|or|order|group|having|then|else|end|when)\b)"
+_JPQL_STARTS = r"(?:^|\(|,|\b(?:and|or|where|when|then|not|having|else|on))\s*$"
+_PRIMITIVE_BOX = {"int": "Integer", "long": "Long", "short": "Short", "byte": "Byte", "double": "Double",
+                  "float": "Float", "boolean": "Boolean", "char": "Character"}
+# (attribute type, argument type) -> conversion of {x}: what OpenJPA did with the value (verified on 3.2 against
+# Hibernate 5.6/6.6/7.4, which reject these arguments). Dates are cut to the day in the JVM's time zone, as OpenJPA did.
+_PARAM_TEMPORAL = {
+    ("LocalDate", "Date"): ("new java.sql.Date({x}.getTime()).toLocalDate()",
+                            "{x} == null ? null : new java.sql.Date({x}.getTime()).toLocalDate()"),
+    ("LocalDate", "java.sql.Date"): ("{x}.toLocalDate()", "{x}?.toLocalDate()"),
+    ("LocalDate", "Timestamp"): ("{x}.toLocalDateTime().toLocalDate()", "{x}?.toLocalDateTime()?.toLocalDate()"),
+    ("LocalDate", "Calendar"): ("new java.sql.Date({x}.getTimeInMillis()).toLocalDate()",
+                                "{x} == null ? null : new java.sql.Date({x}.getTimeInMillis()).toLocalDate()"),
+    ("LocalDate", "LocalDateTime"): ("{x}.toLocalDate()", "{x}?.toLocalDate()"),
+    ("LocalDateTime", "Date"): ("new java.sql.Timestamp({x}.getTime()).toLocalDateTime()",
+                                "{x} == null ? null : new java.sql.Timestamp({x}.getTime()).toLocalDateTime()"),
+    ("LocalDateTime", "Timestamp"): ("{x}.toLocalDateTime()", "{x}?.toLocalDateTime()"),
+    ("LocalTime", "Time"): ("{x}.toLocalTime()", "{x}?.toLocalTime()"),
+}
+# numbers: only Hibernate 5.6 rejects them (6 and 7 convert like OpenJPA)
+_PARAM_NUMERIC = {"Integer": "int", "Long": "long", "Short": "short"}
+_NUMBER_TYPES = ("Integer", "Long", "Short", "BigDecimal")
+
+
+def _mask_jpql_strings(q: str) -> str:
+    return re.sub(r"'(?:[^']|'')*'", lambda m: "'" + " " * (len(m.group(0)) - 2) + "'", q)
+
+
+def _param_occurrences(query: str, model: "EntityModel") -> dict[str, list]:
+    """JPQL parameter ('name' / '1') -> [(start, end, attribute type or None, compared with `in`, neutral)] per
+    occurrence: the type of the path it is compared with (=, <>, <, <=, between, in); neutral for `:p is [not] null`,
+    where any type works."""
+    aliases = _jpql_aliases(query, model)
+    q = _mask_jpql_strings(query)
+    out: dict[str, list] = {}
+    for m in _PARAM_REF_RX.finditer(q):
+        name = m.group(1) or m.group(2)
+        before, after = q[:m.start()], q[m.end():]
+        path, is_in, neutral = None, False, False
+        if re.match(_JPQL_ENDS, after, re.I):
+            bm = (re.search(_JPQL_PATH + r"\s*" + _JPQL_CMP + r"\s*$", before)
+                  or re.search(_JPQL_PATH + r"\s+(?:not\s+)?between\s+$", before, re.I)
+                  or re.search(_JPQL_PATH + r"\s+(?:not\s+)?between\s+(?::\w+|\?\d+)\s+and\s+$", before, re.I))
+            im = re.search(_JPQL_PATH + r"\s+(?:not\s+)?in\s*(?:\(\s*)?$", before, re.I)
+            if bm:
+                path = bm.group(1)
+            elif im:
+                path, is_in = im.group(1), True
+        if not path and re.search(_JPQL_STARTS, before, re.I):
+            am = re.match(r"\s*" + _JPQL_CMP + r"\s*([A-Za-z_]\w*(?:\.\w+)+)(?=" + _JPQL_ENDS + ")", after, re.I)
+            if am:
+                path = am.group(1)
+            elif re.match(r"\s*is\s+(?:not\s+)?null\b", after, re.I):
+                neutral = True
+        typ = None
+        if path:
+            ft = model.path_type(aliases, path)
+            if ft and not _COLLECTION_RX.match(ft[0]) and not (is_in and ft[1]):
+                typ = re.sub(r"<.*", "", ft[0]).rsplit(".", 1)[-1]
+                typ = _PRIMITIVE_BOX.get(typ, typ)
+        out.setdefault(name, []).append((m.start(), m.end(), typ, is_in, neutral))
+    return out
+
+
+def _param_target(occs: list) -> tuple[str, bool] | None:
+    """The one attribute type (and `in`) every occurrence of a parameter is compared with, None if unknown or mixed."""
+    kinds = {(o[2], o[3]) for o in occs if not o[4]}
+    return next(iter(kinds)) if len(kinds) == 1 and None not in {k[0] for k in kinds} else None
+
+
+def _param_arg_kind(typ: str | None, t: str) -> str | None:
+    """Normalized static type of a parameter value: Date (java.util), java.sql.Date, Timestamp, Time, Calendar,
+    LocalDateTime, Integer, int, ..., List<Integer>."""
+    if not typ:
+        return None
+    typ = typ.replace(" ", "").replace("java.lang.", "")
+    base = re.sub(r"<.*", "", typ)
+    simple = base.rsplit(".", 1)[-1]
+    if simple in ("List", "Collection", "Set", "ArrayList", "LinkedList", "HashSet", "LinkedHashSet", "TreeSet", "SortedSet"):
+        em = re.fullmatch(r"[\w.]+<([\w.]+)>", typ)
+        inner = _param_arg_kind(em.group(1), t) if em else None
+        return f"List<{inner}>" if inner else None
+    if base == "java.sql.Date" or base == "Date" and re.search(r"^\s*import\s+java\.sql\.Date\s*;", t, re.M):
+        return "java.sql.Date"
+    if simple in ("Calendar", "GregorianCalendar"):
+        return "Calendar"
+    return simple
+
+
+def _param_conversion(attr: str, is_in: bool, arg: str | None, hibernate: int, spel: bool) -> str | None:
+    """Conversion template of {x} from the argument type to the attribute's (null-safe in the SpEL variant), or None."""
+    if not arg or arg == attr:
+        return None
+    if not is_in and (attr, arg) in _PARAM_TEMPORAL:
+        return _PARAM_TEMPORAL[(attr, arg)][1 if spel else 0]
+    if hibernate >= 6 or attr not in _NUMBER_TYPES:
+        return None
+    if is_in:
+        em = re.fullmatch(r"List<(\w+)>", arg)
+        if not em or em.group(1) == attr or em.group(1) not in _PARAM_NUMERIC or attr not in _PARAM_NUMERIC:
+            return None
+        if spel:
+            return "{x}?.![" + _PARAM_NUMERIC[attr] + "Value()]"
+        return "{x}.stream().map(" + em.group(1) + "::" + _PARAM_NUMERIC[attr] + "Value).collect(java.util.stream.Collectors.toList())"
+    box = _PRIMITIVE_BOX.get(arg, arg)
+    if box not in _NUMBER_TYPES or box == attr:
+        return None
+    if arg in _PRIMITIVE_BOX:                    # a primitive: no null (SpEL sees it boxed, and has no casts)
+        if attr == "BigDecimal":
+            return "T(java.math.BigDecimal).valueOf({x})" if spel else "java.math.BigDecimal.valueOf({x})"
+        return "{x}." + _PARAM_NUMERIC[attr] + "Value()" if spel else f"({_PARAM_NUMERIC[attr]}) {{x}}"
+    if attr == "BigDecimal":
+        return ("{x} == null ? null : T(java.math.BigDecimal).valueOf({x}.longValue())" if spel
+                else "java.math.BigDecimal.valueOf({x}.longValue())")
+    return "{x}?." + _PARAM_NUMERIC[attr] + "Value()" if spel else "{x}." + _PARAM_NUMERIC[attr] + "Value()"
+
+
+def _string_constants(t: str) -> dict[str, str]:
+    """static final String NAME = "..." (+ "...")* of a class."""
+    out = {}
+    for m in re.finditer(r"\bstatic\s+final\s+String\s+(\w+)\s*=\s*((?:\"(?:\\.|[^\"\\])*\"|\"\"\".*?\"\"\"|\s|\+)+);", t, re.S):
+        parts = re.findall(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', m.group(2), re.S)
+        out[m.group(1)] = " ".join(a or b for a, b in parts)
+    return out
+
+
+def _named_queries(root: Path) -> dict[str, str]:
+    """name -> JPQL of the @NamedQuery annotations in the sources."""
+    out = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        for m in re.finditer(r"@(?:[\w.]+\.)?NamedQuery\s*\(", t):
+            e = balanced(t, m.end() - 1)
+            if e == -1:
+                continue
+            span = t[m.end():e]
+            nm = re.search(r"\bname\s*=\s*\"([^\"]+)\"", span)
+            if nm:
+                out[nm.group(1)] = " ".join(x for _, _, x in _query_argument_literals(span))
+    return out
+
+
+def _java_value_type(expr: str, code_before: str, getters: dict) -> tuple[str | None, bool]:
+    """(declared type, evaluable twice) of a value passed to setParameter: a variable, this.field, a getter call,
+    new X(...), a cast or a whole-number literal. Lambda parameters and other expressions: (None, False)."""
+    e = expr.strip()
+    if re.fullmatch(r"-?\d+", e):
+        return "int", True
+    if re.fullmatch(r"-?\d+[lL]", e):
+        return "long", True
+    m = re.fullmatch(r"(?:this\s*\.\s*)?([A-Za-z_$][\w$]*)", e)
+    if m:
+        stmt = code_before[max(code_before.rfind(";"), code_before.rfind("{"), code_before.rfind("}")) + 1:]
+        v = re.escape(m.group(1))
+        if re.search(rf"(?<![\w$]){v}\s*(?:\)\s*)?->|\(\s*[\w$,\s]*\b{v}\s*[,)]\s*->", stmt):
+            return None, False
+        return _declared_type(code_before, m.group(1)), True
+    m = re.fullmatch(r"new\s+([\w.]+)\s*\((?:[^()]|\([^()]*\))*\)", e)
+    if m:
+        return m.group(1), False
+    m = re.fullmatch(r"\(\s*([\w.]+)\s*\)\s*([\w$.]+(?:\s*\(\s*\))?)", e)
+    if m and m.group(1)[0].isupper():
+        return m.group(1), False
+    m = re.fullmatch(r"(?:[\w$]+\s*\.\s*)+(get\w+|is\w+)\s*\(\s*\)", e)
+    if m:
+        return getters.get(m.group(1)), False
+    return None, False
+
+
+def _null_safe(template: str, expr: str, simple: bool, primitive: bool, mask: str) -> str:
+    """The conversion applied to expr: as is for primitives, `x == null ? null : ...` for variables, otherwise
+    Optional.ofNullable(expr).map(v -> ...).orElse(null) (expr evaluated once)."""
+    e = expr.strip()
+    if primitive:
+        return template.replace("{x}", e)
+    if simple:
+        return f"{e} == null ? null : {template.replace('{x}', e)}"
+    var = next(v for v in ("d", "v", "value", "arg", "arg0", "param0") if not re.search(rf"(?<![\w$]){v}(?![\w$])", mask))
+    return f"java.util.Optional.ofNullable({e}).map({var} -> {template.replace('{x}', var)}).orElse(null)"
+
+
+_QUERY_CHAIN = ("setParameter", "setHint", "setMaxResults", "setFirstResult", "setFlushMode", "setLockMode")
+
+
+def _chained_set_parameters(mask: str, i: int) -> list[tuple[int, int]]:
+    """(open, close parenthesis) of the setParameter(...) calls in the chain of Query calls at mask[i] (.setX(..)...)."""
+    out = []
+    while True:
+        cm = re.match(r"\s*\.\s*(\w+)\s*\(", mask[i:])
+        if not cm or cm.group(1) not in _QUERY_CHAIN:
+            return out
+        o = i + cm.end() - 1
+        c = _match_close(mask, o)
+        if c < o:
+            return out
+        if cm.group(1) == "setParameter":
+            out.append((o, c))
+        i = c + 1
+
+
+def _variable_set_parameters(mask: str, var: str, start: int, end: int) -> list[tuple[int, int]]:
+    """setParameter(...) calls on the query variable var between start and end (until it is assigned again)."""
+    out = []
+    for m in re.finditer(rf"(?<![\w$.]){re.escape(var)}(?![\w$])", mask[start:end]):
+        at = start + m.end()
+        if re.match(r"\s*=(?!=)", mask[at:]):
+            break
+        out += _chained_set_parameters(mask, at)
+    return out
+
+
+def _block_end(mask: str, i: int) -> int:
+    depth = 0
+    for j in range(i, len(mask)):
+        if mask[j] == "{":
+            depth += 1
+        elif mask[j] == "}":
+            depth -= 1
+            if depth < 0:
+                return j
+    return len(mask)
+
+
+def _fix_set_parameter_types(t: str, rel_path: str, model, consts: dict, named: dict, getters: dict,
+                             hibernate: int) -> tuple[str, list[str]]:
+    mask = java_code_mask(t)
+    edits, changes, cache = [], [], {}
+    for qm in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
+        o = qm.end() - 1
+        c = _match_close(mask, o)
+        if c == -1:
+            continue
+        span = t[o + 1:c]
+        lits = _query_argument_literals(span)
+        first = re.match(r"\s*(\w+)\s*(?:,|$)", mask[o + 1:c])
+        if qm.group(1):
+            query = named.get(lits[0][2]) if len(lits) == 1 else None
+        elif lits:
+            query = " ".join(x for _, _, x in lits)
+        else:
+            query = consts.get(first.group(1)) if first else None
+        if not query:
+            continue
+        if query not in cache:
+            cache[query] = _param_occurrences(query, model)
+        occs = cache[query]
+        calls = _chained_set_parameters(mask, c + 1)
+        stmt_start = max(mask.rfind(";", 0, qm.start()), mask.rfind("{", 0, qm.start()), mask.rfind("}", 0, qm.start())) + 1
+        am = re.match(r"\s*(?:[\w.<>\[\], ?]+\s+)?(\w+)\s*=(?!=)", mask[stmt_start:qm.start()])
+        if am:
+            stmt_end = mask.find(";", c)
+            if stmt_end != -1:
+                calls += _variable_set_parameters(mask, am.group(1), stmt_end + 1, _block_end(mask, stmt_end + 1))
+        for so, sc in calls:
+            args = []
+            depth, a = 0, so + 1
+            for j in range(so + 1, sc + 1):
+                ch = mask[j]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}" and j < sc:
+                    depth -= 1
+                if (ch == "," and depth == 0) or j == sc:
+                    args.append((a, j))
+                    a = j + 1
+            if len(args) != 2:
+                continue
+            key = t[args[0][0]:args[0][1]].strip()
+            km = re.fullmatch(r'"(\w+)"|(\d+)', key)
+            if not km or (km.group(1) or km.group(2)) not in occs:
+                continue
+            target = _param_target(occs[km.group(1) or km.group(2)])
+            if not target:
+                continue
+            a0, a1 = args[1]
+            expr = t[a0:a1]
+            lead = len(expr) - len(expr.lstrip())
+            typ, simple = _java_value_type(expr, mask[:a0], getters)
+            arg = _param_arg_kind(typ, t)
+            conv = _param_conversion(target[0], target[1], arg, hibernate, spel=False)
+            if not conv:
+                continue
+            e = expr.strip()
+            if re.fullmatch(r"-?\d+[lL]?", e):
+                digits = e.rstrip("lL")
+                rep = {"Long": digits + "L", "Integer": digits, "Short": f"(short) {digits}"}.get(
+                    target[0], f"java.math.BigDecimal.valueOf({digits})")
+            else:
+                rep = _null_safe(conv, e, simple, arg in _PRIMITIVE_BOX, mask)
+            edits.append((a0 + lead, a0 + lead + len(e), rep))
+            changes.append(f"{rel_path}:{_line_of(t, so)}: setParameter({key}, {e}) - {arg} -> {target[0]}"
+                           + (" list" if target[1] else "") + " for the attribute it is compared with")
+    new = t
+    for a, b, rep in sorted(set(edits), reverse=True):
+        new = new[:a] + rep + new[b:]
+    return new, changes
+
+
+_SPECIAL_REPO_PARAMS = re.compile(r"(?:[\w.]+\.)?(?:Pageable|Sort|Limit|ScrollPosition|OffsetScrollPosition|KeysetScrollPosition|"
+                                  r"Class)(?:<.*>)?$")
+_DERIVED_OPS = sorted([(s, 0) for s in ("IsNotNull", "NotNull", "IsNull", "Null", "IsNotEmpty", "NotEmpty", "IsEmpty", "Empty",
+                                        "IsTrue", "True", "IsFalse", "False", "Exists")]
+                      + [(s, 2) for s in ("IsBetween", "Between")]
+                      + [(s, 1) for s in ("IsLessThanEqual", "LessThanEqual", "IsLessThan", "LessThan", "IsGreaterThanEqual",
+                                          "GreaterThanEqual", "IsGreaterThan", "GreaterThan", "IsBefore", "Before", "IsAfter",
+                                          "After", "IsNotLike", "NotLike", "IsLike", "Like", "IsStartingWith", "StartingWith",
+                                          "StartsWith", "IsEndingWith", "EndingWith", "EndsWith", "IsNotContaining",
+                                          "NotContaining", "NotContains", "IsContaining", "Containing", "Contains", "IsNot",
+                                          "Not", "Is", "Equals")]
+                      + [(s, 3) for s in ("IsNotIn", "NotIn", "IsIn", "In")], key=lambda x: -len(x[0]))
+
+
+def _repository_entity(mask: str) -> str | None:
+    """Entity of a Spring Data repository interface (first type argument of the Repository it extends)."""
+    m = re.search(r"\binterface\s+\w+(?:<[^{]*?>)?\s+extends\s+([^{]+)\{", mask)
+    if not m:
+        return None
+    rm = re.search(r"\b\w*Repository\s*<\s*([\w.]+)\s*,", m.group(1))
+    return rm.group(1).rsplit(".", 1)[-1] if rm else None
+
+
+def _method_signature(t: str, mask: str, i: int):
+    """The method declared at/after mask position i, skipping annotations: (start of its annotations, start of the
+    return type, name, open paren, close paren, end (after ';'), params [(start, end, type, name, @Param name)])."""
+    j = i
+    ann_start = None
+    while True:
+        am = re.match(r"\s*@[\w.]+\s*", mask[j:])
+        if not am:
+            break
+        ann_start = j + len(am.group(0)) - len(am.group(0).lstrip()) if ann_start is None else ann_start
+        j += am.end()
+        if mask[j:j + 1] == "(":
+            c = _match_close(mask, j)
+            if c < j:
+                return None
+            j = c + 1
+    sm = re.match(r"(\s*)((?:public\s+|abstract\s+)*)(<[^>]*>\s*)?([\w.]+(?:\s*<.*?>)?(?:\[\])?)\s+(\w+)\s*\(", mask[j:], re.S)
+    if not sm or sm.group(3) or "{" in sm.group(0):
+        return None
+    ret_start = j + sm.start(4) - (len(sm.group(2)) if sm.group(2) else 0)
+    o = j + sm.end() - 1
+    c = _match_close(mask, o)
+    end = re.match(r"\s*(?:throws\s+[\w.,\s]+)?;", mask[c + 1:]) if c > o else None
+    if not end:
+        return None
+    params, depth, a = [], 0, o + 1
+    for k in range(o + 1, c + 1):
+        ch = mask[k]
+        if ch in "(<[{":
+            depth += 1
+        elif ch in ")>]}" and k < c:
+            depth -= 1
+        if (ch == "," and depth == 0) or k == c:
+            raw = t[a:k]
+            if raw.strip():
+                pn = re.search(r"@(?:[\w.]+\.)?Param\s*\(\s*(?:value\s*=\s*)?\"(\w+)\"\s*\)", raw)
+                body = re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?|\bfinal\b", " ", raw).strip()
+                pm = re.fullmatch(r"(.+?)\s*(\.\.\.)?\s+(\w+)", body, re.S)
+                if not pm or pm.group(2):
+                    return None
+                params.append((a, k, " ".join(pm.group(1).split()), pm.group(3), pn.group(1) if pn else None))
+            a = k + 1
+    return (ann_start if ann_start is not None else j + len(sm.group(1)), ret_start, sm.group(5), o, c,
+            c + 1 + end.end(), params)
+
+
+def _derived_property_type(model, cls: str, prop: str):
+    """Type of a derived query's property (OwnerName -> owner.name, Owner_Name), as Spring Data resolves it."""
+    if "_" in prop:
+        path, cur = prop.split("_"), cls
+        ft = None
+        for part in path:
+            ft = model.field(cur, part[:1].lower() + part[1:]) if cur else None
+            if not ft:
+                return None
+            cm = _COLLECTION_RX.match(ft[0])
+            cur = (cm.group(1) if cm else ft[0]).rsplit(".", 1)[-1]
+        return ft
+    ft = model.field(cls, prop[:1].lower() + prop[1:])
+    if ft:
+        return ft
+    for k in range(len(prop) - 1, 0, -1):
+        if prop[k].isupper():
+            head = model.field(cls, prop[:1].lower() + prop[1:k])
+            if head:
+                cm = _COLLECTION_RX.match(head[0])
+                sub = _derived_property_type(model, (cm.group(1) if cm else head[0]).rsplit(".", 1)[-1], prop[k:])
+                if sub:
+                    return sub
+    return None
+
+
+def _derived_targets(model, entity: str, name: str) -> list | None:
+    """For a derived query method name: per bindable parameter (attribute type, `in`), or None if it cannot be read."""
+    m = re.fullmatch(r"(find|read|get|query|search|stream|count|exists|delete|remove)(\w*?)By([A-Z]\w*)", name)
+    if not m:
+        return None
+    pred = re.split(r"OrderBy(?=[A-Z])", m.group(3), maxsplit=1)[0]
+    out = []
+    for part in re.split(r"(?:And|Or)(?=[A-Z])", pred):
+        part = re.sub(r"(?:AllIgnoreCase|IgnoreCase|IgnoringCase)$", "", part)
+        n, prop = 1, part
+        for suffix, k in _DERIVED_OPS:
+            if part.endswith(suffix) and len(part) > len(suffix):
+                n, prop = k, part[:-len(suffix)]
+                break
+        ft = _derived_property_type(model, entity, prop)
+        typ = None
+        if ft and not _COLLECTION_RX.match(ft[0]):
+            typ = re.sub(r"<.*", "", ft[0]).rsplit(".", 1)[-1]
+            typ = _PRIMITIVE_BOX.get(typ, typ)
+        if n == 3:
+            out.append((typ, True))
+        else:
+            out += [(typ, False)] * n
+    return out
+
+
+def _derived_rename(name: str, taken: set) -> str | None:
+    """Another name that derives the same query: findByX -> findAllByX, findAllByX -> readAllByX, ..."""
+    m = re.fullmatch(r"(find|read|get|query|search|stream|count|exists|delete|remove)(\w*?)(By[A-Z]\w*)", name)
+    if not m:
+        return None
+    verb, subject, rest = m.groups()
+    cands = []
+    if not subject:
+        cands.append(f"{verb}All{rest}")
+    alts = {"delete": ["remove"], "remove": ["delete"], "count": [], "exists": []}.get(verb, ["read", "query", "find", "get"])
+    cands += [f"{v}{subject or 'All'}{rest}" for v in alts if v != verb]
+    return next((c for c in cands if c not in taken), None)
+
+
+def _fix_repository_parameter_types(t: str, rel_path: str, model, hibernate: int, impl_methods: set) -> tuple[str, list[str], list[str]]:
+    """@Query methods: a value of another type is converted in the query (SpEL :#{...}, the method stays as it is).
+    Derived query methods: the query method takes the attribute's type under a name that derives the same query, and
+    the original method becomes a default method that converts and delegates (callers and mocks keep working)."""
+    mask = java_code_mask(t)
+    entity = _repository_entity(mask)
+    if not entity or not re.search(r"\binterface\b", mask):
+        return t, [], []
+    edits, changes, todo = [], [], []
+    taken = set(re.findall(r"\b(\w+)\s*\(", mask))
+    handled = set()
+    for qm in re.finditer(r"@(?:[\w.]+\.)?Query\s*\(", mask):
+        o = qm.end() - 1
+        c = _match_close(mask, o)
+        if c < o:
+            continue
+        span = t[o + 1:c]
+        sig = _method_signature(t, mask, qm.start())
+        if not sig:
+            continue
+        handled.add(sig[1])
+        if re.search(r"\bnativeQuery\s*=\s*true", span):
+            continue
+        params = sig[6]
+        bindable = [p for p in params if not _SPECIAL_REPO_PARAMS.match(p[2])]
+        attrs = [("value|query", _query_argument_literals(span))]
+        cq = re.search(r"\bcountQuery\s*=\s*", span)
+        if cq:
+            rest = java_code_mask(span)[cq.end():]
+            stop = next((k for k in range(len(rest)) if rest[k] == "," and rest[:k].count("(") == rest[:k].count(")")),
+                        len(rest))
+            attrs.append(("countQuery", [(cq.end() + a, cq.end() + b, x) for a, b, x in
+                                         _query_argument_literals(span[cq.end():cq.end() + stop])]))
+        n = 0
+        for _, lits in attrs:
+            query, offs = "", []
+            for a, b, txt in lits:
+                offs.append(len(query))
+                query += txt + " "
+            for key, occs in _param_occurrences(query, model).items():
+                if key.isdigit():
+                    idx = int(key) - 1
+                    p = bindable[idx] if 0 <= idx < len(bindable) else None
+                    ref = f"[{params.index(p)}]" if p else None
+                    if p and params.index(p) != idx:
+                        continue
+                else:
+                    p = next((x for x in params if (x[4] or x[3]) == key), None)
+                    ref = f"#{key}" if p else None
+                if not p:
+                    continue
+                arg = _param_arg_kind(p[2], t)
+                for s0, s1, typ, is_in, neutral in occs:
+                    conv = _param_conversion(typ, is_in, arg, hibernate, spel=True) if typ and not neutral else None
+                    if not conv:
+                        continue
+                    for (a, b, txt), off in zip(lits, offs):
+                        if off <= s0 and s1 <= off + len(txt):
+                            f0 = o + 1 + a + (s0 - off)
+                            edits.append((f0, f0 + (s1 - s0), ("?" if key.isdigit() else ":") + "#{" + conv.replace("{x}", ref) + "}"))
+                            n += 1
+                            break
+        if n:
+            changes.append(f"{rel_path}:{_line_of(t, qm.start())}: @Query of {sig[2]}(): {n} parameter(s) converted to the "
+                           f"attribute's type in the query (SpEL)")
+    for mm in re.finditer(r"(?m)^[ \t]*(?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*(?:public\s+|abstract\s+)?[\w.]+(?:\s*<[^;{}()]*?>)?(?:\[\])?\s+"
+                          r"((?:find|read|get|query|search|stream|count|exists|delete|remove)\w*?By[A-Z]\w*)\s*\(", mask):
+        sig = _method_signature(t, mask, mm.start() + len(mm.group(0)) - len(mm.group(0).lstrip()))
+        if not sig or sig[1] in handled or sig[2] in impl_methods:
+            continue
+        params = sig[6]
+        bindable = [p for p in params if not _SPECIAL_REPO_PARAMS.match(p[2])]
+        targets = _derived_targets(model, entity, sig[2])
+        if targets is None or len(targets) != len(bindable):
+            continue
+        convs = []
+        for p, (typ, is_in) in zip(bindable, targets):
+            arg = _param_arg_kind(p[2], t)
+            conv = _param_conversion(typ, is_in, arg, hibernate, spel=False) if typ else None
+            convs.append((p, typ, is_in, arg, conv))
+        if not any(cv[4] for cv in convs):
+            continue
+        new_name = _derived_rename(sig[2], taken)
+        if not new_name:
+            todo.append(f"{rel_path}:{_line_of(t, sig[1])}: {sig[2]}() passes " + ", ".join(
+                f"{cv[3]} for {cv[1]}" for cv in convs if cv[4]) + " - Hibernate rejects that type (OpenJPA converted it); "
+                "give the parameter the attribute's type")
+            continue
+        taken.add(new_name)
+        line_start = t.rfind("\n", 0, sig[0]) + 1
+        indent = re.match(r"[ \t]*", t[line_start:]).group(0)
+        decl = t[sig[1]:sig[5]].strip()
+        ret = t[sig[1]:t.find(sig[2], sig[1])].strip()
+        new_params, call_args, imports = [], [], set()
+        for p in params:
+            cv = next((x for x in convs if x[0] is p), None)
+            ptype = p[2]
+            if cv and cv[4]:
+                if cv[2]:
+                    ptype = re.sub(r"<\s*[\w.]+\s*>", f"<{cv[1]}>", ptype)
+                else:
+                    ptype = cv[1]
+                if cv[1] in ("LocalDate", "LocalDateTime", "LocalTime"):
+                    imports.add(f"java.time.{cv[1]}")
+                elif cv[1] == "BigDecimal":
+                    imports.add("java.math.BigDecimal")
+                call_args.append(_null_safe(cv[4], p[3], True, cv[3] in _PRIMITIVE_BOX, mask))
+            else:
+                call_args.append(p[3])
+            new_params.append(f"{ptype} {p[3]}")
+        anns = t[sig[0]:sig[1]]
+        keep = "".join(a for a in re.findall(r"@(?:[\w.]+\.)?(?:Override|Deprecated)\b\s*", anns))
+        moved = re.sub(r"@(?:[\w.]+\.)?(?:Override|Deprecated)\b\s*", "", anns)
+        body = f"{'' if ret == 'void' else 'return '}{new_name}({', '.join(call_args)});"
+        text = (f"{keep}default {decl[:-1].rstrip()} {{\n{indent}    {body}\n{indent}}}\n\n"
+                f"{indent}{moved}{ret} {new_name}({', '.join(new_params)});")
+        edits.append((sig[0], sig[5], text))
+        edits.append((-1, -1, "|".join(sorted(imports))))
+        changes.append(f"{rel_path}:{_line_of(t, sig[1])}: derived query {sig[2]}({', '.join(p[2] for p in params)}) -> "
+                       f"{new_name}({', '.join(x.rsplit(' ', 1)[0] for x in new_params)}); {sig[2]}() stays as a default "
+                       f"method that converts the values")
+    imports = set()
+    for a, b, rep in edits:
+        if a == -1 and rep:
+            imports.update(rep.split("|"))
+    new = t
+    for a, b, rep in sorted((e for e in edits if e[0] != -1), reverse=True):
+        new = new[:a] + rep + new[b:]
+    for imp in sorted(imports):
+        new = add_import(new, imp)
+    return new, changes, todo
+
+
+def fix_query_parameter_types(root: Path, hibernate: int) -> tuple[list[str], list[str]]:
+    """Query parameters bound with another type than the attribute they are compared with: OpenJPA converted the value
+    (java.util.Date / Calendar / Timestamp -> LocalDate cut to the day, Date -> LocalDateTime, Time -> LocalTime,
+    LocalDateTime -> LocalDate; Integer <-> Long <-> Short <-> BigDecimal), Hibernate rejects it ('did not match expected
+    type' - numbers only on 5.6). Converted where the value's declared type and the attribute are known:
+    setParameter(...) on createQuery / createNamedQuery / a query variable, @Query methods (in the query, SpEL) and
+    derived query methods (a default method converts and delegates). Verified on OpenJPA 3.2 and Hibernate
+    5.6/6.6/7.4."""
+    changes, todo = [], []
+    model = named = getters = None
+    impl_methods = None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\bsetParameter\s*\(|@(?:[\w.]+\.)?Query\b|\binterface\s+\w+[^{]*Repository\s*<", t):
+            continue
+        if model is None:
+            model, named, getters = EntityModel(root), _named_queries(root), _getter_types(root)
+            impl_methods = set()
+            for q in java_sources(root):
+                if q.stem.endswith("Impl"):
+                    impl_methods.update(re.findall(r"\bpublic\s+[\w.<>\[\], ?]+\s+(\w+)\s*\(", java_code_mask(read(q) or "")))
+        if not model.entity:
+            return changes, todo
+        r = rel(p, root)
+        new, ch = _fix_set_parameter_types(t, r, model, _string_constants(t), named, getters, hibernate)
+        new, ch2, td = _fix_repository_parameter_types(new, r, model, hibernate, impl_methods)
+        if write_if_changed(p, t, new):
+            changes += ch + ch2
+        todo += td
+    return ([c + " - Hibernate rejects a value of another type ('did not match expected type'), OpenJPA converted it"
+             for c in changes], todo)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

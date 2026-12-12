@@ -66,6 +66,12 @@ public class ParentController {
     @GetMapping("/distinct")
     public String distinct() { return svc.parentNamesByChild() + " " + svc.ownedByOwnerName(); }
 
+    @GetMapping("/holidays")
+    public String holidays() { return svc.holidays(new java.util.GregorianCalendar(2024, 11, 25, 10, 30).getTime()); }
+
+    @GetMapping("/averages")
+    public String averages() { return svc.averages(); }
+
     @GetMapping("/dirty/{id}")
     public String dirty(@PathVariable long id) {
         Parent p = svc.plainRw(id);

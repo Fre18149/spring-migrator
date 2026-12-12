@@ -6,6 +6,7 @@
     <class>com.acme.legacy.Parent</class>
     <class>com.acme.legacy.Child</class>
     <class>com.acme.legacy.Owner</class>
+    <class>com.acme.legacy.Holiday</class>
     <exclude-unlisted-classes>true</exclude-unlisted-classes>
     <properties>
       <property name="openjpa.jdbc.SynchronizeMappings" value="buildSchema(ForeignKeys=true)"/>

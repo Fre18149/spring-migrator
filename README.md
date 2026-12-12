@@ -501,6 +501,24 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   associations in controllers into `Hibernate.isInitialized` checks (`== null`, `Objects.isNull`, `Optional.ofNullable`).
   Views (Thymeleaf, JSP, ...) that read lazy associations are listed: they need the association loaded in the service
   (`join fetch` / `@EntityGraph`);
+- query parameters of another type than the attribute: OpenJPA converted the value (`Date`, `java.sql.Date`, `Timestamp`
+  and `Calendar` for a `LocalDate` - cut to the day -, `Date`/`Timestamp` for a `LocalDateTime`, `Time` for a
+  `LocalTime`, `LocalDateTime` for a `LocalDate`, and on Hibernate 5.6 also `Integer`/`Long`/`Short`/`BigDecimal` and
+  `List<Integer>` for a `Long` attribute), Hibernate rejects it ("did not match expected type"). The tool converts the
+  value where it is bound: `setParameter(...)` gets the conversion in Java (null-safe; whole-number literals become
+  `5L`), a repository `@Query` gets it in the query as a Spring Data expression (`:#{#day == null ? null : ...}`, the
+  method and its callers stay as they are), a derived query method (`findByObservedBefore(Date)`) is renamed to one that
+  takes the attribute's type and the original becomes a `default` method that converts and delegates (callers and
+  Mockito stubs keep working). Methods implemented in a `*Impl` class are left alone;
+- `avg()` of an `Integer`/`Long`/`Short` attribute: OpenJPA returned the attribute's type with the fraction cut off
+  (7 and 8 -> `Integer 7`), Hibernate returns `Double 7.5` - `(Integer)` casts, `createQuery(q, Integer.class)` and
+  `select new Dto(..., avg(x))` fail. The tool writes `cast(avg(x) as integer|long|short)` where the result is read
+  (`createQuery`, `@NamedQuery`, `orm.xml`, query constants passed to `createQuery`, repository queries), which has
+  OpenJPA's type on every Hibernate version and, on DB2 (its cast cuts the fraction off), OpenJPA's value; H2 rounds
+  instead (7.5 -> 8). Repository methods declared as `Integer`/`Long`/`Short` (also in `Optional`/`List`) keep their
+  query: Spring Data converts Hibernate's `Double` to the declared type itself, cutting the fraction off as OpenJPA did,
+  on every database. `createQuery(q, Double.class)` keeps Hibernate's value. On DB2 also in comparisons (`having`,
+  subqueries): OpenJPA's `AVG` of an `INTEGER` column was a whole number there, Hibernate averages it as a double;
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
@@ -655,7 +673,13 @@ subqueries): rejected by the database on all three Hibernate versions, OpenJPA's
 rewrite. Entities over HTTP (lazy to-one and collections, `@Transient` getters, null checks of lazy associations in a
 controller, an entity changed after its transaction): Hibernate answers with HTTP 500, `[]` for `null`, loaded values and
 silent writes; after the tool's changes every answer is OpenJPA's - `examples/legacy-openjpa` checks both over HTTP in
-every stage.
+every stage. Parameters of another type (`Date`/`Timestamp`/`Calendar`/`Time` for `java.time` attributes, whole numbers
+of another width) through `setParameter`, `@Query` and derived repository methods: OpenJPA answers all of them, Hibernate
+5.6/6.6/7.4 reject them, after the tool's changes every call returns OpenJPA's rows. `avg()` of `Integer`/`Short`/`Long`
+attributes in untyped and typed queries, `Object[]` rows, constructor expressions (`Integer`, `int`, `Number`, `Object`
+parameters), aliases, subqueries, `having` and `order by`, and through repository methods returning `Integer`, `int`,
+`Long`, `Double`, `Object`, `Optional<Integer>`, `List<Integer>`, `List<Object[]>`: OpenJPA's result types on all three
+Hibernate versions after the rewrite; the sample checks both over HTTP in every stage.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
