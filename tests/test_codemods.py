@@ -2314,6 +2314,8 @@ class Hibernate5StorageTest(unittest.TestCase):
               "    private static final Boolean DEFAULT = true;\n    @Id private Long id;\n    @Column(nullable = false)\n"
               "    private boolean active;\n    private Instant createdAt;\n    OffsetDateTime seenAt;\n"
               "    @Transient private ZonedDateTime cached;\n}\n")
+    DOC = ("package a;\nimport javax.persistence.*;\n@Embeddable\npublic class Doc {\n    private java.time.Duration took;\n"
+           "    private Byte [] raw;\n    public Byte[] raw() { Byte[] copy = raw; return copy; }\n}\n")
 
     def project(self, files, migrate=True):
         pr = Project(files)
@@ -2327,7 +2329,7 @@ class Hibernate5StorageTest(unittest.TestCase):
 
     def test_db2_project_keeps_hibernate5_storage(self):
         pr = self.project({"pom.xml": pom("<dependency><groupId>com.ibm.db2</groupId><artifactId>jcc</artifactId></dependency>"),
-                           "src/main/java/a/Ev.java": self.ENTITY,
+                           "src/main/java/a/Ev.java": self.ENTITY, "src/main/java/a/Doc.java": self.DOC,
                            "src/main/resources/application.properties": "spring.datasource.url=jdbc:db2://db:50000/APP\n",
                            "src/test/resources/hibernate.properties": "hibernate.show_sql=true\n",
                            "src/test/resources/schema.sql": "create table ev (id bigint, active boolean not null); -- H2\n"})
@@ -2336,9 +2338,11 @@ class Hibernate5StorageTest(unittest.TestCase):
         self.assertIn("\nhibernate.type.preferred_boolean_jdbc_type=SMALLINT\n", hp)
         self.assertIn("\nhibernate.type.preferred_instant_jdbc_type=TIMESTAMP\n", hp)
         self.assertIn("\nhibernate.timezone.default_storage=NORMALIZE\n", hp)
+        self.assertIn("\nhibernate.type.preferred_duration_jdbc_type=BIGINT\n", hp)
+        self.assertIn("\nhibernate.type.wrapper_array_handling=LEGACY\n", hp)
         self.assertTrue(hp.startswith("# spring-migrate: booleans stay SMALLINT"), hp)
         self.assertIn("hibernate.type.preferred_instant_jdbc_type=TIMESTAMP", pr["src/test/resources/hibernate.properties"])
-        self.assertEqual(len(changes), 4, changes)
+        self.assertEqual(len(changes), 6, changes)
         self.assertEqual(len(todo), 1, todo)          # the BOOLEAN column of the test schema
         self.assertIn("src/test/resources/schema.sql", todo[0])
         self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))       # idempotent
@@ -2349,7 +2353,7 @@ class Hibernate5StorageTest(unittest.TestCase):
 
     def test_only_what_the_project_needs(self):
         pr = self.project({"pom.xml": pom("<dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId></dependency>"),
-                           "src/main/java/a/Ev.java": self.ENTITY,
+                           "src/main/java/a/Ev.java": self.ENTITY, "src/main/java/a/Doc.java": self.DOC,
                            "src/main/resources/application.yml": "spring:\n  jpa:\n    properties:\n      hibernate:\n"
                                                                  "        timezone:\n          default_storage: NORMALIZE_UTC\n"})
         changes, todo = sm.fix_hibernate5_storage(pr.root)
@@ -2357,7 +2361,8 @@ class Hibernate5StorageTest(unittest.TestCase):
         self.assertIn("hibernate.type.preferred_instant_jdbc_type=TIMESTAMP", hp)
         self.assertNotIn("preferred_boolean_jdbc_type", hp)                  # not DB2: booleans are the same in 5 and 6
         self.assertNotIn("default_storage", hp)                              # the project configures it itself
-        self.assertEqual((len(changes), todo), (1, []), changes)
+        self.assertIn("hibernate.type.wrapper_array_handling=LEGACY", hp)
+        self.assertEqual((len(changes), todo), (3, []), changes)      # Instant, Duration, Byte[]
         pr.close()
 
     def test_db2_boolean_ddl_and_projects_already_on_jakarta(self):

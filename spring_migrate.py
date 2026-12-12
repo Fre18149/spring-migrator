@@ -42,8 +42,9 @@ __version__ = "2.7.1"
 CHANGELOG = [
     ("2.7.1", "The existing rows keep their format on Hibernate 6/7 (when the migration started on javax.persistence): "
               "booleans stay SMALLINT 1/0 on DB2, Instant/OffsetDateTime/ZonedDateTime stay in the JVM time zone instead of "
-              "UTC - Hibernate's own settings in hibernate.properties, only for types the entities use and never over a "
-              "setting of the project; DB2 DDL that declares BOOLEAN columns is reported instead"),
+              "UTC, Duration stays BIGINT nanoseconds, Byte[]/Character[] attributes keep working - Hibernate's own settings in "
+              "hibernate.properties, only for types the entities use and never over a setting of the project; DB2 DDL that "
+              "declares BOOLEAN columns is reported instead"),
     ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
               "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
@@ -2761,9 +2762,10 @@ def fix_hibernate_legacy_settings(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
-# Hibernate 6/7 write three kinds of attributes differently from Hibernate 5 and OpenJPA, so the existing schema and its rows
+# Hibernate 6/7 map some attribute types differently from Hibernate 5 (and OpenJPA), so the existing schema and its rows
 # no longer match. Hibernate's own settings restore the old mapping (verified on Hibernate 6.6 and 7.4 against 5.6: same raw
-# values, ddl-auto=validate passes against SMALLINT/TIMESTAMP columns, HQL `= true` matches the SMALLINT 1).
+# values, ddl-auto=validate passes against the Hibernate 5 column types, HQL `= true` matches the SMALLINT 1).
+# Ordinal enums need nothing: TINYINT vs an INTEGER column passes validation, the values are the same.
 #   key, value, attribute types it is for, why (comment in hibernate.properties)
 _HIBERNATE5_STORAGE = (
     ("hibernate.type.preferred_boolean_jdbc_type", "SMALLINT", ("boolean", "Boolean"),
@@ -2771,16 +2773,24 @@ _HIBERNATE5_STORAGE = (
      "# BOOLEAN on DB2 11+ (schema validation fails, queries compare the SMALLINT columns with true/false)"),
     ("hibernate.type.preferred_instant_jdbc_type", "TIMESTAMP", ("Instant",),
      "Instant is written as a TIMESTAMP in the JVM time zone (hibernate.jdbc.time_zone if set), as Hibernate 5 did -\n"
-     "# Hibernate 6+ writes the UTC time, which shifts new rows against existing ones by the zone offset"),
+     "# Hibernate 6+ binds it in UTC, which shifts new rows against the existing ones by the zone offset on databases\n"
+     "# without time zone types (e.g. DB2)"),
     ("hibernate.timezone.default_storage", "NORMALIZE", ("OffsetDateTime", "ZonedDateTime", "OffsetTime"),
      "OffsetDateTime/ZonedDateTime are normalized to the JVM time zone (hibernate.jdbc.time_zone if set), as Hibernate 5\n"
-     "# did - Hibernate 6.2+ normalizes them to UTC, or expects TIMESTAMP WITH TIME ZONE columns where the database has them"),
+     "# did - Hibernate 6.2+ normalizes them to UTC on databases without time zone types (e.g. DB2), shifting new rows\n"
+     "# against the existing ones, and expects TIMESTAMP WITH TIME ZONE columns elsewhere"),
+    ("hibernate.type.preferred_duration_jdbc_type", "BIGINT", ("Duration",),
+     "Duration stays a BIGINT of nanoseconds, as Hibernate 5 created it - Hibernate 6+ expects NUMERIC(21)\n"
+     "# (same values, but schema validation fails)"),
+    ("hibernate.type.wrapper_array_handling", "LEGACY", ("Byte[]", "Character[]"),
+     "Byte[]/Character[] attributes are stored like byte[]/char[] (VARBINARY/VARCHAR), as in Hibernate 5 - Hibernate\n"
+     "# 6.2+ refuses to start with them; not needed any more once they are byte[]/char[]"),
 )
 _DB2_HINT_RX = re.compile(r"jdbc:db2:|\bDB2\w*Dialect\b|\bcom\.ibm\.db2\b|\bdb2jcc\w*|<artifactId>\s*jcc\s*</artifactId>|"
                           r"\bDB2Dictionary\b|\bMODE=DB2\b|\bDb2Container\b|\bspring\.jpa\.database\s*[=:]\s*[\"']?db2\b", re.I)
 # a field of an entity class: annotations, modifiers, type, name (static/transient fields do not match)
 _ENTITY_FIELD_RX = re.compile(r"(?m)^[ \t]*((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s+)*)(?:(?:private|protected|public|final)\s+)*"
-                              r"([\w.]+)(?:\s*<[^;=(){}]*>)?\s+\w+\s*(?:=[^;]*)?;")
+                              r"([\w.]+(?:\s*<[^;=(){}]*>)?(?:\s*\[\s*\])*)\s+\w+\s*(?:=[^;]*)?;")
 
 
 def _entity_attribute_types(root: Path) -> set[str]:
@@ -2793,7 +2803,7 @@ def _entity_attribute_types(root: Path) -> set[str]:
         mask = java_code_mask(t)
         for m in _ENTITY_FIELD_RX.finditer(mask):
             if mask.count("{", 0, m.start()) - mask.count("}", 0, m.start()) == 1 and "Transient" not in m.group(1):
-                out.add(m.group(2).rsplit(".", 1)[-1])
+                out.add(re.sub(r"<.*>|\s+", "", m.group(2)).rsplit(".", 1)[-1])
     return out
 
 

@@ -168,12 +168,16 @@ After the 3.5 recipes:
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
 * **Existing rows keep their format** (when the migration starts on `javax.persistence`, i.e. Hibernate 5 or OpenJPA
   wrote the data): Hibernate 6/7 map booleans to `BOOLEAN` on DB2 11+ (the existing columns are `SMALLINT` 1/0, so
-  `ddl-auto=validate` fails and queries compare them with `true`/`false`), write `Instant` as UTC and normalize
-  `OffsetDateTime`/`ZonedDateTime` to UTC (Hibernate 5 used the JVM time zone - new rows would be shifted against the
-  existing ones by the zone offset). Hibernate's own settings for the old mapping go into `hibernate.properties`:
+  `ddl-auto=validate` fails and queries compare them with `true`/`false`), bind `Instant` in UTC and normalize
+  `OffsetDateTime`/`ZonedDateTime` to UTC (Hibernate 5 used the JVM time zone - on databases without time zone types,
+  such as DB2, new rows would be shifted against the existing ones by the zone offset), expect `NUMERIC(21)` for
+  `Duration` (Hibernate 5: `BIGINT` nanoseconds) and refuse to start with `Byte[]`/`Character[]` attributes.
+  Hibernate's own settings for the old mapping go into `hibernate.properties`:
   `hibernate.type.preferred_boolean_jdbc_type=SMALLINT` (DB2 only; when your DDL declares `BOOLEAN` columns it is
-  reported instead), `hibernate.type.preferred_instant_jdbc_type=TIMESTAMP`, `hibernate.timezone.default_storage=NORMALIZE`
-  - each only for attribute types your entities use, never over a setting of your own, and not again after you removed it
+  reported instead), `hibernate.type.preferred_instant_jdbc_type=TIMESTAMP`, `hibernate.timezone.default_storage=NORMALIZE`,
+  `hibernate.type.preferred_duration_jdbc_type=BIGINT`, `hibernate.type.wrapper_array_handling=LEGACY` - each only for
+  attribute types your entities use, never over a setting of your own, and not again after you removed it. Ordinal
+  enums need nothing (Hibernate 6 accepts the existing `INTEGER` columns)
 * springdoc kept consistent: OpenRewrite moves springdoc code to 2.x packages already in the Boot 2.7 stage and only
   upgrades springdoc dependencies that carry their own version. The tool keeps code and dependency on the same line
   after every stage (1.x on Boot 2.7, 2.x on 3.5, 3.x on 4.x): artifact renames (`springdoc-openapi-ui` ->
@@ -573,7 +577,10 @@ the tool (no manual fixes):
 (Zuul, Ribbon rules and settings, Hystrix commands, opaque/HMAC/SSO OAuth2, `OAuth2RestTemplate`, PEM signing keys,
 Undertow, YAML editing, ID pinning modes, dialects, CI images, wrappers, ...). The generated code (authorization server
 keys, `OAuth2RestTemplate` replacement, LoadBalancer configuration, Resilience4j commands) was also compiled and run
-against the real Spring Security, Spring Cloud and Resilience4j jars.
+against the real Spring Security, Spring Cloud and Resilience4j jars. The settings that keep the Hibernate 5 format of
+existing rows were checked on Hibernate 6.6 and 7.4 against 5.6 (DB2's column types and Hibernate's UTC binding
+emulated on H2): same raw values in the columns, `ddl-auto=validate` passes, `= true` matches a `SMALLINT` 1; and a
+full `migrate` of a Boot 2.7 project whose test pins the stored values stays green up to 4.1.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
