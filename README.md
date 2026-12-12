@@ -732,6 +732,11 @@ changes and returns each parent once with OpenJPA's counts; OpenJPA's own paging
 the joined rows: page 2 of 2 returned the parent of page 1 again, total 4 for 3 parents) is not replicated. On
 Hibernate 7.4.15 a paged collection fetch returned every row after the same query had run once without paging (query
 plan cache); paged fetch-join queries get `hibernate.query.plan.cacheable=false` on Boot 4, which returns the page.
+Long runs: on a generated project with 6,800 Java files and 32 Boot applications the tool's own steps (OpenJPA
+conversion, post-fixes of the 3.5 and 4.1 stages) take about 2 minutes instead of 7 before 2.7.6 (same edits, file by
+file); all fixes ran on thousands of damaged Java files (cut off, quotes, brackets and comment markers removed or added,
+long runs of repeated tokens) without hanging; a JVM that waits forever is stopped with its thread dump, one that
+computes without output is not.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).

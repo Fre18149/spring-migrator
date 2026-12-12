@@ -4599,6 +4599,34 @@ class HangGuardTest(unittest.TestCase):
         self.assertEqual(3, sm._match_close("x (y", 2))                   # never closed: the last index
         self.assertEqual(0, sm._match_close("x", 0))                      # no bracket: i itself
 
+    def test_method_headers_are_found_in_linear_time(self):
+        """A 30 KB one-line string literal (all blanks in the mask) took the old method expression hours."""
+        import time
+        lit = "x" * 30000
+        src = ("@Service\n@Transactional\npublic class S {\n"
+               f'    private static final String SQL = "{lit}";\n'
+               "    static final int[] IDS = {" + "1, " * 5000 + "};\n"
+               "    @Autowired private FooRepository repo;\n"
+               "    public @Nullable String plain() { return null; }\n"
+               "    public static <T extends Comparable<T>> List<T> sorted(List<T> in) throws java.io.IOException, X { return in; }\n"
+               "    @Operation(responses = @ApiResponse(content = @Content(schema = @Schema(implementation = Foo.class))))\n"
+               "    public Foo update(Long id) {\n"
+               "        Foo foo = repo.findById(id).orElseThrow();\n"
+               f'        foo.setName("{lit}"); // {lit}\n'
+               "        return repo.save(foo);\n"
+               "    }\n"
+               "    S(Long id) { }\n"
+               "    Runnable r = new Runnable() { public void run() { } };\n"
+               "}\n")
+        t = time.perf_counter()
+        heads = [m.group("name") for m in sm._method_heads(sm.java_code_mask(src))]
+        found = sm.analyze_redundant_merges(src, {"Foo"}, {}, {})
+        nested = sm.analyze_redundant_merges("class A {\n" + "void f() {" * 3000, {"Foo"}, {}, {})   # never closed
+        self.assertLess(time.perf_counter() - t, 3)
+        self.assertEqual(["plain", "sorted", "update", "S", "run"], heads)
+        self.assertEqual([("return", "foo", "save", "return foo;")], [(f[0], f[3], f[4], f[5]) for f in found])
+        self.assertEqual([], nested)
+
     def test_a_failing_fix_is_reported_not_fatal(self):
         pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
         log_dir = Path(tempfile.mkdtemp())

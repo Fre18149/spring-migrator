@@ -35,11 +35,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.7"
+__version__ = "2.7.8"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.8", "Runs that did not finish: finding the methods of a Java file (for the save()/merge() analysis) took time "
+              "that grew with the cube of the longest run of blanks - a long string literal or comment, blanked while "
+              "scanning, took minutes to hours per file; it is linear now (7,143 files: 1,041 s -> 1.5 s, same results). "
+              "Two more scans of that kind (factory methods that persist, TreeSet sorting) are linear too"),
     ("2.7.7", "A build or OpenRewrite run that prints nothing but keeps the CPU busy (OpenRewrite on a large project) "
               "is not taken for hung: it gets up to three times the idle limit; one that waits without CPU use is "
               "stopped as before"),
@@ -3907,7 +3911,8 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
                 continue
             b0 = m.end() - 1
             body = mask[b0:_match_close(mask, b0)]
-            for pm in re.finditer(r"(?:^|[;{}]\s*)(?:[\w.<>?, ]+\s+)?([\w$]+\s*=\s*)?[\w$.()]+\s*\.\s*(?:persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
+            for pm in re.finditer(r"(?:^|[;{}]\s*)(?:(?:final\s+)?[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+)?([\w$]+\s*=\s*)?"
+                                  r"[\w$.()]+\s*\.\s*(?:persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
                 v = pm.group(2)
                 if re.search(rf"\breturn\s+{re.escape(v)}\s*;", body[pm.end():]):
                     factories[name] = f"{rel(p, root)}:{_line_of(t, b0 + pm.start())}"
@@ -4007,9 +4012,81 @@ def fix_bulk_update_entities(root: Path) -> tuple[list[str], list[str]]:
 # --------------------------------------------------------------------------- #
 _LOAD_EXPR = re.compile(r"\.\s*(?:findById\s*\(.*\)\s*\.\s*(?:get|orElseThrow|orElseGet|orElse)|getById|getReferenceById|getOne"
                         r"|getReference|find|load\w*|find\w*By\w*|get\w*By\w*|getSingleResult|merge)\s*\(")
-_METHOD_RX = re.compile(r"(?P<pre>(?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:(?:public|protected|private|static|final|"
-                        r"synchronized|abstract|default)\s+)*(?:<[^>]+>\s+)?[\w.<>\[\],? ]+?\s+(?P<name>\w+)\s*\((?P<params>[^;{}]*)\)"
-                        r"\s*(?:throws\s+[\w.,\s]+)?\{")
+# Method and constructor headers. The annotations (arguments of any nesting) and modifiers before a member are skipped
+# by a scanner; _HEAD_RX matches the rest - type parameters, the type (one name with generics and array brackets, no
+# blanks outside <...>; none for a constructor), the name, parameters and throws up to the `{` - and is only tried
+# where a member can start. The earlier single expression, tried at every position with a type that could contain
+# blanks, took minutes on one long string literal (blanked to spaces in the mask) and more with every comment line.
+_GENERIC = r"<(?:[^<>;{}()]|<(?:[^<>;{}()]|<[^<>;{}()]*>)*>)*>"
+_HEAD_RX = re.compile(rf"(?:{_GENERIC}\s*)?(?:[\w$.]+(?:\s*{_GENERIC})?(?:\s*\[\s*\])*\s+)?"
+                      r"(?P<name>\w+)\s*\((?P<params>[^;{}]*)\)\s*(?:throws\s+[\w.,\s]+)?\{")
+_MEMBER_START_RX = re.compile(r"\A|[;{}]")
+_ANNOTATION_RX = re.compile(r"@(?!interface\b)[\w.]+\s*")
+_MODIFIER_RX = re.compile(r"(?:public|protected|private|static|final|synchronized|abstract|default|strictfp)\s+")
+_WS_RX = re.compile(r"\s*")
+_CLASS_KEYWORD_RX = re.compile(r"class\s+\w")
+
+
+def _bracket_closes(mask: str, pair: str = "()") -> dict[int, int]:
+    """{index of each opening bracket: index of its closing one} for one kind of bracket in a masked source - what
+    _match_close finds, for all of them in one pass. Brackets that are never closed are left out."""
+    out, stack = {}, []
+    for m in re.finditer(f"[{re.escape(pair)}]", mask):
+        if m.group() == pair[0]:
+            stack.append(m.start())
+        elif stack:
+            out[stack.pop()] = m.start()
+    return out
+
+
+def _member_prefixes(mask: str):
+    """(i, j) for each place in a masked source where a declaration can start - the beginning and after `;`, `{`, `}` -
+    with mask[i:j] its annotations and modifiers. Linear in the size of the source."""
+    closes = None
+    for b in _MEMBER_START_RX.finditer(mask):
+        i = j = _WS_RX.match(mask, b.end()).end()
+        while True:
+            a = _ANNOTATION_RX.match(mask, j)
+            if a:
+                j = a.end()
+                if mask.startswith("(", j):
+                    closes = closes if closes is not None else _bracket_closes(mask)
+                    j = _WS_RX.match(mask, closes.get(j, len(mask) - 1) + 1).end()
+                continue
+            a = _MODIFIER_RX.match(mask, j)
+            if not a:
+                break
+            j = a.end()
+        yield i, j
+
+
+class _MethodHead:
+    """A method header for analyze_redundant_merges: group('pre') - its annotations and modifiers -, group('name'),
+    group('params') and end(), the index behind its `{`."""
+    __slots__ = ("pre", "m")
+
+    def __init__(self, pre: str, m):
+        self.pre, self.m = pre, m
+
+    def group(self, name: str) -> str:
+        return self.pre if name == "pre" else self.m.group(name)
+
+    def end(self) -> int:
+        return self.m.end()
+
+
+def _method_heads(mask: str):
+    """The method and constructor headers of a masked source, outer before inner ones; linear in its size."""
+    done = 0
+    for i, j in _member_prefixes(mask):
+        if i < done:
+            continue
+        m = _HEAD_RX.match(mask, j)
+        if m:
+            done = m.end()
+            yield _MethodHead(mask[i:j], m)
+
+
 _SAVE_STMT = re.compile(r"(?:(?P<decl>[A-Z][\w.<>]*\s+)?(?P<lhs>[\w$]+)\s*=\s*|(?P<ret>return\s+))?(?P<recv>(?:this\s*\.\s*)?[\w$]+"
                         r"(?:\s*\(\s*\))?)\s*\.\s*(?P<op>save|saveAndFlush|merge)\s*\(\s*(?P<var>[\w$]+)\s*\)\s*;")
 
@@ -4056,13 +4133,17 @@ def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dic
     mask = java_code_mask(text)
     out = []
     class_tx = None
-    for cm in re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)+)(?:(?:public|final|abstract)\s+)*class\s+\w+", mask):
-        class_tx = class_tx or _tx_ok(cm.group(1))
-    for mm in _METHOD_RX.finditer(mask):
-        if mm.group("name") in ("if", "for", "while", "switch", "catch", "synchronized", "return", "new"):
+    for i, j in _member_prefixes(mask):
+        if j > i and _CLASS_KEYWORD_RX.match(mask, j):
+            class_tx = class_tx or _tx_ok(mask[i:j])
+    braces = _bracket_closes(mask, "{}")
+    for mm in _method_heads(mask):
+        if mm.group("name") in ("if", "for", "while", "switch", "catch", "synchronized", "return", "new", "try"):
             continue
         b0 = mm.end() - 1
-        b1 = _match_close(mask, b0)
+        if b0 not in braces:
+            continue                                 # never closed: the file does not compile here - leave it alone
+        b1 = braces[b0]
         body = mask[b0:b1]
         tx = _tx_ok(mm.group("pre"))
         tx = class_tx if tx is None else tx
@@ -4651,7 +4732,7 @@ def report_treeset_sorting(root: Path) -> tuple[list[str], list[str]]:
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
         mask = java_code_mask(t)
-        for m in re.finditer(r"new\s+TreeSet\s*<[^>]*>\s*\(\s*([\w$.:()\s]+?)\s*\)\s*;", mask):
+        for m in re.finditer(r"new\s+TreeSet\s*<[^>]*>\s*\(\s*([\w$.:()](?:[\w$.:()\s]*[\w$.:()])?)\s*\)\s*;", mask):
             body_end = mask.find("}", m.end())
             if re.search(r"\.\s*addAll\s*\(", mask[m.end():body_end]) and re.search(r"new\s+(?:ArrayList|LinkedList)\s*<", mask[m.end():body_end]):
                 todo.append(f"{rel(p, root)}:{_line_of(t, m.start())}: a list is sorted through new TreeSet<>({_norm(m.group(1))[:40]}): "
