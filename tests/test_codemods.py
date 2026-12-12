@@ -3324,3 +3324,85 @@ class UTest {
         self.assertNotIn("import static org.junit.Assert.assertNull;", t)
         self.assertIn("  void stillManaged() {\n    Unternehmen unt = repo.loadById(id);\n    assertThat(unt.getAdressen()).isNull();", t)
         pr.close()
+
+
+class Jackson2JsonTest(unittest.TestCase):
+    APP = """
+        package a;
+
+        @SpringBootApplication
+        public class App {}
+        """
+    PERSON = """
+        package a.dto;
+
+        import java.util.Locale;
+        import lombok.Data;
+
+        @Data
+        public class Person {
+            private String PLZ;
+            private String name;
+            private Locale locale;
+
+            public enum Kind { A, B }
+        }
+        """
+    DTO = """
+        package a.dto;
+
+        public class Dto {
+            private String url;
+            public String getURL() { return url; }
+            public void setURL(String url) { this.url = url; }
+            public String getName() { return url; }
+            public static String getXY() { return null; }
+            @JsonProperty("ab") public String getAB() { return null; }
+        }
+        """
+
+    def test_names(self):
+        for s, j2, j3 in (("URL", "url", "URL"), ("SVNummer", "svnummer", "SVNummer"), ("xValue", "xValue", None), ("Name", "name", "name")):
+            self.assertEqual((j2, j3), (sm._jackson2_name(s), sm._jackson3_name(s)), s)
+
+    def test_property_and_configuration(self):
+        pr = Project({"pom.xml": pom(), "src/main/java/a/App.java": self.APP, "src/main/java/a/dto/Person.java": self.PERSON,
+                      "src/main/java/a/dto/Dto.java": self.DTO, "src/main/resources/application.properties": "server.port=8080\n"})
+        renamed, locales = sm._jackson3_differences(pr.root)
+        self.assertEqual(["Dto.getURL()", "Dto.setURL()", "Person.PLZ (Lombok)"], sorted(renamed))
+        self.assertEqual(["Person.locale"], locales)
+        changes, todo = sm.fix_jackson2_json(pr.root)
+        self.assertEqual((2, []), (len(changes), todo))
+        self.assertIn("spring.jackson.use-jackson2-defaults=true", pr["src/main/resources/application.properties"])
+        java = pr["src/main/java/a/Jackson2JsonConfiguration.java"]
+        for part in ("package a;", "builder.accessorNaming(new Jackson2Naming());", "public AccessorNamingStrategy forBuilder(",
+                     'addModule(new SimpleModule("jackson2-locale").addSerializer(Locale.class, ToStringSerializer.instance))',
+                     "import tools.jackson.databind.annotation.JsonPOJOBuilder;"):
+            self.assertIn(part, java)
+        self.assertEqual(([], []), sm.fix_jackson2_json(pr.root))
+        (pr.root / "src/main/java/a/Jackson2JsonConfiguration.java").unlink()      # removed on purpose: stays removed
+        self.assertEqual(([], []), sm.fix_jackson2_json(pr.root))
+        pr.close()
+
+    def test_only_applications_with_json(self):
+        mod = ("<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>{}</artifactId>"
+               "<dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>{}</artifactId></dependency>"
+               "</dependencies></project>")
+        pr = Project({"pom.xml": "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging>"
+                                 "<modules><module>web</module><module>batch</module></modules></project>",
+                      "web/pom.xml": mod.format("web", "spring-boot-starter-web"), "batch/pom.xml": mod.format("batch", "spring-boot-starter-batch"),
+                      "web/src/main/java/a/App.java": self.APP, "web/src/main/java/a/dto/Dto.java": self.DTO,
+                      "batch/src/main/java/b/App.java": self.APP.replace("package a;", "package b;")})
+        changes, _ = sm.fix_jackson2_json(pr.root)
+        self.assertTrue(pr.exists("web/src/main/java/a/Jackson2JsonConfiguration.java"))
+        self.assertFalse(pr.exists("batch/src/main/java/b/Jackson2JsonConfiguration.java"))
+        self.assertFalse(pr.exists("batch/src/main/resources/application.properties"))
+        self.assertEqual(2, len(changes))
+        pr.close()
+
+    def test_stays_on_jackson2(self):
+        pr = Project({"pom.xml": pom("<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-jackson2</artifactId></dependency>"),
+                      "src/main/java/a/App.java": self.APP, "src/main/java/a/dto/Dto.java": self.DTO})
+        self.assertEqual(([], []), sm.fix_jackson2_json(pr.root))
+        self.assertFalse(pr.exists("src/main/java/a/Jackson2JsonConfiguration.java"))
+        pr.close()

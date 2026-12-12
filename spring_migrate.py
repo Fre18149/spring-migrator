@@ -43,7 +43,9 @@ CHANGELOG = [
     ("2.7.2", "Logins made in code (controllers, custom login filters) are saved in the session again - Spring Security 6 "
               "lost them with the next request. Maven builds that do not inherit spring-boot-starter-parent compile with "
               "-parameters (maven.compiler.parameters): Spring Framework 6.1+ needs the names for injection by parameter "
-              "name, @RequestParam/@PathVariable without a name, SpEL #names and @Query :names"),
+              "name, @RequestParam/@PathVariable without a name, SpEL #names and @Query :names. Boot 4: JSON as with "
+              "Jackson 2 (spring.jackson.use-jackson2-defaults, plus a generated Jackson2JsonConfiguration for property "
+              "names of acronym/lower-case accessors and the Locale format where the code has them)"),
     ("2.7.1", "The existing rows keep their format on Hibernate 6/7 (when the migration started on javax.persistence): "
               "booleans stay SMALLINT 1/0 on DB2, Instant/OffsetDateTime/ZonedDateTime stay in the JVM time zone instead of "
               "UTC, Duration stays BIGINT nanoseconds, Byte[]/Character[] attributes keep working - Hibernate's own settings in "
@@ -683,6 +685,10 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         xc_, xt_ = fix_security_context_save(root)
         changes += xc_
         todo_extra += xt_
+        if boot_line.startswith("4"):
+            jc_, jt_ = fix_jackson2_json(root)
+            changes += jc_
+            todo_extra += jt_
         changes += fix_batch5_launcher(root)
         changes += fix_response_error_handler(root)
     changes += fix_hibernate_props(root, db2_platform)
@@ -8023,6 +8029,241 @@ def fix_security_context_save(root: Path) -> tuple[list[str], list[str]]:
                        f"Security 6 only saves those of its own login filters; {names} log(s) users in")
     if done != set(state.get("security_context_saves") or []):
         write_state(root, security_context_saves=sorted(done))
+    return changes, todo
+
+
+_JACKSON2_JSON_CLASS = "Jackson2JsonConfiguration"
+_JACKSON2_NAMING_JAVA = """
+    /**
+     * Jackson 2's naming rule: the upper-case letters at the start of the name after get/set/is (or a builder's prefix)
+     * in lower case - getURL() is "url", getSVNummer() "svnummer", getxValue() "xValue".
+     */
+    static class Jackson2Naming extends DefaultAccessorNamingStrategy.Provider {
+
+        Jackson2Naming() {
+            super("set", "with", "get", "is", null);
+        }
+
+        @Override
+        public AccessorNamingStrategy forPOJO(MapperConfig<?> config, AnnotatedClass valueClass) {
+            return new Names(config, valueClass, _setterPrefix, _getterPrefix, _isGetterPrefix);
+        }
+
+        @Override
+        public AccessorNamingStrategy forBuilder(MapperConfig<?> config, AnnotatedClass builderClass, BeanDescription valueType) {
+            AnnotationIntrospector introspector = config.getAnnotationIntrospector();
+            String prefix = valueType == null ? null : introspector.findBuilderPrefix(config, valueType.getClassInfo());
+            if (prefix == null) {
+                JsonPOJOBuilder.Value builder = introspector.findPOJOBuilderConfig(config, builderClass);
+                prefix = builder == null ? _withPrefix : builder.withPrefix;
+            }
+            return new Names(config, builderClass, prefix, _getterPrefix, _isGetterPrefix);
+        }
+
+        static class Names extends DefaultAccessorNamingStrategy {
+
+            Names(MapperConfig<?> config, AnnotatedClass forClass, String mutatorPrefix, String getterPrefix, String isGetterPrefix) {
+                super(config, forClass, mutatorPrefix, getterPrefix, isGetterPrefix, null);
+            }
+
+            @Override
+            protected String stdManglePropertyName(String basename, int offset) {
+                int end = basename.length();
+                if (end == offset) {
+                    return null;
+                }
+                StringBuilder name = new StringBuilder(end - offset);
+                int i = offset;
+                for (; i < end; i++) {
+                    char c = basename.charAt(i);
+                    char lower = Character.toLowerCase(c);
+                    if (c == lower) {
+                        break;
+                    }
+                    name.append(lower);
+                }
+                return name.append(basename, i, end).toString();
+            }
+        }
+    }
+"""
+
+
+def _jackson2_json_java(pkg: str, naming: list[str], locales: list[str]) -> str:
+    """The generated JsonMapperBuilderCustomizer: Jackson 2's property names and/or Locale format, as the code needs."""
+    def ev(items):
+        return ", ".join(items[:4]) + (f" and {len(items) - 4} more" if len(items) > 4 else "")
+    imports = ["org.springframework.boot.jackson.autoconfigure.JsonMapperBuilderCustomizer",
+               "org.springframework.context.annotation.Bean", "org.springframework.context.annotation.Configuration"]
+    doc, body = [], []
+    if naming:
+        imports += ["tools.jackson.databind.AnnotationIntrospector", "tools.jackson.databind.BeanDescription",
+                    "tools.jackson.databind.annotation.JsonPOJOBuilder", "tools.jackson.databind.cfg.MapperConfig",
+                    "tools.jackson.databind.introspect.AccessorNamingStrategy",
+                    "tools.jackson.databind.introspect.AnnotatedClass", "tools.jackson.databind.introspect.DefaultAccessorNamingStrategy"]
+        doc += [" * <p>Property names as Jackson 2 derived them from getters and setters. Jackson 3 follows the JavaBeans rules:",
+                ' * getURL() became "URL" (was "url"), getSVNummer() "SVNummer" (was "svnummer"), and accessors with a',
+                " * lower-case letter after get/set/is (getxValue()) are no properties any more - clients would see other names and",
+                f" * the values they send would be dropped. Found in: {ev(naming)}."]
+        body.append("builder.accessorNaming(new Jackson2Naming());")
+    if locales:
+        imports += ["java.util.Locale", "tools.jackson.databind.module.SimpleModule", "tools.jackson.databind.ser.std.ToStringSerializer"]
+        doc += [" * <p>Locale values as Jackson 2 wrote them (de_DE; Jackson 3 writes the language tag de-DE). Found in: "
+                f"{ev(locales)}."]
+        body.append('builder.addModule(new SimpleModule("jackson2-locale").addSerializer(Locale.class, ToStringSerializer.instance));')
+    imports.sort(key=lambda i: (not i.startswith("java."), i))
+    lines = [f"package {pkg};", ""] + [f"import {i};" for i in imports] + [
+        "", "/**", " * Added by spring-migrate: JSON as the application wrote and read it with Jackson 2.", *doc,
+        " * Remove this class once the clients use the Jackson 3 format.", " */",
+        "@Configuration(proxyBeanMethods = false)", f"class {_JACKSON2_JSON_CLASS} {{", "", "    @Bean",
+        "    JsonMapperBuilderCustomizer jackson2Json() {"]
+    if len(body) == 1:
+        lines.append(f"        return builder -> {body[0][:-1]};")
+    else:
+        lines += ["        return builder -> {"] + [f"            {b}" for b in body] + ["        };"]
+    lines.append("    }")
+    return "\n".join(lines) + "\n" + (_JACKSON2_NAMING_JAVA if naming else "") + "}\n"
+
+
+_NOT_JSON_CLASS_RX = re.compile(r"@(?:Service|Component|Repository|Controller|RestController|Configuration|ControllerAdvice|"
+                                r"RestControllerAdvice|SpringBootApplication|Mapper)\b")
+_FIRST_TYPE_RX = re.compile(r"(@interface|\bclass|\binterface|\benum|\brecord)\s+\w")
+_LOMBOK_ACCESSORS_RX = re.compile(r"@(?:lombok\.)?(?:Data|Value|Getter|Setter)\b")
+
+
+def _jackson2_name(s: str) -> str:
+    """Jackson 2: the leading upper-case letters lower-cased (URL -> url, SVNummer -> svnummer)."""
+    i = 0
+    while i < len(s) and s[i].isupper():
+        i += 1
+    return s[:i].lower() + s[i:]
+
+
+def _jackson3_name(s: str) -> str | None:
+    """Jackson 3 (JavaBeans rules): unchanged when the first two letters are upper case, else the first one lower-cased;
+    None (no property) when the name does not start with an upper-case letter."""
+    if not s or not s[0].isupper():
+        return None
+    return s if len(s) > 1 and s[1].isupper() else s[0].lower() + s[1:]
+
+
+def _jackson3_differences(root: Path) -> tuple[list[str], list[str]]:
+    """(accessors, locales) of classes that may be JSON: getters/setters (hand-written or generated by Lombok) whose
+    property Jackson 3 names differently than Jackson 2, as 'Class.getURL()' / 'Class.sVNummer (Lombok)', and Locale
+    properties (Jackson 3 writes the language tag)."""
+    found, locales = [], []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        mask = java_code_mask(t)
+        first = _FIRST_TYPE_RX.search(mask)       # the file's own type: interfaces, enums and annotations are no JSON
+        if not first or first.group(1) not in ("class", "record") or _NOT_JSON_CLASS_RX.search(mask):
+            continue
+        cls = p.stem
+        lm = re.search(r"(?<![\w.])(?:java\.util\.)?Locale\s+(get\w*\s*\(\s*\)|\w+\s*[;=])", mask)
+        if lm:
+            locales.append(cls + "." + re.sub(r"[\s;=]", "", lm.group(1)))
+        if re.search(r"@(?:lombok\.experimental\.)?Accessors\s*\(", mask):
+            continue
+        for m in re.finditer(r"\b(get|set|is)(\w+)\s*\(([^()]*)\)\s*(?:throws[^{;]*)?\{", mask):
+            head = mask[max(mask.rfind(";", 0, m.start()), mask.rfind("}", 0, m.start()), mask.rfind("{", 0, m.start())) + 1:m.start()]
+            if re.search(r"\bstatic\b", head) or re.search(r"@Json(?:Property|Ignore|Getter|Setter|AnyGetter|AnySetter|Value)\b",
+                                                          t[m.start() - len(head):m.start()]):
+                continue
+            prefix, s, params = m.group(1), m.group(2), m.group(3).strip()
+            rtype = re.sub(r"@\w+(?:\([^)]*\))?|\b(?:public|protected|private|final|synchronized|abstract|default)\b", "", head).strip()
+            if prefix == "set" and (not params or "," in params) or prefix != "set" and (params or not rtype or rtype == "void") \
+                    or prefix == "is" and rtype not in ("boolean", "Boolean"):
+                continue
+            if _jackson3_name(s) != _jackson2_name(s):
+                found.append(f"{cls}.{prefix}{s}()")
+        if not _LOMBOK_ACCESSORS_RX.search(mask):
+            continue
+        class_level = re.search(r"@(?:lombok\.)?(?:Data|Value|Getter|Setter)\b[^;{]*?\bclass\s", mask)
+        for m in re.finditer(r"(?m)^[ \t]*((?:@[\w.]+(?:\([^)]*\))?\s+)*)(?:private|protected|public)\s+((?:final|transient|volatile)\s+)*"
+                             r"(?!static\b)([\w.<>\[\], ?]+?)\s+(\w+)\s*(?:=[^;]*)?;", mask):
+            if not class_level and not re.search(r"@(?:lombok\.)?(?:Getter|Setter)\b", m.group(1)):
+                continue
+            name, typ = m.group(4), m.group(3).strip()
+            s = name[2:] if typ == "boolean" and re.match(r"is[A-Z]", name) else name[:1].upper() + name[1:]
+            if _jackson3_name(s) != _jackson2_name(s):
+                found.append(f"{cls}.{name} (Lombok)")
+    return found, locales
+
+
+def _module_closure(root: Path, mod: Path) -> set[Path]:
+    """mod and the modules of this build it depends on, directly or through each other (Maven artifactIds of the build,
+    Gradle project(':x') references), with the parent POMs of the build they inherit dependencies from."""
+    arts = {pom_coords(read(b) or "")[1]: b.parent for b in build_files(root) if b.name == "pom.xml"}
+    out, todo = set(), [mod]
+    while todo:
+        m = todo.pop()
+        bf = module_build_file(m)
+        if m in out or not bf:
+            continue
+        out.add(m)
+        t = read(bf) or ""
+        if bf.name == "pom.xml":
+            todo += [arts[a] for _, _, _, a in pom_dependency_blocks(t) if a in arts]
+            todo += [a.parent for a in reactor_ancestors(root, bf)[1:]]
+        else:
+            todo += [root / g.replace(":", "/") for g in re.findall(r"project\s*\(\s*(?:path\s*[:=]\s*)?['\"]:?([\w\-.:]+)['\"]", t)]
+            todo.append(root)
+    return out
+
+
+def _uses_boot_json(root: Path, mod: Path) -> bool:
+    """Boot's Jackson support (spring-boot-jackson) is on the application's classpath: a web or JSON starter in its build
+    or the modules it depends on, or controllers that answer with JSON."""
+    mods = _module_closure(root, mod)
+    builds = "".join(read(module_build_file(m)) or "" for m in mods)
+    if re.search(r"spring-boot-starter-(?:web|webmvc|webflux|json|jackson|websocket|hateoas|data-rest|jersey)\b|"
+                 r"spring-boot-jackson\b", builds):
+        return True
+    return any(re.search(r"@RestController\b|@ResponseBody\b", java_code_mask(read(p) or ""))
+               for p in java_sources(root, main_only=True) if module_of(p, root) in mods)
+
+
+def fix_jackson2_json(root: Path) -> tuple[list[str], list[str]]:
+    """Boot 4 serializes with Jackson 3, whose defaults change what clients see and what they may send (verified over HTTP
+    against Boot 3.5): properties sorted alphabetically, java.util.Date/Calendar written with 'Z' instead of '+00:00',
+    null for a primitive and trailing tokens after the JSON rejected with 400. spring.jackson.use-jackson2-defaults=true
+    is Boot's switch back. Jackson 3 also names acronym and lower-case accessors (getURL(), getxValue(), Lombok fields
+    like sVNummer) by the JavaBeans rules and writes Locale as a language tag - where the code has such properties, a
+    generated JsonMapperBuilderCustomizer keeps Jackson 2's names and Locale format."""
+    changes, todo = [], []
+    builds = "".join(read(b) or "" for b in build_files(root))
+    if re.search(r"spring-boot(?:-starter)?-jackson2\b", builds):
+        return changes, todo                      # stays on Jackson 2 on purpose
+    state = read_state(root)
+    done = state.get("jackson2_json") or {}
+    renamed, locales = None, None
+    for mod, pkg, app in boot_apps(root):
+        if not _uses_boot_json(root, mod):
+            continue                              # no Boot JSON support in this application: nothing to keep (and to compile)
+        if renamed is None:
+            renamed, locales = _jackson3_differences(root)
+        key = rel(mod / "src/main/resources", root) if mod != root else "src/main/resources"
+        if key not in done.get("defaults", []) and not any(
+                ConfigFile(f).get("spring.jackson.use-jackson2-defaults") is not None
+                for f in config_files(root, include_test=False) if module_of(f, root) == mod):
+            c = main_config(root, mod)
+            c.put("spring.jackson.use-jackson2-defaults", "true",
+                  comment="spring-migrate: JSON as with Jackson 2 - property order, date format, null for primitives, trailing "
+                          "content (Jackson 3 changed these defaults)")
+            if c.save():
+                changes.append(f"{rel(c.path, root)}: spring.jackson.use-jackson2-defaults=true - Jackson 3 sorts properties "
+                               f"alphabetically, writes dates with 'Z' and rejects null for primitives and trailing content")
+            done.setdefault("defaults", []).append(key)
+        target = app.parent / f"{_JACKSON2_JSON_CLASS}.java"
+        if (renamed or locales) and pkg and not target.exists() and rel(target, root) not in done.get("config", []):
+            write_file(target, _jackson2_json_java(pkg, renamed, locales))
+            what = " and ".join(x for x, on in (("property names", renamed), ("Locale format", locales)) if on)
+            changes.append(f"{rel(target, root)}: JSON {what} of Jackson 2 kept ({', '.join((renamed + locales)[:4])}"
+                           f"{', ...' if len(renamed + locales) > 4 else ''}) - Jackson 3 names acronym and lower-case "
+                           f"accessors by the JavaBeans rules and writes Locale as language tag")
+            done.setdefault("config", []).append(rel(target, root))
+    if done != (state.get("jackson2_json") or {}):
+        write_state(root, jackson2_json=done)
     return changes, todo
 
 
