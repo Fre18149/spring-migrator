@@ -294,6 +294,127 @@ class OAuth2Test(unittest.TestCase):
         pr.close()
 
 
+    RT_CONFIG = """
+        package a;
+        import org.springframework.boot.context.properties.ConfigurationProperties;
+        import org.springframework.context.annotation.Bean;
+        import org.springframework.context.annotation.Configuration;
+        import org.springframework.security.oauth2.client.OAuth2RestTemplate;
+        import org.springframework.security.oauth2.client.token.grant.client.ClientCredentialsResourceDetails;
+        import org.springframework.security.oauth2.config.annotation.web.configuration.EnableOAuth2Client;
+        import org.springframework.web.client.RestTemplate;
+        @Configuration
+        @EnableOAuth2Client
+        public class Clients {
+            @Bean
+            @ConfigurationProperties(prefix = "backend.oauth2")
+            public ClientCredentialsResourceDetails backendResourceDetails() {
+                return new ClientCredentialsResourceDetails();
+            }
+
+            @Bean
+            public OAuth2RestTemplate backendRestTemplate(ClientCredentialsResourceDetails backendResourceDetails) {
+                OAuth2RestTemplate template = new OAuth2RestTemplate(backendResourceDetails);
+                template.setErrorHandler(new Handler());
+                return template;
+            }
+
+            @Bean
+            public RestTemplate plainRestTemplate() {
+                return new RestTemplate();
+            }
+        }
+        """
+
+    def test_oauth2_rest_template_client_credentials(self):
+        pr = Project({"pom.xml": pom(self.DEP), "src/main/java/a/Clients.java": self.RT_CONFIG,
+                      "src/main/java/a/Svc.java": "package a;\nimport lombok.RequiredArgsConstructor;\n"
+                                                  "import org.springframework.security.oauth2.client.OAuth2RestTemplate;\n"
+                                                  "@RequiredArgsConstructor\npublic class Svc {\n"
+                                                  "    private final OAuth2RestTemplate backend;\n"
+                                                  "    String get() { return backend.getForObject(\"/x\", String.class); }\n}\n",
+                      "src/main/resources/application.yml": "backend:\n  oauth2:\n    clientId: svc\n    client-secret: s\n"
+                                                            "    access-token-uri: http://auth/oauth/token\n    scope: read,write\n",
+                      "src/main/resources/application-prod.yml": "backend:\n  oauth2:\n    client-secret: prod\n"})
+        changes, todo = sm.cm_legacy_oauth2(pr.root)
+        c = pr["src/main/java/a/Clients.java"]
+        self.assertIn("public RestTemplate backendRestTemplate(ClientRegistrationRepository clientRegistrations, "
+                      "OAuth2AuthorizedClientService authorizedClients) {", c)
+        self.assertIn("RestTemplate template = new RestTemplate();\n        template.setErrorHandler(new Handler());", c)
+        self.assertIn("new AuthorizedClientServiceOAuth2AuthorizedClientManager(clientRegistrations, authorizedClients));", c)
+        self.assertIn('oauth2.setClientRegistrationIdResolver(request -> "backend");', c)
+        self.assertIn("template.getInterceptors().add(oauth2);\n        return template;", c)
+        self.assertNotIn("ResourceDetails", c)  # the details bean only fed the template
+        self.assertNotIn("EnableOAuth2Client", c)
+        self.assertNotIn("import org.springframework.security.oauth2.client.RestTemplate", c)
+        self.assertNotIn("ConfigurationProperties", c)
+        self.assertIn("import org.springframework.security.oauth2.client.web.client.OAuth2ClientHttpRequestInterceptor;", c)
+        y = pr["src/main/resources/application.yml"]
+        self.assertIn("spring.security.oauth2.client.registration.backend.client-id: ${backend.oauth2.clientId}", y)
+        self.assertIn("spring.security.oauth2.client.registration.backend.client-secret: ${backend.oauth2.client-secret}", y)
+        self.assertIn("spring.security.oauth2.client.provider.backend.token-uri: ${backend.oauth2.access-token-uri}", y)
+        self.assertIn("spring.security.oauth2.client.registration.backend.authorization-grant-type: client_credentials", y)
+        self.assertIn("spring.security.oauth2.client.registration.backend.scope: read,write", y)
+        self.assertIn("client-secret: prod", pr["src/main/resources/application-prod.yml"])  # profile value still applies
+        s = pr["src/main/java/a/Svc.java"]
+        self.assertIn('@Qualifier("backendRestTemplate") RestTemplate backend;', s)  # a second RestTemplate bean exists
+        self.assertIn("Qualifier", pr["lombok.config"])
+        self.assertFalse([x for x in todo if "OAuth2RestTemplate" in x], todo)
+        pr.close()
+
+    def test_oauth2_rest_template_from_legacy_boot_properties(self):
+        pr = Project({"pom.xml": pom(self.DEP),
+                      "src/main/java/a/Cfg.java": """
+                          package a;
+                          import org.springframework.context.annotation.Bean;
+                          import org.springframework.security.oauth2.client.OAuth2ClientContext;
+                          import org.springframework.security.oauth2.client.OAuth2RestTemplate;
+                          import org.springframework.security.oauth2.client.resource.OAuth2ProtectedResourceDetails;
+                          public class Cfg {
+                              @Bean
+                              public OAuth2RestTemplate oauth2RestTemplate(OAuth2ProtectedResourceDetails details, OAuth2ClientContext context) {
+                                  return new OAuth2RestTemplate(details, context);
+                              }
+                          }
+                          """,
+                      "src/main/resources/application.properties":
+                          "security.oauth2.client.client-id=svc\nsecurity.oauth2.client.client-secret=s\n"
+                          "security.oauth2.client.access-token-uri=http://auth/oauth/token\nsecurity.oauth2.client.grant-type=client_credentials\n"})
+        changes, todo = sm.cm_legacy_oauth2(pr.root)
+        c = pr["src/main/java/a/Cfg.java"]
+        self.assertIn('oauth2.setClientRegistrationIdResolver(request -> "legacy");', c)
+        self.assertNotIn("OAuth2ClientContext", c)
+        self.assertNotIn("OAuth2ProtectedResourceDetails", c)
+        props = pr["src/main/resources/application.properties"]
+        self.assertIn("spring.security.oauth2.client.registration.legacy.authorization-grant-type=client_credentials", props)
+        self.assertFalse([x for x in todo if "OAuth2RestTemplate" in x or "legacy" in x], todo)
+        pr.close()
+
+    def test_oauth2_rest_template_all_or_nothing(self):
+        cfg = self.RT_CONFIG.replace("return new ClientCredentialsResourceDetails();",
+                                     "ClientCredentialsResourceDetails d = new ClientCredentialsResourceDetails();\n"
+                                     "                d.setClientId(props.clientId());\n                return d;")
+        pr = Project({"pom.xml": pom(self.DEP), "src/main/java/a/Clients.java": cfg})
+        changes, todo = sm.cm_oauth2_rest_template(pr.root)
+        self.assertEqual(changes, [])
+        self.assertIn("new OAuth2RestTemplate(backendResourceDetails)", pr["src/main/java/a/Clients.java"])
+        self.assertTrue([x for x in todo if "left unchanged everywhere" in x], todo)
+        pr.close()
+
+    def test_sso_without_own_configure(self):
+        pr = Project({"pom.xml": pom(self.DEP),
+                      "src/main/java/a/App.java": "package a;\nimport org.springframework.boot.autoconfigure.security.oauth2.client.EnableOAuth2Sso;\n"
+                                                  "@EnableOAuth2Sso\npublic class App {}\n",
+                      "src/main/java/a/Sec.java": "package a;\npublic class Sec {\n    @Bean\n"
+                                                  "    public SecurityFilterChain chain(HttpSecurity http) throws Exception {\n"
+                                                  "        return http.build();\n    }\n}\n"})
+        changes, todo = sm.cm_legacy_oauth2(pr.root)
+        self.assertIn("http.oauth2Login(Customizer.withDefaults());", pr["src/main/java/a/Sec.java"])
+        self.assertNotIn("EnableOAuth2Sso", pr["src/main/java/a/App.java"])
+        self.assertFalse([x for x in todo if "oauth2Login" in x], todo)
+        pr.close()
+
+
 class JpaTest(unittest.TestCase):
     def test_jpql_positional(self):
         pr = Project({"src/main/java/a/Repo.java": """

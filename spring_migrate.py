@@ -5820,6 +5820,393 @@ def _rs_chain_method(body: str, mode: str) -> str:
             + f"        http.oauth2ResourceServer(oauth2 -> {dsl});\n        return http.build();\n    }}")
 
 
+# ---- legacy OAuth2RestTemplate -> RestTemplate + OAuth2ClientHttpRequestInterceptor --------------------------------
+LEGACY_DETAILS = {"ClientCredentialsResourceDetails": "client_credentials", "AuthorizationCodeResourceDetails": "authorization_code",
+                  "ResourceOwnerPasswordResourceDetails": "password", "OAuth2ProtectedResourceDetails": None,
+                  "BaseOAuth2ProtectedResourceDetails": None}
+_DETAILS_RX = "|".join(LEGACY_DETAILS)
+# legacy resource-details property (relaxed: lower case, no dashes) -> spring.security.oauth2.client.<part>.<id>.<key>
+LEGACY_DETAILS_PROPS = {"clientid": ("registration", "client-id"), "clientsecret": ("registration", "client-secret"),
+                        "accesstokenuri": ("provider", "token-uri"), "userauthorizationuri": ("provider", "authorization-uri")}
+LEGACY_DETAILS_SETTERS = {"setClientId": "clientid", "setClientSecret": "clientsecret", "setAccessTokenUri": "accesstokenuri",
+                          "setUserAuthorizationUri": "userauthorizationuri"}
+# OAuth2RestTemplate API that RestTemplate does not have
+LEGACY_REST_ONLY = r"getAccessToken|getOAuth2ClientContext|getResource|setAccessTokenProvider|setRetryBadAccessTokens|setAuthenticator"
+_LEGACY_CLIENT_IMPORTS = (r"org\.springframework\.security\.oauth2\.client\.(?:OAuth2RestTemplate|OAuth2RestOperations|OAuth2ClientContext|"
+                          r"DefaultOAuth2ClientContext|token\.[\w.]+|resource\.[\w.]+)|org\.springframework\.security\.oauth2\.common\.AuthenticationScheme|"
+                          r"org\.springframework\.security\.oauth2\.config\.annotation\.web\.configuration\.EnableOAuth2Client")
+_ANNOS = r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s+)*)(?:(?:public|protected|private)\s+)?"
+_NEW_INTERCEPTOR_IMPORTS = (
+    ("OAuth2ClientHttpRequestInterceptor", "org.springframework.security.oauth2.client.web.client.OAuth2ClientHttpRequestInterceptor"),
+    ("AuthorizedClientServiceOAuth2AuthorizedClientManager", "org.springframework.security.oauth2.client.AuthorizedClientServiceOAuth2AuthorizedClientManager"),
+    ("OAuth2AuthorizedClientService", "org.springframework.security.oauth2.client.OAuth2AuthorizedClientService"),
+    ("OAuth2AuthorizedClientManager", "org.springframework.security.oauth2.client.OAuth2AuthorizedClientManager"),
+    ("OAuth2AuthorizedClientRepository", "org.springframework.security.oauth2.client.web.OAuth2AuthorizedClientRepository"),
+    ("ClientRegistrationRepository", "org.springframework.security.oauth2.client.registration.ClientRegistrationRepository"),
+    ("RestTemplate", "org.springframework.web.client.RestTemplate"),
+    ("RestOperations", "org.springframework.web.client.RestOperations"))
+
+
+def _param_decl(param: str) -> tuple[str, str]:
+    """'@Qualifier("x") final Foo<Bar> name' -> ('Foo<Bar>', 'name')."""
+    s = param.strip()
+    while (m := re.match(r"@[\w.]+\s*", s)):
+        k = m.end()
+        if k < len(s) and s[k] == "(":
+            k = balanced(s, k) + 1
+        s = s[k:].lstrip()
+    s = re.sub(r"^final\s+", "", s)
+    parts = s.rsplit(None, 1)
+    return (parts[0], parts[1]) if len(parts) == 2 else ("", s)
+
+
+def _bean_methods(text: str, types: str):
+    """(match, params_start, params_end, body_open, body_close) for @Bean methods returning one of `types` (regex)."""
+    for m in re.finditer(_ANNOS + r"(?:static\s+)?(" + types + r")\s+(\w+)\s*\(", text):
+        if "@Bean" not in m.group(1):
+            continue
+        pk = m.end() - 1
+        pe = balanced(text, pk)
+        tail = re.match(r"\s*(?:throws\s+[\w.,\s]+)?\{", text[pe + 1:]) if pe != -1 else None
+        if not tail:
+            continue
+        ob = pe + tail.end()
+        yield m, pk, pe, ob, balanced(text, ob, "{", "}")
+
+
+def _registration_id(bean: str) -> str:
+    base = re.sub(r"(?:OAuth2|Oauth2)?(?:Protected)?(?:Resource)?(?:Details)?$", "", bean) or bean
+    return re.sub(r"(?<!^)(?=[A-Z])", "-", base).lower()
+
+
+def _setter_value(expr: str, text: str) -> str | None:
+    """A setter argument as a property value: a literal, a @Value("${..}") field (kept as placeholder) or a literal list."""
+    expr = expr.strip()
+    if re.fullmatch(r'"(?:[^"\\]|\\.)*"', expr):
+        return unquote_java(expr)
+    m = re.fullmatch(r"(?:this\.)?(\w+)", expr)
+    if m:
+        vm = re.search(r'@Value\s*\(\s*"(\$\{[^"]+\})"\s*\)\s*(?:private|protected|public)?\s*(?:final\s+)?[\w.<>]+\s+'
+                       + re.escape(m.group(1)) + r"\s*[;=]", text)
+        return vm.group(1) if vm else None
+    m = re.fullmatch(r"(?:Arrays\.asList|List\.of|Collections\.singletonList)\s*\((.*)\)", expr, re.S)
+    if m:
+        items = [unquote_java(x.strip()) for x in split_top_level(m.group(1))]
+        return ",".join(items) if items and all(i is not None for i in items) else None
+    return None
+
+
+def _legacy_details_beans(root: Path, srcs: list[tuple[Path, str]]) -> tuple[dict, list[str]]:
+    """@Bean methods returning legacy resource details -> {bean: {grant, regid, props, path, method, ...}}."""
+    beans, todo = {}, []
+    for p, t in srcs:
+        for m, pk, pe, ob, e in _bean_methods(t, _DETAILS_RX):
+            body = t[ob + 1:e]
+            name = m.group(3)
+            info = {"grant": LEGACY_DETAILS[m.group(2)], "regid": _registration_id(name), "props": {}, "path": p, "method": name}
+            cp = next((ann_attr(a, "prefix") or ann_attr(a, "value") for _, _, a in annotation_spans(m.group(1), "ConfigurationProperties")), None)
+            if cp:
+                info["prefix"] = unquote_java(cp)
+            ok = pe == pk + 1 or not t[pk + 1:pe].strip()
+            for sm_ in re.finditer(r"\b\w+\.(set\w+)\s*\(", body):
+                k = sm_.end() - 1
+                arg = body[k + 1:balanced(body, k)]
+                setter = sm_.group(1)
+                v = _setter_value(arg, t)
+                if setter == "setId" and v and not v.startswith("${"):
+                    info["regid"] = v
+                elif setter == "setGrantType" and v:
+                    info["grant"] = v
+                elif setter == "setScope" and v is not None:
+                    info["scope"] = v
+                elif setter == "setClientAuthenticationScheme":
+                    info["auth_method"] = "client_secret_post" if re.search(r"\bform\b", arg) else "client_secret_basic"
+                elif setter == "setAuthenticationScheme":
+                    if not re.search(r"\bheader\b", arg):
+                        todo.append(f"{rel(p, root)}: {name}() sent the access token as {arg.strip()} - "
+                                    f"OAuth2ClientHttpRequestInterceptor sends a Bearer header")
+                elif setter in LEGACY_DETAILS_SETTERS and v is not None:
+                    info["props"][LEGACY_DETAILS_SETTERS[setter]] = v
+                elif setter != "setTokenName":
+                    ok = False
+            if ok:
+                beans[name] = info
+            else:
+                info["unreadable"] = True
+                beans[name] = info
+                todo.append(f"{rel(p, root)}: {name}() builds its client details from values spring-migrate cannot read - "
+                            f"define spring.security.oauth2.client.registration.{info['regid']}.* by hand")
+    return beans, todo
+
+
+def _legacy_details_config(root: Path, info: dict) -> list[str]:
+    """Registration/provider properties for one resource details bean, in the main config of its module. Values bound
+    with @ConfigurationProperties become placeholders on the legacy keys: every profile file and environment variable
+    that set them still does."""
+    rid = info["regid"]
+    reg, prov = f"spring.security.oauth2.client.registration.{rid}", f"spring.security.oauth2.client.provider.{rid}"
+    values = dict(info["props"])
+    prefix = info.get("prefix")
+    scope = info.get("scope")
+    method = info.get("auth_method")
+    if prefix:
+        found: dict[str, str] = {}
+        for f in config_files(root, include_test=False):
+            c = ConfigFile(f)
+            for e in c.keys_matching(re.escape(prefix) + r"\."):
+                k = e["key"][len(prefix) + 1:].replace("-", "").replace("_", "").lower()
+                if k in LEGACY_DETAILS_PROPS:
+                    found.setdefault(k, e["key"])
+                elif k == "scope" and scope is None:
+                    scope = e["value"]
+                elif re.fullmatch(r"scope\[\d+\]", k) and scope is None:
+                    scope = ",".join(x["value"] for x in c.keys_matching(re.escape(prefix) + r"\.scope\[\d+\]$"))
+                elif k == "clientauthenticationscheme" and method is None:
+                    method = "client_secret_post" if e["value"].strip().lower() == "form" else "client_secret_basic"
+        for k, legacy in found.items():
+            values.setdefault(k, "${" + legacy + "}")
+        for k, kebab in (("clientid", "client-id"), ("clientsecret", "client-secret"), ("accesstokenuri", "access-token-uri")):
+            values.setdefault(k, "${" + prefix + "." + kebab + "}")
+    c = main_config(root, module_of(info["path"], root))
+    if c.get(f"{reg}.authorization-grant-type") is not None:
+        return []
+    comment = f"spring-migrate: was the {info['method']}() resource details of an OAuth2RestTemplate"
+    for k, (part, key) in LEGACY_DETAILS_PROPS.items():
+        if k in values:
+            c.put(f"{reg if part == 'registration' else prov}.{key}", values[k], comment=comment)
+            comment = None
+    c.put(f"{reg}.provider", rid)
+    c.put(f"{reg}.authorization-grant-type", info["grant"] or "client_credentials")
+    if scope:
+        c.put(f"{reg}.scope", scope)
+    if method and method != "client_secret_basic":
+        c.put(f"{reg}.client-authentication-method", method)
+    if info["grant"] == "authorization_code":
+        c.put(f"{reg}.redirect-uri", "{baseUrl}/login/oauth2/code/{registrationId}")
+    return [f"{rel(c.path, root)}: OAuth2 client registration '{rid}' (from {info['method']}())"] if c.save() else []
+
+
+def _oauth2_interceptor_lines(var: str, rid: str, grant: str) -> list[str]:
+    if grant == "authorization_code":
+        return ["OAuth2ClientHttpRequestInterceptor oauth2 = new OAuth2ClientHttpRequestInterceptor(authorizedClientManager);",
+                f"oauth2.setClientRegistrationIdResolver(request -> \"{rid}\");",
+                "oauth2.setAuthorizationFailureHandler(OAuth2ClientHttpRequestInterceptor.authorizationFailureHandler(authorizedClientRepository));",
+                f"{var}.getInterceptors().add(oauth2);"]
+    return ["// client credentials need no web request: tokens are kept in the OAuth2AuthorizedClientService",
+            "OAuth2ClientHttpRequestInterceptor oauth2 = new OAuth2ClientHttpRequestInterceptor(",
+            "        new AuthorizedClientServiceOAuth2AuthorizedClientManager(clientRegistrations, authorizedClients));",
+            f"oauth2.setClientRegistrationIdResolver(request -> \"{rid}\");",
+            "oauth2.setAuthorizationFailureHandler(OAuth2ClientHttpRequestInterceptor.authorizationFailureHandler(authorizedClients));",
+            f"{var}.getInterceptors().add(oauth2);"]
+
+
+def _rewrite_oauth2_rest_bean(t: str, m, pk: int, pe: int, ob: int, e: int, rid: str, grant: str) -> str | None:
+    """One @Bean method: new OAuth2RestTemplate(...) -> new RestTemplate() + interceptor; parameters and return type adjusted."""
+    body = t[ob + 1:e]
+    ind = re.search(r"\n([ \t]*)\S", body)
+    ind = ind.group(1) if ind else "        "
+    ret = re.search(r"\breturn\s+new\s+OAuth2RestTemplate\s*\((?:[^()]|\([^()]*\))*\)\s*;", body)
+    decl = re.search(r"\b(?:OAuth2RestTemplate|OAuth2RestOperations|RestTemplate|RestOperations|var)\s+(\w+)\s*=\s*"
+                     r"new\s+OAuth2RestTemplate\s*\((?:[^()]|\([^()]*\))*\)\s*;", body)
+    if ret:
+        lines = ["RestTemplate restTemplate = new RestTemplate();"] + _oauth2_interceptor_lines("restTemplate", rid, grant) + ["return restTemplate;"]
+        body = body[:ret.start()] + ("\n" + ind).join(lines) + body[ret.end():]
+    elif decl:
+        var = decl.group(1)
+        body = body[:decl.start()] + f"RestTemplate {var} = new RestTemplate();" + body[decl.end():]
+        r2 = re.search(r"\breturn\s+" + re.escape(var) + r"\s*;", body)
+        if not r2:
+            return None
+        body = body[:r2.start()] + ("\n" + ind).join(_oauth2_interceptor_lines(var, rid, grant) + [r2.group(0)]) + body[r2.end():]
+    else:
+        return None
+    params = [x for x in split_top_level(t[pk + 1:pe]) if x.strip()]
+    keep = [x for x in params if not re.search(r"\b(?:" + _DETAILS_RX + r"|OAuth2ClientContext)\b", x)]
+    keep += (["OAuth2AuthorizedClientManager authorizedClientManager", "OAuth2AuthorizedClientRepository authorizedClientRepository"]
+             if grant == "authorization_code" else
+             ["ClientRegistrationRepository clientRegistrations", "OAuth2AuthorizedClientService authorizedClients"])
+    rtype = {"OAuth2RestTemplate": "RestTemplate", "OAuth2RestOperations": "RestOperations"}.get(m.group(2), m.group(2))
+    return (t[:m.start(2)] + rtype + t[m.end(2):pk + 1] + ", ".join(keep) + t[pe:ob + 1] + body + t[e:])
+
+
+def cm_oauth2_rest_template(root: Path) -> tuple[list[str], list[str]]:
+    """OAuth2RestTemplate beans -> RestTemplate + OAuth2ClientHttpRequestInterceptor (Spring Security 6.4+), their resource
+    details -> spring.security.oauth2.client registrations, OAuth2RestTemplate injection points -> RestTemplate.
+    All or nothing: a bean spring-migrate cannot convert leaves every OAuth2RestTemplate as it is (and reported)."""
+    changes, todo = [], []
+    srcs = [(p, read(p) or "") for p in java_sources(root)]
+    if not any(re.search(r"\bOAuth2Rest(?:Template|Operations)\b", t) for _, t in srcs):
+        return [], []
+    is_main = lambda p: "/src/main/" in p.as_posix()
+    details, todo_d = _legacy_details_beans(root, [(p, t) for p, t in srcs if is_main(p)])
+    sso = any("@EnableOAuth2Sso" in t for _, t in srcs)
+    new_texts = dict(srcs)
+    converted: dict[str, tuple[str, str, Path]] = {}   # bean method -> (registration id, grant, file)
+    used: set[str] = set()
+    failed = []
+    for p, _ in srcs:
+        if not is_main(p):
+            continue
+        while True:   # one bean per pass: offsets move with every rewrite
+            t = new_texts[p]
+            hit = None
+            for m, pk, pe, ob, e in _bean_methods(t, r"OAuth2RestTemplate|OAuth2RestOperations|RestTemplate|RestOperations"):
+                if m.group(3) not in converted and m.group(3) not in failed and re.search(r"new\s+OAuth2RestTemplate\s*\(", t[ob:e]):
+                    hit = (m, pk, pe, ob, e)
+                    break
+            if not hit:
+                break
+            m, pk, pe, ob, e = hit
+            name = m.group(3)
+            nm = re.search(r"new\s+OAuth2RestTemplate\s*\(", t[ob:e])
+            k = ob + nm.end() - 1
+            src = (split_top_level(t[k + 1:balanced(t, k)]) or [""])[0].strip()
+            ptypes = {n: ty for ty, n in (_param_decl(x) for x in split_top_level(t[pk + 1:pe]) if x.strip())}
+            bean, ptype = None, ptypes.get(src)
+            if (mc := re.fullmatch(r"(?:this\.)?(\w+)\s*\(\s*\)", src)) and mc.group(1) in details:
+                bean = mc.group(1)
+            elif ptype in LEGACY_DETAILS:
+                cands = [b for b in details if b == src] or [b for b, i in details.items()
+                                                            if LEGACY_DETAILS[ptype] in (None, i["grant"])]
+                # no details bean of the project's own: the legacy auto-configuration bound security.oauth2.client.*
+                bean = cands[0] if len(cands) == 1 else "<boot>" if not cands else None
+            if bean not in (None, "<boot>") and details[bean].get("unreadable"):
+                bean = None
+            if bean is None:
+                failed.append(name)
+                todo.append(f"{rel(p, root)}: {name}() - OAuth2RestTemplate built from resource details spring-migrate cannot trace")
+                continue
+            if bean == "<boot>":   # security.oauth2.client.* bound by the legacy auto-configuration -> registration 'legacy'
+                rid = "legacy"
+                grant = LEGACY_DETAILS.get(ptype) or (main_config(root, module_of(p, root)).get(
+                    "spring.security.oauth2.client.registration.legacy.authorization-grant-type")
+                    or ("authorization_code" if sso else "client_credentials"))
+            else:
+                rid, grant = details[bean]["regid"], details[bean]["grant"] or "client_credentials"
+            if grant == "password":
+                failed.append(name)
+                todo.append(f"{rel(p, root)}: {name}() uses the password grant, which Spring Security 7 removed - switch the client to "
+                            f"client_credentials (or token exchange)")
+                continue
+            nt = _rewrite_oauth2_rest_bean(t, m, pk, pe, ob, e, rid, grant)
+            if nt is None:
+                failed.append(name)
+                todo.append(f"{rel(p, root)}: {name}() - OAuth2RestTemplate construction not recognized")
+                continue
+            if re.search(r"\b(?:" + LEGACY_REST_ONLY + r")\s*\(", t[ob:e]):
+                todo.append(f"{rel(p, root)}: {name}() uses OAuth2RestTemplate-only API - the interceptor fetches tokens itself")
+            new_texts[p] = nt
+            converted[name] = (rid, grant, p)
+            if bean != "<boot>":
+                used.add(bean)
+    left = [rel(p, root) for p, t in new_texts.items() if is_main(p) and re.search(r"new\s+OAuth2RestTemplate\s*\(", t)]
+    todo += [f"{rel(p, root)}: test constructs an OAuth2RestTemplate - use a RestTemplate (with a mocked OAuth2AuthorizedClientManager)"
+             for p, t in new_texts.items() if not is_main(p) and re.search(r"new\s+OAuth2RestTemplate\s*\(", t)]
+    if failed or left:
+        todo += todo_d
+        todo.append("OAuth2RestTemplate left unchanged everywhere (converted all or nothing, so beans and injection points stay "
+                    "consistent): " + ", ".join(sorted(set(left))) + " - use RestTemplate with OAuth2ClientHttpRequestInterceptor "
+                    "and a spring.security.oauth2.client registration")
+        return [], todo
+    # registrations, and resource details beans that only fed the converted templates
+    def without_details_beans(text):
+        out, pos = [], 0
+        for mm, _, _, _, ee in _bean_methods(text, _DETAILS_RX):
+            out.append(text[pos:mm.start()])
+            pos = ee + 1
+        return re.sub(r"^\s*import.*$", "", "".join(out) + text[pos:], flags=re.M)
+    rest = [without_details_beans(tt) for pp, tt in new_texts.items() if is_main(pp)]
+    type_used = any(re.search(r"\b(?:" + _DETAILS_RX + r")\b", x) for x in rest)
+    for bean in sorted(used):
+        info = details[bean]
+        changes += _legacy_details_config(root, info)
+        if type_used or any(re.search(r"\b" + re.escape(bean) + r"\b", x) for x in rest):
+            todo.append(f"{rel(info['path'], root)}: {bean}() is still used elsewhere - it needs the removed legacy OAuth2 library; "
+                        f"read the values from the registration '{info['regid']}' instead")
+            continue
+        t = new_texts[info["path"]]
+        span = next(((mm.start(), ee + 1) for mm, _, _, _, ee in _bean_methods(t, _DETAILS_RX) if mm.group(3) == bean), None)
+        if span:
+            s = t.rfind("\n", 0, span[0]) + 1
+            tail = t[span[1]:]
+            tail = tail[tail.index("\n") + 1:] if tail.strip(" \t").startswith("\n") else tail
+            if t[:s].endswith("\n\n") and tail.startswith("\n"):
+                tail = tail[1:]
+            new_texts[info["path"]] = t[:s] + tail
+    if "legacy" in {r for r, _, _ in converted.values()} and not any(
+            ConfigFile(f).keys_matching(r"spring\.security\.oauth2\.client\.registration\.legacy\.") for f in config_files(root, include_test=False)):
+        todo.append("OAuth2RestTemplate now uses the client registration 'legacy' - define spring.security.oauth2.client.registration.legacy.*")
+    others = sum(1 for p, t in new_texts.items() if is_main(p)
+                 for _ in _bean_methods(t, r"RestTemplate|RestOperations")) - len(converted)
+    for p, t0 in srcs:
+        t = new_texts[p]
+        if t == t0 and not re.search(r"\bOAuth2Rest(?:Template|Operations)\b|@EnableOAuth2Client", t):
+            continue
+        if others > 0 and len(converted) == 1:
+            # an OAuth2RestTemplate injection point was unique by type; with other RestTemplate beans it needs the name now
+            bean = next(iter(converted))
+            def qualify(mm):
+                before = t[max(0, mm.start() - 120):mm.start()]
+                if re.search(r"@Qualifier\s*\([^)]*\)\s*(?:final\s+)?$", before):
+                    return mm.group(0)
+                return f'@Qualifier("{bean}") {mm.group(0)}'
+            t = re.sub(r"(?<![@\w.])OAuth2Rest(?:Template|Operations)(?=\s+\w+\s*[,);])", qualify, t)
+            if '@Qualifier("' + bean + '")' in t:
+                t = add_import(t, "org.springframework.beans.factory.annotation.Qualifier")
+                if re.search(r"@(?:RequiredArgsConstructor|AllArgsConstructor)\b", t):
+                    _lombok_copyable_qualifier(root, p)
+        if re.search(r"\b\w+\s*\.\s*(?:" + LEGACY_REST_ONLY + r")\s*\(", t) and re.search(r"\bOAuth2Rest(?:Template|Operations)\b", t):
+            todo.append(f"{rel(p, root)}: calls OAuth2RestTemplate-only API (getAccessToken/getOAuth2ClientContext...) - "
+                        f"the OAuth2ClientHttpRequestInterceptor fetches and refreshes tokens itself")
+        t = remove_import(t, _LEGACY_CLIENT_IMPORTS)
+        t = re.sub(r"\bOAuth2RestTemplate\b", "RestTemplate", t)
+        t = re.sub(r"\bOAuth2RestOperations\b", "RestOperations", t)
+        t, _ = remove_annotation(t, "EnableOAuth2Client")
+        t = drop_unused_imports(t, ["org.springframework.boot.context.properties.ConfigurationProperties",
+                                    "org.springframework.beans.factory.annotation.Autowired"])
+        code = re.sub(r"^\s*import.*$", "", t, flags=re.M)
+        for simple, fq in _NEW_INTERCEPTOR_IMPORTS:
+            if re.search(r"\b" + simple + r"\b", code):
+                t = add_import(t, fq)
+        if re.search(r"\b(?:OAuth2ClientContext|" + _DETAILS_RX + r")\b", code):
+            todo.append(f"{rel(p, root)}: still uses legacy OAuth2 client types (OAuth2ClientContext / resource details) - "
+                        f"replace them by the spring.security.oauth2.client registration")
+        if write_if_changed(p, t0, t):
+            beans = [f"{n}(): OAuth2RestTemplate -> RestTemplate + OAuth2ClientHttpRequestInterceptor (registration '{r}', {g})"
+                     for n, (r, g, f) in converted.items() if f == p]
+            changes.append(f"{rel(p, root)}: " + ("; ".join(beans) or "OAuth2RestTemplate -> RestTemplate"))
+    return changes, todo + todo_d
+
+
+def _lombok_copyable_qualifier(root: Path, p: Path) -> None:
+    """Lombok copies @Qualifier from a field to the generated constructor parameter only when lombok.config says so."""
+    cfg = module_of(p, root) / "lombok.config"
+    t = read(cfg) or ""
+    line = "lombok.copyableAnnotations += org.springframework.beans.factory.annotation.Qualifier"
+    if line not in t:
+        write_file(cfg, (t.rstrip("\n") + "\n" if t.strip() else "") + line + "\n")
+
+
+def _add_oauth2_login(root: Path, skip: set[Path]) -> tuple[list[str], list[str]]:
+    """@EnableOAuth2Sso on a class without configure(HttpSecurity): add oauth2Login to the project's only security chain;
+    with no chain at all Boot's default one (all requests authenticated + oauth2Login) applies, as @EnableOAuth2Sso did."""
+    rx = re.compile(r"(?:void\s+configure|SecurityFilterChain\s+\w+)\s*\(\s*(?:final\s+)?HttpSecurity\s+(\w+)\s*\)(?:\s*throws\s+[\w.,\s]+)?\s*\{")
+    chains = [(p, m) for p in java_sources(root, main_only=True) if p not in skip for m in rx.finditer(read(p) or "")]
+    if not chains:
+        return ["@EnableOAuth2Sso: no security chain of your own - Boot's default one secures every request with oauth2Login"], []
+    if len(chains) > 1:
+        return [], ["@EnableOAuth2Sso removed - add `.oauth2Login(Customizer.withDefaults())` to the SecurityFilterChain that served the "
+                    "SSO login (several found: " + ", ".join(sorted({rel(p, root) for p, _ in chains})) + ")"]
+    p, m = chains[0]
+    t = read(p) or ""
+    if ".oauth2Login(" in t:
+        return [], []
+    new = add_import(t[:m.end()] + f"\n        {m.group(1)}.oauth2Login(Customizer.withDefaults());" + t[m.end():],
+                     "org.springframework.security.config.Customizer")
+    write_if_changed(p, t, new)
+    return [f"{rel(p, root)}: oauth2Login added (was @EnableOAuth2Sso)"], []
+
+
 def cm_legacy_oauth2(root: Path) -> tuple[list[str], list[str]]:
     changes, todo = [], []
     srcs = [p for p in java_sources(root) if re.search(r"org\.springframework\.security\.oauth2\.(?:config|provider|client)|@EnableOAuth2Sso|#oauth2\.", read(p) or "")]
@@ -5832,6 +6219,7 @@ def cm_legacy_oauth2(root: Path) -> tuple[list[str], list[str]]:
     if has_rs or has_sso:
         mode, cc = _legacy_rs_mode(root)
         changes += cc
+    sso_elsewhere: set[Path] = set()
     for p in srcs:
         t = read(p) or ""
         new = t
@@ -5889,11 +6277,16 @@ def cm_legacy_oauth2(root: Path) -> tuple[list[str], list[str]]:
                 new = new[:m.end()] + f"\n        {m.group(1)}.oauth2Login(Customizer.withDefaults());" + new[m.end():]
                 new = add_import(new, "org.springframework.security.config.Customizer")
             elif not m:
-                todo.append(f"{rel(p, root)}: @EnableOAuth2Sso removed - add `.oauth2Login(Customizer.withDefaults())` to your SecurityFilterChain")
+                sso_elsewhere.add(p)
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: legacy spring-security-oauth2 -> Spring Security OAuth2 ({mode})")
-        if re.search(r"\bOAuth2RestTemplate\b|\bClientCredentialsResourceDetails\b", new):
-            todo.append(f"{rel(p, root)}: OAuth2RestTemplate - use RestClient/RestTemplate with OAuth2ClientHttpRequestInterceptor and an OAuth2AuthorizedClientManager")
+    if sso_elsewhere:
+        c_, t_ = _add_oauth2_login(root, set())
+        changes += c_
+        todo += t_
+    c_, t_ = cm_oauth2_rest_template(root)
+    changes += c_
+    todo += t_
     for bf in list(build_files(root)):
         t = read(bf) or ""
         if has_as:
