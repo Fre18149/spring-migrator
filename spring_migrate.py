@@ -35,11 +35,20 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.6.2"
+__version__ = "2.7.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.0", "Fewer manual steps. OpenJPA leftovers: openjpa.* entries translated where they are (pipe-separated maps, Spring "
+              "XML maps, persistence.xml in any layout, Java put/setProperty), TransactionIsolation -> Hikari, the dead "
+              "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
+              "id variables converted, @Dependent on to-one -> cascade REMOVE, Lombok doNotUseGetters removed, tests asserting "
+              "null lazy associations after clear() -> Hibernate.isInitialized. Boot 4: Undertow apps move to Tomcat, versions "
+              "Boot 4 no longer manages (spring-retry, ...) are pinned and reported. With `migrate` or `spring_migrate.py legacy`: "
+              "the authorization server keeps PEM signing keys (stable key ids), OAuth2RestTemplate -> RestTemplate with "
+              "OAuth2ClientHttpRequestInterceptor, Ribbon and Zuul settings mapped, HystrixCommand subclasses and "
+              "HystrixRequestContext -> Resilience4j"),
     ("2.6.2", "More OpenJPA leftovers rewritten: equals() with getClass() on entities -> Hibernate.getClass() (an entity was "
               "not equal to its proxy), long literal ids for Short/Integer ids -> the id type, @OrderBy on list associations "
               "read by position, JPA-provider branches reduced to the Hibernate branch, tests expecting OpenJPA exception "

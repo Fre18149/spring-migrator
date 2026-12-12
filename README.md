@@ -115,17 +115,30 @@ mappings -> hypersistence-utils, version-specific dialects, `WebMvcConfigurerAda
 **By this tool**, before the 3.5 recipes (result still compiles on 2.7, because the rewrite plugin compiles first):
 * **Hystrix -> Resilience4j**: `@HystrixCommand` -> `@CircuitBreaker` (commandKey/method name, fallback gets the
   `Throwable` parameter Resilience4j requires), `@HystrixProperty`/`hystrix.command.*` settings ->
-  `resilience4j.*`, `ignoreExceptions`, Feign circuit breaker flag; starter swap (+ Spring Cloud BOM if missing)
+  `resilience4j.*`, `ignoreExceptions`, Feign circuit breaker flag; starter swap (+ Spring Cloud BOM if missing).
+  `HystrixCommand` subclasses become plain classes whose `execute()` runs `run()` through a Resilience4j
+  `CircuitBreaker` (per command key, Hystrix's defaults or the `Setter().withCircuitBreaker*()` values) and falls back to
+  `getFallback()`; `queue()` is kept when the project calls it, abstract command bases keep working for their
+  subclasses. `HystrixRequestContext` set-up/shutdown and javanica `@CacheResult`/`@CacheRemove`/`@CacheKey` are removed
 * **Ribbon -> Spring Cloud LoadBalancer**: `@RibbonClient(s)`, `RandomRule`/`RoundRobinRule` beans ->
   `ReactorLoadBalancer` beans, `<client>.ribbon.listOfServers` -> `spring.cloud.discovery.client.simple.instances`
+  (`https` when `IsSecure`); retries -> `spring.cloud.loadbalancer[.clients.<name>].retry.*`, connect/read timeouts and
+  pool sizes -> OpenFeign (or the Gateway MVC HTTP client), `ServerListRefreshInterval` -> cache TTL, eager-load
+  clients; `NFLoadBalancerRuleClassName: RandomRule` -> a generated `@LoadBalancerClients` configuration, the other
+  built-in rules -> round robin (the default). Settings nothing reads any more are removed and listed
 * **Zuul -> Spring Cloud Gateway MVC** (servlet, like Zuul 1): `zuul.routes.*` (path/url/serviceId, `zuul.prefix`) ->
-  `spring.cloud.gateway.server.webmvc.routes` with `StripPrefix` and Zuul's default sensitive-header stripping
+  `spring.cloud.gateway.server.webmvc.routes` with `StripPrefix` and Zuul's default sensitive-header stripping;
+  host timeouts -> the Gateway MVC HTTP client, `zuul.add-host-header` -> a `PreserveHostHeader` filter per route
 * **Legacy OAuth2 resource server** -> `oauth2ResourceServer` `SecurityFilterChain` (your rules kept): JWK set URI,
   PEM public key, HMAC key (generates a `JwtDecoder`), `token-info-uri` -> opaque-token introspection, `resourceId` ->
   `audiences`, a `JwtAuthenticationConverter` that keeps the legacy `authorities` claim, `#oauth2.hasScope(...)` ->
   `hasAuthority('SCOPE_...')`
-* **Legacy OAuth2 client**: `@EnableOAuth2Sso` -> `oauth2Login()`, `security.oauth2.client.*` ->
-  `spring.security.oauth2.client.registration/provider.*`
+* **Legacy OAuth2 client**: `@EnableOAuth2Sso` -> `oauth2Login()` (also added to the only security chain when the SSO
+  class had no `configure(HttpSecurity)`), `security.oauth2.client.*` -> `spring.security.oauth2.client.registration/provider.*`.
+  `OAuth2RestTemplate` beans -> a `RestTemplate` with `OAuth2ClientHttpRequestInterceptor`: the resource details beans
+  become client registrations (placeholders on the legacy keys, so profiles and environment variables keep working),
+  client credentials work outside web requests (`OAuth2AuthorizedClientService`), injection points get a `@Qualifier`
+  when other `RestTemplate` beans exist. All or nothing per project
 * **ID generation**: implicit `@GeneratedValue` (AUTO/SEQUENCE without generator) pinned to the Hibernate 5 behaviour
   (`hibernate_sequence`, increment 1; IDENTITY for MySQL-family with `new_generator_mappings=false`), so Hibernate 6 does
   not switch to `<entity>_seq` tables and collide with existing rows
@@ -135,8 +148,9 @@ mappings -> hypersistence-utils, version-specific dialects, `WebMvcConfigurerAda
 After the 3.5 recipes:
 * **Legacy authorization server -> Spring Authorization Server**: in-memory clients -> `RegisteredClient`s (secrets,
   grants, scopes, redirect URIs, token lifetimes with the legacy defaults of 12 h / 30 days, autoApprove -> consent,
-  opaque vs JWT format), the **same signing key** (HMAC key or keystore) so existing resource servers keep verifying
-  tokens, a `client_id` claim, and the **legacy endpoint paths** `/oauth/token`, `/oauth/authorize`,
+  opaque vs JWT format), the **same signing key** (HMAC secret, PEM private key in PKCS#8 or PKCS#1, or keystore; a
+  key set per environment is decided at startup like the legacy converter did; persistent keys get a key id derived
+  from the public key, so every instance publishes the same one) so existing resource servers keep verifying tokens, a `client_id` claim, and the **legacy endpoint paths** `/oauth/token`, `/oauth/authorize`,
   `/oauth/check_token`; a login chain when the app had none
 * Trailing slashes: a `TrailingSlashCompatibilityConfig` (`UrlHandlerFilter`, ordered **before** Spring Security, so
   `/admin/` is checked as `/admin`) keeps Spring 5 matching (`--no-trailing-slash-compat` to skip)
@@ -145,6 +159,11 @@ After the 3.5 recipes:
   `ParseException`, `spring-boot-starter-aop` dropped by the 4.0 recipe without its replacement
   `spring-boot-starter-aspectj` (would silently disable `@Aspect`/Resilience4j annotations), Authorization Server
   configurer package moved in Spring Security 7
+* Boot 4: Undertow apps move to Tomcat (Boot 4 has no Undertow support): the Undertow starter and the Tomcat exclusion
+  go, `server.undertow.*` settings with a Tomcat counterpart are carried over (worker threads, access log, URI
+  encoding, parameter count, idle timeout); versions Boot 4 no longer manages (e.g. `spring-retry` without the Spring
+  Cloud BOM) are pinned to the version Boot 3.5 used and reported with their successor, so Maven can still read the
+  build
 * httptrace -> httpexchanges (classes, `management.trace.http.*`, endpoint exposure)
 * Hibernate 5 settings: version-specific dialects -> generic, `new_generator_mappings` removed
 * springdoc kept consistent: OpenRewrite moves springdoc code to 2.x packages already in the Boot 2.7 stage and only
@@ -341,17 +360,32 @@ generated - each `update`/`catchup` run removes it again once the code no longer
 - *`equals()` with `getClass()`* on entities -> `Hibernate.getClass(this) != Hibernate.getClass(o)` (a proxy's class is a
   subclass: an entity was not equal to its own proxy). `final` entities/methods are only reported: Hibernate then makes no
   proxies and loads such references at once (removing `final` would switch on lazy proxies).
-- *Ids* - `em.find(X.class, 10000L)` where the id of X is `Short`/`Integer`: the literal gets the id's type (Hibernate
-  throws `TypeMismatchException`, OpenJPA converted); `Long` variables are reported.
+- *Ids* - `em.find(X.class, 10000L)` where the id of X is `Short`/`Integer`: the literal gets the id's type, a `Long`
+  variable or getter is converted (`id.shortValue()`, `(short) id`) - Hibernate throws `TypeMismatchException`, OpenJPA
+  converted.
 - *Order* - list associations read by position (`getXs().get(0)`, `getFirst()`, `subList`) without `@OrderBy` /
   `@OrderColumn` get `@OrderBy` (primary key): the database decides the order otherwise, and OpenJPA's SQL and
   Hibernate's return different ones. Sorting a list through `new TreeSet<>(comparator)` is reported (drops elements with
   the same key; which one stays depends on that order).
-- *Provider branches* - `if (JpaUtil.isHibernateJpaProvider(..)) {A} else {B}` -> `A` (`isOpenJpa..` the other way round).
+- *Provider branches* - `if (JpaUtil.isHibernateJpaProvider(..)) {A} else {B}` -> `A` (`isOpenJpa..` the other way round),
+  also inside `&&`/`||` conditions, `else if` chains, `?:` and single statements; code only the OpenJPA path reached is
+  dropped.
+- *Fetch plans* - a fetch group added to a query (`q.unwrap(OpenJPAQuery.class).getFetchPlan().addFetchGroup("g")`) ->
+  the JPA load graph hint with the entity graph of the same name (OpenJPA adds the group to the default fetch group -
+  the semantics of a load graph). `@Dependent` on a `@ManyToOne`/`@ManyToMany` -> `cascade = CascadeType.REMOVE`.
+- *Lombok* - `@EqualsAndHashCode(doNotUseGetters = true)` on entities: removed (the fields of a proxy are null).
 - *Tests* that expect OpenJPA's exception texts ("... but expected unique result") get the part Hibernate 5.6 and 6/7
-  share ("did not return a unique result" / "found for query"); unclear ones are reported.
-- *Configuration* - a `|` missing before the line break in pipe-separated maps (`jpaPropertyMap...={a=1|\\ b=2}`) is
-  added, `openjpa.*` logging is removed, `hibernate.ejb.interceptor` becomes `hibernate.session_factory.interceptor`.
+  share ("did not return a unique result" / "found for query"); unclear ones are reported. Assertions that a lazy
+  association is `null` after `clear()`/`detach()` (OpenJPA's detach) -> `Hibernate.isInitialized(..)` is false
+  (Hibernate keeps an uninitialized proxy or collection there).
+- *Configuration* - `openjpa.*` entries are translated where they are: pipe-separated maps (`jpaPropertyMap.base={...}`,
+  a `|` missing before a line break is added), Spring XML `<prop>`/`<entry>` maps, `persistence.xml` in any layout and
+  Java `put`/`setProperty` calls; settings that only steered OpenJPA (logging, enhancer, data cache, ...) are removed,
+  untranslatable ones are removed with a comment saying why. `openjpa.jdbc.TransactionIsolation` ->
+  `spring.datasource.hikari.transaction-isolation` (when Boot creates the pool; otherwise reported with the setter to
+  call). `hibernate.ddl-auto` is not a Hibernate setting (it never took effect): `=none` becomes
+  `hibernate.hbm2ddl.auto=none`, other values are commented out rather than switched on. `hibernate.ejb.interceptor`
+  becomes `hibernate.session_factory.interceptor`.
 - *Entity class of a proxy* - `Hibernate.getClass(x)` on Hibernate 6/7 (`EntityClasses.of(x)` only while on 5.6, where
   `Hibernate.getClass` is not generic); `createNativeQuery(sql, Long.class)` likewise only needs a helper on 5.6.
 
@@ -482,13 +516,25 @@ on Checkstyle, the summary shows the violations with file:line and rule.
 ## What still needs a human
 The tool does every mechanical step; these are design decisions or need runtime knowledge. The scanner lists each
 with file:line, the report repeats them, and a leftover reference fails the stage's build gate:
-* `ZuulFilter` implementations and programmatic Hystrix (`HystrixCommand` subclasses, `HystrixRequestContext`)
-* custom Ribbon `IRule`/`IPing`/`ServerList`, `OAuth2RestTemplate`, OpenJPA `FetchPlan`
-* the OAuth2 `password` and `implicit` grants (removed from OAuth 2.1; the clients are migrated without them),
-  JDBC client/token stores, `TokenEnhancer`s
-* internal or third-party jars without a Jakarta version (detected after the last stage)
-* behaviour only tests can show: Resilience4j does not time out synchronous calls the way Hystrix did; ID sequences
-  and schema mapping against your real database; lazy loading; the end-of-report checklist
+* Netflix: `ZuulFilter` implementations (Gateway MVC filters are functions, not classes); Zuul's `ignored-patterns`
+  (paths that must not be routed), `retryable=true` and `add-proxy-headers=false`; custom Ribbon `IRule`/`IPing`/
+  `ServerList` classes; Hystrix commands that use more than `run()`/`getFallback()` (`isCircuitBreakerOpen()`, metrics,
+  ...), `HystrixObservableCommand`, collapsers and custom concurrency strategies. Resilience4j does not time out
+  synchronous calls and runs them on the caller's thread - Hystrix did both; add `@TimeLimiter`/`@Bulkhead` where you
+  relied on it
+* OAuth2: `OAuth2RestTemplate` with the `password` grant (gone from Spring Security) or calls of `OAuth2RestTemplate`-only
+  API (`getAccessToken()`, `getOAuth2ClientContext()`, ...) - then no template of the project is converted; the
+  `password` and `implicit` grants in the authorization server (removed from OAuth 2.1; the clients are migrated without
+  them), JDBC client/token stores, `TokenEnhancer`s, signing keys built by your own `KeyPair` code
+* OpenJPA: a custom `DBDictionary` (port what it changes to a Hibernate `Dialect` or `StatementInspector`), the
+  `InverseManager` (Hibernate does not keep both sides of a relation in sync), fetch plans set on the whole
+  `EntityManager`, `final` entities and sorting through a `TreeSet` with a comparator (reported, see above), early
+  persists the analysis cannot move safely (reported with the reason)
+* code you cannot change: internal or third-party jars without a Jakarta version (detected after the last stage) and
+  shared company libraries - the tool picks the version built for each Boot line (see above), it does not edit their code
+* Boot 4: Undertow settings without a Tomcat counterpart (e.g. `max-http-post-size`) and code using the Undertow API
+* behaviour only tests can show: ID sequences and schema mapping against your real database; lazy loading; references
+  to rows that do not exist (no foreign keys); the end-of-report checklist
 
 ## Verified
 `tests/e2e.sh` (Maven, JDK 21) migrates six Boot 2.7 sample projects to **Boot 4.1.3**. Each has tests that are
@@ -511,7 +557,10 @@ the tool (no manual fixes):
   there, then to the Hibernate 6/7 builds
 
 `tests/test_codemods.py` and `tests/test_web.py` (`python3 -m unittest discover -s tests`) unit-test the codemods the samples do not exercise
-(Zuul, Ribbon rules, opaque/HMAC/SSO OAuth2, YAML editing, ID pinning modes, dialects, CI images, wrappers, ...).
+(Zuul, Ribbon rules and settings, Hystrix commands, opaque/HMAC/SSO OAuth2, `OAuth2RestTemplate`, PEM signing keys,
+Undertow, YAML editing, ID pinning modes, dialects, CI images, wrappers, ...). The generated code (authorization server
+keys, `OAuth2RestTemplate` replacement, LoadBalancer configuration, Resilience4j commands) was also compiled and run
+against the real Spring Security, Spring Cloud and Resilience4j jars.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
