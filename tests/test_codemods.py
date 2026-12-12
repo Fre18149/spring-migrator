@@ -4627,6 +4627,49 @@ class HangGuardTest(unittest.TestCase):
         self.assertEqual([("return", "foo", "save", "return foo;")], [(f[0], f[3], f[4], f[5]) for f in found])
         self.assertEqual([], nested)
 
+    def test_lombok_equals_fields_are_read_from_code(self):
+        """The class is found in code (not in "This class ..." of a Javadoc); static/transient fields, locals and braces in
+        strings do not count; linear in the length of a literal."""
+        import time
+        src = textwrap.dedent("""\
+            package a;
+            import lombok.*;
+            /**
+             * This class represents a customer; see {@link Order}.
+             */
+            @Entity
+            @EqualsAndHashCode(exclude = {"notes"})
+            public class Customer {
+                private static final long serialVersionUID = 1L;
+                private static final String TEMPLATE = "{0} {1";
+                final static Logger LOG = null;
+                @Id private Long id;
+                private transient Object cache;
+                private String name = "x}" + "{";
+                private String notes = "NOTES";
+                private Map<String, List<Long>> scores = new HashMap<>();
+                private int count;
+                public Long getId() { return id; }
+                public int getCount() { int local = 3; return count + local; }
+            }
+            """)
+        self.assertEqual(["name", "scores"], sm._lombok_equals_fields_without_getter(src))
+        t = time.perf_counter()
+        self.assertEqual(["name", "scores"], sm._lombok_equals_fields_without_getter(src.replace("NOTES", " " * 40000)))
+        self.assertLess(time.perf_counter() - t, 2)
+
+    def test_properties_key_full_of_escapes(self):
+        """(?:\\\\.|[^=:\\s])+ took 2^n steps on a key of n escapes without a separator."""
+        import time
+        esc = "\\u00fc" * 40
+        pr = Project({"src/main/resources/application.properties": f"a.b=1\n{esc}\nc\\=d=2\nkey\\\\\tvalue\nx = {esc}\n"})
+        t = time.perf_counter()
+        entries = sm.ConfigFile(pr.root / "src/main/resources/application.properties").entries()
+        logical = sm._props_logical_entries(pr["src/main/resources/application.properties"])
+        self.assertLess(time.perf_counter() - t, 2)
+        self.assertEqual([("a.b", "1"), ("c\\=d", "2"), ("key\\\\", "value"), ("x", esc)], [(e["key"], e["value"]) for e in entries])
+        self.assertEqual(["a.b", "c\\=d", "key\\\\", "x"], [e[0] for e in logical])
+
     def test_a_failing_fix_is_reported_not_fatal(self):
         pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
         log_dir = Path(tempfile.mkdtemp())

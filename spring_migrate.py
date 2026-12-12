@@ -44,6 +44,11 @@ CHANGELOG = [
               "that grew with the cube of the longest run of blanks - a long string literal or comment, blanked while "
               "scanning, took minutes to hours per file; it is linear now (7,143 files: 1,041 s -> 1.5 s, same results). "
               "Two more scans of that kind (factory methods that persist, TreeSet sorting) are linear too"),
+    ("2.7.8", "All 1,327 regular expressions were timed on long repeated input; the slow ones are rewritten: the Lombok "
+              "equals field scan, native-query repository methods, Jackson property names of Lombok fields, entity "
+              "final methods, lambda parameter checks and more. A .properties key full of escapes (\\u00fc...) without "
+              "a separator took 2^n steps. The Lombok equals check now finds the class in code (a Javadoc saying "
+              "'This class ...' made it skip the entity) and no longer counts static and transient fields"),
     ("2.7.7", "A build or OpenRewrite run that prints nothing but keeps the CPU busy (OpenRewrite on a large project) "
               "is not taken for hung: it gets up to three times the idle limit; one that waits without CPU use is "
               "stopped as before"),
@@ -1200,6 +1205,12 @@ def openjpa_config_properties(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+# A .properties key (with the blanks before it): characters other than = : and blanks, and escapes - a backslash always
+# takes the next character, as in Java. The earlier (?:\\.|[^=:\s])+ could also take a backslash alone, so a key full
+# of escapes (\u00fc\u00f6...) without a separator made it try every split: 2^n steps.
+_PROP_KEY = r"\s*((?:[^=:\s\\]|\\.|\\(?!.))+)"
+
+
 def _props_logical_entries(text: str):
     """.properties entries with raw offsets: (key, value_start, value_end, line_start) - values may continue over lines."""
     lines = text.split("\n")
@@ -1217,7 +1228,7 @@ def _props_logical_entries(text: str):
         j = i
         while cont(lines[j]) and j + 1 < len(lines):
             j += 1
-        m = re.match(r"\s*((?:\\.|[^=:\s])+)\s*[=:\s]\s*", lines[i])
+        m = re.match(_PROP_KEY + r"\s*[=:\s]\s*", lines[i])
         if m:
             out.append((m.group(1), offs[i] + m.end(), offs[j] + len(lines[j].rstrip("\r")), offs[i]))
         i = j + 1
@@ -3126,26 +3137,32 @@ def fix_lombok_entity_equals(root: Path) -> tuple[list[str], list[str]]:
 
 def _lombok_equals_fields_without_getter(t: str) -> list[str]:
     """Fields a Lombok-generated equals reads directly because they have no getter (class without @Getter/@Data)."""
-    head = t[:re.search(r"\bclass\s+\w+", t).start()] if re.search(r"\bclass\s+\w+", t) else ""
+    tmask = java_code_mask(t)                               # in code: "This class ..." in a Javadoc is no declaration
+    cm = re.search(r"\bclass\s+\w+", tmask)
+    head = tmask[:cm.start()] if cm else ""
     if re.search(r"@(?:lombok\.)?(?:Data|Value|Getter)\b", head) or not re.search(r"@(?:lombok\.)?EqualsAndHashCode\b", head):
         return []
     ann = re.search(r"@(?:lombok\.)?EqualsAndHashCode\s*(?:\(([^)]*)\))?", head)
-    args = ann.group(1) or "" if ann else ""
+    args = t[ann.start(1):ann.end(1)] if ann and ann.group(1) is not None else ""
     only_incl = re.search(r"onlyExplicitlyIncluded\s*=\s*true", args) is not None
     of = re.search(r"\bof\s*=\s*\{?([^}]*)\}?", args)
     exclude = set(re.findall(r'"(\w+)"', (re.search(r"\bexclude\s*=\s*\{?([^}]*)\}?", args) or [None, ""])[1] or ""))
     of_names = set(re.findall(r'"(\w+)"', of.group(1))) if of else None
-    body = t[t.find("{", re.search(r"\bclass\s+\w+", t).end()):]
+    body = t[tmask.find("{", cm.end()):]
     out = []
     depth_mask = java_code_mask(body)
-    for m in re.finditer(r"((?:@[\w.]+(?:\s*\([^)]*\))?\s*)*)(?:(?:private|protected|public)\s+)?((?:static|transient|final)\s+)*"
-                         r"[\w.<>,\[\]? ]+?\s+(\w+)\s*(?:=[^;]*)?;", depth_mask):
-        if body[:m.start()].count("{") - body[:m.start()].count("}") != 1:
+    braces = [(b.start(), 1 if b.group() == "{" else -1) for b in re.finditer(r"[{}]", depth_mask)]
+    k = depth = 0
+    for i, j in _member_prefixes(depth_mask):
+        while k < len(braces) and braces[k][0] < i:
+            depth, k = depth + braces[k][1], k + 1
+        m = _FIELD_TAIL_RX.match(depth_mask, j)
+        if not m or depth != 1:
             continue                                     # only fields of the class itself
-        anns, mods, name = body[m.start(1):m.end(1)], m.group(2) or "", m.group(3)
-        if re.search(r"\b(?:static|transient)\b", mods) or "EqualsAndHashCode.Exclude" in anns or "@Getter" in anns:
+        pre, name = depth_mask[i:j], m.group(1)          # annotations and modifiers
+        if re.search(r"\b(?:static|transient)\b", pre) or "EqualsAndHashCode.Exclude" in pre or "@Getter" in pre:
             continue
-        if only_incl and "EqualsAndHashCode.Include" not in anns or of_names is not None and name not in of_names or name in exclude:
+        if only_incl and "EqualsAndHashCode.Include" not in pre or of_names is not None and name not in of_names or name in exclude:
             continue
         cap = name[0].upper() + name[1:]
         if not re.search(rf"\b(?:get|is){cap}\s*\(\s*\)", depth_mask):
@@ -3905,7 +3922,7 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
             elif kind_ == "report":
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {detail}. Hibernate writes the state of "
                             f"{op}(): fill {v} before {op}() (or set the values it needs first)")
-        for m in re.finditer(r"\b([\w$]+)\s*\([^;{)]*\)\s*(?:throws\s+[\w.,\s]+)?\{", mask):
+        for m in re.finditer(r"\b([\w$]+)\s*\([^;{)]*\)\s*(?:throws\s+[\w.]+(?:\s*,\s*[\w.]+)*\s*)?\{", mask):
             name = m.group(1)
             if name in ("if", "for", "while", "switch", "catch", "synchronized"):
                 continue
@@ -4022,7 +4039,10 @@ _HEAD_RX = re.compile(rf"(?:{_GENERIC}\s*)?(?:[\w$.]+(?:\s*{_GENERIC})?(?:\s*\[\
                       r"(?P<name>\w+)\s*\((?P<params>[^;{}]*)\)\s*(?:throws\s+[\w.,\s]+)?\{")
 _MEMBER_START_RX = re.compile(r"\A|[;{}]")
 _ANNOTATION_RX = re.compile(r"@(?!interface\b)[\w.]+\s*")
-_MODIFIER_RX = re.compile(r"(?:public|protected|private|static|final|synchronized|abstract|default|strictfp)\s+")
+_MODIFIER_RX = re.compile(r"(?:public|protected|private|static|final|synchronized|abstract|default|strictfp|transient|volatile"
+                          r"|native)\s+")
+# The rest of a field declaration behind its annotations and modifiers: type, name, initializer.
+_FIELD_TAIL_RX = re.compile(r"[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+(\w+)\s*(?:=[^;]*)?;")
 _WS_RX = re.compile(r"\s*")
 _CLASS_KEYWORD_RX = re.compile(r"class\s+\w")
 
@@ -4285,7 +4305,9 @@ def fix_entity_proxy_safety(root: Path) -> tuple[list[str], list[str]]:
         if cm:
             f = re.search(r"\bfinal\s+", mask[cm.start():cm.end()])
             edits.append((cm.start() + f.start(), cm.start() + f.end(), ""))
-        for mm in re.finditer(r"(?m)^[ \t]*((?:(?:public|protected)\s+)(?:(?:synchronized|static)\s+)*)final\s+(?!static\b)(?=[\w<>\[\],.? ]+\s+\w+\s*\()", mask):
+        for mm in re.finditer(r"(?m)^[ \t]*((?:(?:public|protected)\s+)(?:(?:synchronized|static)\s+)*)final\s+(?!static\b)"
+                              r"(?=(?:(?:synchronized|static|native|strictfp)\s+)*(?:<[^;{}()]*>\s*)?[\w$.]+(?:\s*<[^;{}()=]*>)?"
+                              r"(?:\s*\[\s*\])*\s+\w+\s*\()", mask):
             if "static" in mm.group(1):
                 continue
             f = re.search(r"\bfinal\s+", mask[mm.start():mm.end()])
@@ -4383,7 +4405,8 @@ def fix_id_literal_types(root: Path) -> tuple[list[str], list[str]]:
             else:
                 before = java_code_mask(new)[:m.start()]
                 stmt = before[max(before.rfind(";"), before.rfind("{")) + 1:]
-                if re.search(rf"(?<![\w$]){re.escape(arg)}\s*(?:\)\s*)?->|\(\s*[\w$,\s]*\b{re.escape(arg)}\s*[,)]\s*->", stmt):
+                if re.search(rf"(?<![\w$]){re.escape(arg)}\s*(?:\)\s*)?->|\(\s*(?:[\w$]+(?:\s+|\s*,\s*))*{re.escape(arg)}\s*[,)]\s*->",
+                             stmt):
                     continue                              # a lambda parameter: its type is not declared here
                 kind = _declared_type(before, arg)
             if kind == "Long":
@@ -4465,7 +4488,6 @@ def fix_positional_collection_order(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
-_PROVIDER_CHECK = re.compile(r"[\w$.]*\s*\.?\s*is(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\([^()]*(?:\([^()]*\)[^()]*)*\)")
 
 
 def _provider_literal(mask_expr: str) -> bool | None:
@@ -4789,7 +4811,7 @@ def _lazy_associations(root: Path) -> dict[str, dict[str, str]]:
                 continue
             rest = mask[m.end():m.end() + 600]
             d = re.match(r"(?:\s*@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?)*\s*(?:(?:public|protected|private)\s+)?(?:final\s+)?"
-                         r"[\w.<>,?\[\] ]+?\s+(\w+)\s*(\(\s*\))?", rest)
+                         r"[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+(\w+)\s*(\(\s*\))?", rest)
             if not d:
                 continue
             attr = d.group(1)
@@ -5672,7 +5694,7 @@ class ConfigFile:
             while line.rstrip().endswith("\\") and i + 1 < len(self.lines):
                 i += 1
                 line = line.rstrip()[:-1] + self.lines[i].lstrip()
-            m = re.match(r"\s*((?:\\.|[^=:\s])+)\s*[=:\s]\s*(.*)$", line)
+            m = re.match(_PROP_KEY + r"\s*[=:\s]\s*(.*)$", line)
             if m:
                 out.append({"key": m.group(1), "value": m.group(2).strip(), "line": start, "end": i, "doc": 0})
             i += 1
@@ -6322,11 +6344,14 @@ def _hystrix_command_class(t: str, start: int = 0, extended: frozenset = frozens
         le = body.find("\n", b_)
         le = len(body) if le == -1 else le
         body = body[:ls] + body[le + 1:] if not body[ls:a_].strip() and not body[b_:le].strip() else body[:a_] + body[b_:]
-    decl = r"(?:protected|public)\s+(?:abstract\s+)?(?:final\s+)?[\w<>\[\],.? ]+?\s+{}\s*\(\s*\)"
+    decl = (r"(?:protected|public)\s+(?:(?:abstract|final|synchronized|static|native|strictfp)\s+)*(?:<[^;{{}}()]*>\s*)?"
+            r"[\w$.]+(?:\s*<[^;{{}}()=]*>)?(?:\s*\[\s*\])*\s+{}\s*\(\s*\)")
     has_fb = re.search(decl.format("getFallback"), body) is not None
     has_run = re.search(decl.format("run"), body) is not None
     general = abstract or cls in extended  # subclasses may override run()/getFallback()
-    body = re.sub(r"@Override\s+((?:protected|public)\s+(?:final\s+)?[\w<>\[\], ?.]+\s+(?:run|getFallback|getCacheKey)\s*\(\s*\))", r"\1", body)
+    body = re.sub(r"@Override\s+((?:protected|public)\s+(?:(?:abstract|final|synchronized|static|native|strictfp)\s+)*"
+                  r"(?:<[^;{}()]*>\s*)?[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+(?:run|getFallback|getCacheKey)\s*\(\s*\))",
+                  r"\1", body)
     ind = (re.search(r"\n([ \t]+)\S", body) or [None, "    "])[1]
     cb_t = "CircuitBreaker" if "circuitbreaker.annotation.CircuitBreaker" not in t else "io.github.resilience4j.circuitbreaker.CircuitBreaker"
     builder = [f".slidingWindowType(CircuitBreakerConfig.SlidingWindowType.TIME_BASED).slidingWindowSize({cfg['slidingWindowSize']})",
@@ -7306,7 +7331,8 @@ def _lombok_copyable_qualifier(root: Path, p: Path) -> None:
 def _add_oauth2_login(root: Path, skip: set[Path]) -> tuple[list[str], list[str]]:
     """@EnableOAuth2Sso on a class without configure(HttpSecurity): add oauth2Login to the project's only security chain;
     with no chain at all Boot's default one (all requests authenticated + oauth2Login) applies, as @EnableOAuth2Sso did."""
-    rx = re.compile(r"(?:void\s+configure|SecurityFilterChain\s+\w+)\s*\(\s*(?:final\s+)?HttpSecurity\s+(\w+)\s*\)(?:\s*throws\s+[\w.,\s]+)?\s*\{")
+    rx = re.compile(r"(?:void\s+configure|SecurityFilterChain\s+\w+)\s*\(\s*(?:final\s+)?HttpSecurity\s+(\w+)\s*\)"
+                    r"(?:\s*throws\s+[\w.]+(?:\s*,\s*[\w.]+)*)?\s*\{")
     chains = [(p, m) for p in java_sources(root, main_only=True) if p not in skip for m in rx.finditer(read(p) or "")]
     if not chains:
         return ["@EnableOAuth2Sso: no security chain of your own - Boot's default one secures every request with oauth2Login"], []
@@ -8734,7 +8760,7 @@ def _jackson3_differences(root: Path) -> tuple[list[str], list[str]]:
             continue
         class_level = re.search(r"@(?:lombok\.)?(?:Data|Value|Getter|Setter)\b[^;{]*?\bclass\s", mask)
         for m in re.finditer(r"(?m)^[ \t]*((?:@[\w.]+(?:\([^)]*\))?\s+)*)(?:private|protected|public)\s+((?:final|transient|volatile)\s+)*"
-                             r"(?!static\b)([\w.<>\[\], ?]+?)\s+(\w+)\s*(?:=[^;]*)?;", mask):
+                             r"(?!static\b)([\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*)\s+(\w+)\s*(?:=[^;]*)?;", mask):
             if not class_level and not re.search(r"@(?:lombok\.)?(?:Getter|Setter)\b", m.group(1)):
                 continue
             name, typ = m.group(4), m.group(3).strip()
@@ -11049,7 +11075,7 @@ _CAST_TO = r"\(\s*(String|Integer|Long|int|long|java\.lang\.(?:String|Integer|Lo
 _ARRAY_CAST_RX = re.compile(_CAST_TO + r"(([A-Za-z_$][\w$]*)\s*\[[^\[\]\n;()]+\])(?!\s*[.\[(\w])")
 _SINGLE_CAST_RX = re.compile(_CAST_TO + rf"([A-Za-z_$][\w$]*(?:\s*{_ARGS})?(?:\s*\.\s*[A-Za-z_$][\w$]*(?:\s*{_ARGS})?)*)(?!\s*[.\[(\w])")
 _NATIVE_REPO_METHOD_RX = re.compile(rf"@Query\s*{_ARGS}\s*(?:@[\w.]+(?:\s*{_ARGS})?\s*)*(?:public\s+|default\s+)?"
-                                    r"([\w.<>\[\], ?]+?)\s+(\w+)\s*\(")
+                                    r"([\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*)\s+(\w+)\s*\(")
 
 
 def fix_native_datetime_types(root: Path) -> tuple[list[str], list[str]]:
@@ -12219,7 +12245,8 @@ def _paged_after(mask: str, call_start: int, call_end: int) -> bool:
     stmt_end = len(mask) if stmt_end == -1 else stmt_end
     if re.search(r"\.\s*set(?:Max|First)Results?\s*\(", mask[call_end:stmt_end]):
         return True
-    vm = re.search(r"(\w+)\s*=\s*[\w.]*(?:\(\s*\)\s*)?$", mask[:call_start])
+    stmt_start = max(mask.rfind(";", 0, call_start), mask.rfind("{", 0, call_start), mask.rfind("}", 0, call_start)) + 1
+    vm = re.search(r"(\w+)\s*=\s*[\w.]*(?:\(\s*\)\s*)?$", mask[stmt_start:call_start])
     if not vm:
         return False
     depth, k = 0, stmt_end
@@ -12498,7 +12525,7 @@ def _java_value_type(expr: str, code_before: str, getters: dict) -> tuple[str | 
     if m:
         stmt = code_before[max(code_before.rfind(";"), code_before.rfind("{"), code_before.rfind("}")) + 1:]
         v = re.escape(m.group(1))
-        if re.search(rf"(?<![\w$]){v}\s*(?:\)\s*)?->|\(\s*[\w$,\s]*\b{v}\s*[,)]\s*->", stmt):
+        if re.search(rf"(?<![\w$]){v}\s*(?:\)\s*)?->|\(\s*(?:[\w$]+(?:\s+|\s*,\s*))*{v}\s*[,)]\s*->", stmt):
             return None, False
         return _declared_type(code_before, m.group(1)), True
     m = re.fullmatch(r"new\s+([\w.]+)\s*\((?:[^()]|\([^()]*\))*\)", e)
@@ -12592,7 +12619,8 @@ def _fix_set_parameter_types(t: str, rel_path: str, model, consts: dict, named: 
         occs = cache[query]
         calls = _chained_set_parameters(mask, c + 1)
         stmt_start = max(mask.rfind(";", 0, qm.start()), mask.rfind("{", 0, qm.start()), mask.rfind("}", 0, qm.start())) + 1
-        am = re.match(r"\s*(?:[\w.<>\[\], ?]+\s+)?(\w+)\s*=(?!=)", mask[stmt_start:qm.start()])
+        am = re.match(r"\s*(?:(?:(?:private|protected|public|static|final|transient|volatile)\s+)*[\w$.]+(?:\s*<[^;{}()=]*>)?"
+                      r"(?:\s*\[\s*\])*\s+)?(\w+)\s*=(?!=)", mask[stmt_start:qm.start()])
         if am:
             stmt_end = mask.find(";", c)
             if stmt_end != -1:
@@ -12930,7 +12958,9 @@ def fix_query_parameter_types(root: Path, hibernate: int) -> tuple[list[str], li
             impl_methods = set()
             for q in java_sources(root):
                 if q.stem.endswith("Impl"):
-                    impl_methods.update(re.findall(r"\bpublic\s+[\w.<>\[\], ?]+\s+(\w+)\s*\(", java_code_mask(read(q) or "")))
+                    impl_methods.update(re.findall(r"\bpublic\s+(?:(?:static|final|abstract|synchronized|default|native|strictfp)\s+)*"
+                                       r"(?:<[^;{}()]*>\s*)?[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+(\w+)\s*\(",
+                                       java_code_mask(read(q) or "")))
         if not model.entity:
             return changes, todo
         r = rel(p, root)
