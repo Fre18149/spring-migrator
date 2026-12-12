@@ -2272,6 +2272,43 @@ class ManagementGapTest(unittest.TestCase):
         pr.close()
 
 
+class GeneratedIdMergeTest(unittest.TestCase):
+    def test_new_entity_with_id_set_then_saved_is_reported(self):
+        pr = Project({
+            "src/main/java/a/Base.java": "package a;\nimport javax.persistence.*;\n@MappedSuperclass\npublic abstract class Base {\n"
+                                         "    @Id @GeneratedValue private Long id;\n    public void setId(Long id) { this.id = id; }\n}\n",
+            "src/main/java/a/Customer.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Customer extends Base {\n"
+                                             "    private String name;\n    public void setName(String n) { name = n; }\n"
+                                             "    public static B builder() { return new B(); }\n}\n",
+            "src/main/java/a/Order.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Order {\n"
+                                          "    @Id private Long id;\n    public void setId(Long id) { this.id = id; }\n}\n",
+            "src/main/java/a/Item.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Item {\n"
+                                         "    @Id @GeneratedValue private Long id;\n    @Version private Long version;\n"
+                                         "    public void setId(Long id) { this.id = id; }\n}\n",
+            "src/main/java/a/Svc.java": """
+                package a;
+                public class Svc {
+                    void a(CustomerRepository repo, Long id) {
+                        Customer c = new Customer();
+                        c.setId(id);
+                        c.setName("x");
+                        repo.save(c);
+                    }
+                    void b(CustomerRepository repo) { Customer c = new Customer(); c.setName("x"); repo.save(c); }
+                    void c(OrderRepository repo, Long id) { Order o = new Order(); o.setId(id); repo.save(o); }
+                    void d(ItemRepository repo, Long id) { Item i = new Item(); i.setId(id); repo.save(i); }
+                    void e(javax.persistence.EntityManager em, Long id) { Item i = new Item(); i.setId(id); em.merge(i); }
+                    void f(CustomerRepository repo, Long id) { Customer c = Customer.builder().id(id).name("x").build(); repo.saveAndFlush(c); }
+                    void g(CustomerRepository repo) { Customer c = new Customer(); c.setId(null); repo.save(c); }
+                }
+                """})
+        _, todo = sm.check_generated_id_merges(pr.root)
+        lines = sorted(int(x.split(":")[1]) for x in todo)
+        self.assertEqual(lines, [4, 12, 13], todo)  # a (save), e (merge despite @Version), f (builder + saveAndFlush)
+        self.assertTrue(all("OptimisticLockException" in x for x in todo), todo)
+        pr.close()
+
+
 class UndertowTest(unittest.TestCase):
     def test_undertow_to_tomcat_maven(self):
         pr = Project({

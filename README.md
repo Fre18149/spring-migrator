@@ -533,6 +533,9 @@ with file:line, the report repeats them, and a leftover reference fails the stag
 * code you cannot change: internal or third-party jars without a Jakarta version (detected after the last stage) and
   shared company libraries - the tool picks the version built for each Boot line (see above), it does not edit their code
 * Boot 4: Undertow settings without a Tomcat counterpart (e.g. `max-http-post-size`) and code using the Undertow API
+* Hibernate 6.6: code that creates an entity with a generated id, sets the id and saves/merges it (reported with
+  file:line) - `merge()` now throws `OptimisticLockException` when no row has that id, where 5.6 inserted a new row; only
+  the code knows whether it meant an update or an insert
 * behaviour only tests can show: ID sequences and schema mapping against your real database; lazy loading; references
   to rows that do not exist (no foreign keys); the end-of-report checklist
 

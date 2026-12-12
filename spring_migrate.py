@@ -45,7 +45,9 @@ CHANGELOG = [
               "hibernate.ddl-auto key fixed, query fetch groups -> load graph hint, provider checks inside any condition, Long "
               "id variables converted, @Dependent on to-one -> cascade REMOVE, Lombok doNotUseGetters removed, tests asserting "
               "null lazy associations after clear() -> Hibernate.isInitialized. Boot 4: Undertow apps move to Tomcat, versions "
-              "Boot 4 no longer manages (spring-retry, ...) are pinned and reported. With `migrate` or `spring_migrate.py legacy`: "
+              "Boot 4 no longer manages (spring-retry, ...) are pinned and reported. Reported: new entities with a generated id "
+              "whose id is set before save()/merge() (Hibernate 6.6 throws instead of inserting). With `migrate` or "
+              "`spring_migrate.py legacy`: "
               "the authorization server keeps PEM signing keys (stable key ids), OAuth2RestTemplate -> RestTemplate with "
               "OAuth2ClientHttpRequestInterceptor, Ribbon and Zuul settings mapped, HystrixCommand subclasses and "
               "HystrixRequestContext -> Resilience4j"),
@@ -637,6 +639,8 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         changes += nc_
         todo_extra += nt_
         changes += fix_jpql_temporal_literals(root)
+        _, mt2_ = check_generated_id_merges(root)
+        todo_extra += mt2_
         dc_, dt_ = fix_custom_dialects(root, db2_platform)
         changes += dc_
         todo_extra += dt_
@@ -673,6 +677,69 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         changes += fix_trailing_slash(root)
     return changes, todo + todo2 + todo_extra
 
+
+_WRAPPER_VERSION_RX = re.compile(r"@Version\b(?:\s*@\w+(?:\([^)]*\))?)*\s+(?:(?:private|protected|public)\s+)?"
+                                 r"(?:Long|Integer|Short|Timestamp|Instant|LocalDateTime|OffsetDateTime|Date)\b")
+
+
+def check_generated_id_merges(root: Path) -> tuple[list[str], list[str]]:
+    """Hibernate 6.6: merge() of an entity with a generated id whose row does not exist throws OptimisticLockException
+    (Hibernate 5.6 inserted it with a new id); Spring Data's save() merges entities whose id is set. Reported: code that
+    creates an entity, sets its id and saves/merges it - only the code knows whether it meant "update" or "insert"."""
+    srcs = {p: read(p) or "" for p in java_sources(root, main_only=True)}
+    own, parent, versioned = {}, {}, set()
+    for p, s in srcs.items():
+        if not re.search(r"@(?:Entity|MappedSuperclass)\b", s):
+            continue
+        cm = re.search(r"\bclass\s+(\w+)(?:\s*<[^>{]*>)?(?:\s+extends\s+(\w+))?", java_code_mask(s))
+        if cm:
+            own[cm.group(1)] = "@GeneratedValue" in s
+            parent[cm.group(1)] = cm.group(2)
+            if _WRAPPER_VERSION_RX.search(s):
+                versioned.add(cm.group(1))
+
+    def inherited(c, flags):
+        for _ in range(10):
+            if c is None or c in flags:
+                return c is not None
+            c = parent.get(c)
+        return False
+    gen = {c for c in own if inherited(c, {k for k, v in own.items() if v})}  # @GeneratedValue here or in a superclass
+    todo = []
+    for p, s in srcs.items():
+        if not gen or not re.search(r"\b(?:save|saveAndFlush|merge)\s*\(", s):
+            continue
+        mask = java_code_mask(s)
+        for nm in re.finditer(r"\b(\w+)\s*=\s*(?:new\s+(\w+)\s*(?:<[^>]*>)?\s*\(|(\w+)\s*\.\s*builder\s*\(\s*\))", mask):
+            var, cls = nm.group(1), nm.group(2) or nm.group(3)
+            if cls not in gen:
+                continue
+            depth, end = 0, len(mask)
+            for j in range(nm.end(), len(mask)):  # end of the enclosing block
+                if mask[j] == "{":
+                    depth += 1
+                elif mask[j] == "}":
+                    if depth == 0:
+                        end = j
+                        break
+                    depth -= 1
+            seg = mask[nm.end():end]
+            if nm.group(3):  # builder: the id is set in the chain
+                stmt = seg[:seg.find(";") + 1]
+                idm = re.search(r"\.\s*id\s*\(\s*(?!null\s*\))", stmt)
+                after = seg[len(stmt):] if idm else ""
+            else:
+                idm = re.search(r"\b" + re.escape(var) + r"\s*\.\s*setId\s*\(\s*(?!null\s*\))", seg)
+                after = seg[idm.end():] if idm else ""
+            vm = re.search(r"\.\s*(save|saveAndFlush|merge)\s*\(\s*" + re.escape(var) + r"\s*\)", after)
+            if not vm or (vm.group(1) != "merge" and inherited(cls, versioned)):  # wrapper @Version: save() persists
+                continue
+            line = s.count("\n", 0, nm.start()) + 1
+            how = "merged" if vm.group(1) == "merge" else f"passed to {vm.group(1)}() (Spring Data merges entities whose id is set)"
+            todo.append(f"{rel(p, root)}:{line}: a new {cls} gets its id set and is {how} - {cls} has a generated id, so "
+                        f"Hibernate 6.6 throws OptimisticLockException when no row has that id (Hibernate 5.6 inserted it with "
+                        f"a new id). Change the loaded row (findById) for an update, leave the id null for a new row")
+    return [], todo
 
 def run_legacy_codemods(root: Path, phase: str = "pre") -> tuple[list[str], list[str]]:
     """Replacements for libraries that do not exist on Boot 3.
@@ -11571,7 +11638,7 @@ def write_report(report_dir, root, a, pre, post, results, todo, failed_stage, br
     left = [k for k in after if rules[k].kind != "auto"]
     L += ["", "## Manual follow-ups", ""]
     L += [f"- **{rules[k].title}** ({after[k]} hit(s)): {rules[k].advice}" for k in left] or ["- none detected by the scanner"]
-    L += [f"- {t}" for t in todo]
+    L += [f"- {t}" for t in dict.fromkeys(todo)]  # the post-fixers run on every stage: each finding once
     if openjpa_present(pre):
         L += [""] + openjpa_section(root)
     if dep_plan:
