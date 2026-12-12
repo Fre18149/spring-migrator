@@ -35,11 +35,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.2"
+__version__ = "2.7.3"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.3", "OpenJPA -> Hibernate: casts of native query values ((Integer) row[0], (String) q.getSingleResult()) become "
+              "conversions - Hibernate returns SMALLINT as Short and CHAR(1) as Character (OpenJPA: Integer, String); "
+              "Hibernate 7 keeps java.sql date/time types for native queries (prefer_jdbc_datetime_types); JPQL "
+              "select distinct ... order by a value that is not selected is reported (OpenJPA added it, DB2 rejects it)"),
     ("2.7.2", "Logins made in code (controllers, custom login filters) are saved in the session again - Spring Security 6 "
               "lost them with the next request. Maven builds that do not inherit spring-boot-starter-parent compile with "
               "-parameters (maven.compiler.parameters): Spring Framework 6.1+ needs the names for injection by parameter "
@@ -645,6 +649,10 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             gc_, gt_ = fix_proxy_getclass_lookups(root, hibernate5=False)
             changes += gc_
             todo_extra += gt_
+        if migrated_from_openjpa(root):
+            rc_, _ = fix_native_result_casts(root)
+            changes += rc_
+            todo_extra += check_distinct_order_by(root)
         lc_, lt_ = fix_hibernate_legacy_settings(root)
         changes += lc_
         todo_extra += lt_
@@ -655,6 +663,10 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         changes += nc_
         todo_extra += nt_
         changes += fix_jpql_temporal_literals(root)
+        if boot_line.startswith("4"):
+            ndc_, ndt_ = fix_native_datetime_types(root)
+            changes += ndc_
+            todo_extra += ndt_
         _, mt2_ = check_generated_id_merges(root)
         todo_extra += mt2_
         dc_, dt_ = fix_custom_dialects(root, db2_platform)
@@ -1427,6 +1439,9 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     c, t = fix_native_scalar_queries(root, hibernate5=True)
     changes += c
     todo += t
+    c, _ = fix_native_result_casts(root)
+    changes += c
+    todo += check_distinct_order_by(root)
     return changes, todo
 
 
@@ -10462,6 +10477,178 @@ def fix_jpql_temporal_literals(root: Path) -> list[str]:
             changes.append(f"{rel(p, root)}: date/time string literals in {n} JPQL quer{'y' if n == 1 else 'ies'} -> typed literals "
                            f"({{d '...'}}/{{ts '...'}}; Hibernate 6 does not compare them with strings)")
     return changes
+
+
+# ---- native query values and DISTINCT ordering: OpenJPA vs Hibernate ----------------------------------------------------
+# Verified with OpenJPA 3.2 and Hibernate 5.6/6.6/7.4 on the same table. OpenJPA hands out what the JDBC driver returns
+# (getObject: SMALLINT -> Integer, CHAR(1) -> String, BIGINT -> Long), Hibernate its own mapping (SMALLINT -> Short,
+# CHAR(1) -> Character, BIGINT -> BigInteger on 5.6); Hibernate 7 also returns java.time types for DATE/TIME/TIMESTAMP.
+_NATIVE_QUERY_RX = re.compile(r"\.\s*createNativeQuery\s*\(|\bnativeQuery\s*=\s*true\b|@NamedNativeQuery\b")
+_NATIVE_DATETIME_KEY = "hibernate.query.native.prefer_jdbc_datetime_types"
+_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+_CAST_TO = r"\(\s*(String|Integer|Long|int|long|java\.lang\.(?:String|Integer|Long))\s*\)\s*"
+_ARRAY_CAST_RX = re.compile(_CAST_TO + r"(([A-Za-z_$][\w$]*)\s*\[[^\[\]\n;()]+\])(?!\s*[.\[(\w])")
+_SINGLE_CAST_RX = re.compile(_CAST_TO + rf"([A-Za-z_$][\w$]*(?:\s*{_ARGS})?(?:\s*\.\s*[A-Za-z_$][\w$]*(?:\s*{_ARGS})?)*)(?!\s*[.\[(\w])")
+_NATIVE_REPO_METHOD_RX = re.compile(rf"@Query\s*{_ARGS}\s*(?:@[\w.]+(?:\s*{_ARGS})?\s*)*(?:public\s+|default\s+)?"
+                                    r"([\w.<>\[\], ?]+?)\s+(\w+)\s*\(")
+
+
+def fix_native_datetime_types(root: Path) -> tuple[list[str], list[str]]:
+    """Hibernate 7 returns LocalDate/LocalTime/LocalDateTime for DATE/TIME/TIMESTAMP columns of native queries - OpenJPA
+    and Hibernate 5/6 returned java.sql.Date/Time/Timestamp, so (Timestamp) row[2] or (Date) ... fail with a
+    ClassCastException. Hibernate's own setting keeps the JDBC types (verified on 7.4: Timestamp, Date, Time again)."""
+    changes, todo = [], []
+    state = read_state(root)
+    if state.get("native_datetime_types") or not _persistence_module(root) \
+            or not any(_NATIVE_QUERY_RX.search(java_code_mask(read(p) or "")) for p in java_sources(root)):
+        return changes, todo
+    if any(re.search(r"prefer[._]jdbc[._]datetime[._]types", read(p) or "", re.I) for p in walk(root)
+           if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java", ".kt")):
+        return changes, todo                        # the project decides itself
+    block = ("# spring-migrate: native queries return java.sql.Date/Time/Timestamp for date and time columns, as with Hibernate 6\n"
+             "# and OpenJPA - Hibernate 7 returns LocalDate/LocalTime/LocalDateTime there (casts to Timestamp/Date fail)\n"
+             f"{_NATIVE_DATETIME_KEY}=true\n")
+    hp = _hibernate_properties_file(root)
+    tests = [f for f in walk(root) if f.name == "hibernate.properties" and f.parent.as_posix().endswith("/src/test/resources")]
+    for f in [hp] + tests:                          # a test hibernate.properties hides the main one in the tests
+        t = read(f) or ""
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_file(f,(t.rstrip("\n") + "\n\n" if t.strip() else "") + block)
+        changes.append(f"{rel(f, root)}: {_NATIVE_DATETIME_KEY}=true - native queries keep returning java.sql date/time types "
+                       f"(Hibernate 7 returns java.time types)")
+    write_state(root, native_datetime_types=True)
+    return changes, todo
+
+
+def _native_repository_methods(root: Path) -> set[str]:
+    """Names of repository methods whose @Query is native and that return raw values (Object, Object[], List<Object[]>...)."""
+    out = set()
+    for p in java_sources(root):
+        t = read(p) or ""
+        if "nativeQuery" not in t:
+            continue
+        mask = java_code_mask(t)
+        for m in _NATIVE_REPO_METHOD_RX.finditer(mask):
+            if re.search(r"\bnativeQuery\s*=\s*true\b", mask[m.start():m.start(1)]) and re.search(r"\bObject\b", m.group(1)):
+                out.add(m.group(2))
+    return out
+
+
+def _rewrite_native_casts(t: str, native_methods: set[str]) -> tuple[str, int]:
+    """Casts of values a native query returned: (String)/(Integer)/(Long)/(int)/(long) of an Object[] element, or of
+    getSingleResult() of a native query. Rewritten so they accept what Hibernate returns there as well (Character for
+    CHAR(1), Short for SMALLINT, BigInteger for BIGINT on 5.6) - the values OpenJPA returned convert to themselves."""
+    mask = java_code_mask(t)
+    if not (re.search(r"\.\s*createNativeQuery\s*\(", mask)
+            or native_methods and re.search(r"\.\s*(?:" + "|".join(map(re.escape, sorted(native_methods))) + r")\s*\(", mask)):
+        return t, 0
+    typed_arrays = {n for ty, n in re.findall(r"\b([\w.]+)(?:<[^<>;]*>)?\s*\[\s*\]\s+(\w+)\b", mask) if ty != "Object"}
+    native_vars = set(re.findall(r"\b(\w+)\s*=\s*[^;]*?\.\s*createNativeQuery\s*\(", mask))
+    edits = []
+    for m in _ARRAY_CAST_RX.finditer(mask):
+        if m.group(3) not in typed_arrays:
+            edits.append((m.start(), m.end(), m.group(1).rsplit(".", 1)[-1], t[m.start(2):m.end(2)], True))
+    for m in _SINGLE_CAST_RX.finditer(mask):
+        chain = m.group(2)
+        if re.search(r"\.\s*getSingleResult\s*\(\s*\)$", chain) and ("createNativeQuery" in chain or chain.split(".")[0].strip() in native_vars):
+            edits.append((m.start(), m.end(), m.group(1).rsplit(".", 1)[-1], t[m.start(2):m.end(2)], False))
+    new, n = t, 0
+    for start, end, typ, x, simple in sorted(edits, reverse=True):
+        if typ == "String":
+            rep = f"Objects.toString({x}, null)"
+        elif typ in ("int", "long"):
+            rep = f"((Number) {x}).{typ}Value()"
+        elif simple:
+            rep = f"({x} == null ? null : ((Number) {x}).{typ.lower().replace('integer', 'int')}Value())"
+        else:
+            rep = f"Optional.ofNullable({x}).map(Number.class::cast).map(Number::{typ.lower().replace('integer', 'int')}Value).orElse(null)"
+        new = new[:start] + rep + new[end:]
+        n += 1
+    if n:
+        if "Objects.toString(" in new and "Objects.toString(" not in t:
+            new = add_import(new, "java.util.Objects")
+        if "Optional.ofNullable(" in new and "Optional.ofNullable(" not in t:
+            new = add_import(new, "java.util.Optional")
+    return new, n
+
+
+def fix_native_result_casts(root: Path) -> tuple[list[str], list[str]]:
+    """OpenJPA returned the JDBC driver's types from native queries (SMALLINT -> Integer, CHAR(1) -> String), Hibernate
+    returns Short and Character there (and BigInteger for BIGINT on 5.6): (Integer) row[0] / (String) row[3] that worked
+    on OpenJPA throw a ClassCastException. The casts are rewritten to conversions that give the same values for both
+    (verified on OpenJPA 3.2 and Hibernate 5.6/6.6/7.4)."""
+    changes = []
+    methods = _native_repository_methods(root)
+    for p in java_sources(root):
+        t = read(p) or ""
+        new, n = _rewrite_native_casts(t, methods)
+        if n and write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: {n} cast(s) of native query values -> conversions (Hibernate returns SMALLINT as "
+                           f"Short and CHAR(1) as Character, OpenJPA returned Integer and String)")
+    return changes, []
+
+
+def _top_level_split(s: str) -> list[str]:
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [x.strip() for x in out + [cur] if x.strip()]
+
+
+def check_distinct_order_by(root: Path) -> list[str]:
+    """JPQL `select distinct X ... order by Y` with Y not selected: OpenJPA added Y to the SELECT (DISTINCT over both, the
+    extra column dropped from the result - verified on 3.2), Hibernate sends the query as written and the database rejects
+    it (DB2 SQL0214N, H2 'Order by expression must be in the result list'). Reported: which fix keeps the results is a
+    question of the data."""
+    todo = []
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"(?i)\bdistinct\b", t) or not _QUERY_START_RX.search(t):
+            continue
+        pos = 0
+        while True:
+            qm = _QUERY_START_RX.search(t, pos)
+            if not qm:
+                break
+            e = balanced(t, qm.end() - 1)
+            if e == -1:
+                break
+            span, pos = t[qm.end():e], e
+            if "Native" in qm.group(0) or re.search(r"nativeQuery\s*=\s*true", span):
+                continue
+            query = " ".join(a or b for a, b in re.findall(r'"""(.*?)"""|"((?:\\.|[^"\\])*)"', span, re.S))
+            m = re.match(r"\s*select\s+distinct\s+(.*?)\s+from\s+(.*)$", query, re.I | re.S)
+            om = re.search(r"\border\s+by\s+(.*)$", m.group(2), re.I | re.S) if m else None
+            if not om:
+                continue
+            sel, aliases, bare = set(), set(), set()
+            for item in _top_level_split(m.group(1)):
+                am = re.match(r"(.*?)\s+(?:as\s+)?(\w+)$", item, re.I | re.S)
+                if am and not re.search(r"\bnew\b", item) and not re.fullmatch(r"[\w.]+", item):
+                    aliases.add(am.group(2).lower())
+                    item = am.group(1)
+                cm = re.match(r"new\s+[\w.]+\s*\((.*)\)$", item, re.I | re.S)
+                for x in _top_level_split(cm.group(1)) if cm else [item]:
+                    x = re.sub(r"\s+", "", x).lower()
+                    sel.add(x)
+                    if re.fullmatch(r"\w+", x):
+                        bare.add(x)
+            for item in _top_level_split(om.group(1)):
+                o = re.sub(r"\s+(?:asc|desc)\b|\s+nulls\s+(?:first|last)\b", "", item, flags=re.I).strip()
+                k = re.sub(r"\s+", "", o).lower()
+                if k in sel or k in aliases or "." in k and k.split(".", 1)[0] in bare and k.count(".") == 1:
+                    continue
+                line = t.count("\n", 0, qm.start()) + 1
+                todo.append(f"{rel(p, root)}:{line}: JPQL `select distinct ... order by {o}` - {o} is not selected: OpenJPA added it "
+                            f"to the SELECT, Hibernate sends the query as written and the database rejects it (DB2 SQL0214N) - "
+                            f"select it as well or order by a selected value")
+                break
+    return todo
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

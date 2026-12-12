@@ -3406,3 +3406,116 @@ class Jackson2JsonTest(unittest.TestCase):
         self.assertEqual(([], []), sm.fix_jackson2_json(pr.root))
         self.assertFalse(pr.exists("src/main/java/a/Jackson2JsonConfiguration.java"))
         pr.close()
+
+
+class NativeQueryValuesTest(unittest.TestCase):
+    DAO = """
+        package a;
+
+        import java.util.List;
+        import javax.persistence.EntityManager;
+        import javax.persistence.Query;
+
+        public class Dao {
+            EntityManager em;
+            List<Row> rows() {
+                List<Object[]> l = em.createNativeQuery("select A, B, C, G from NQ").getResultList();
+                String[] parts = "a,b".split(",");
+                String p = (String) parts[0];
+                return l.stream().map(r -> new Row((Integer) r[0], (int) r[1], (Long) r[2], (String) r[3])).collect(toList());
+            }
+            Integer count() {
+                Integer a = (Integer) em.createNativeQuery("select count(*) from NQ").getSingleResult();
+                Query q = em.createNativeQuery("select G from NQ where A = ?1");
+                String g = (String) q.setParameter(1, a).getSingleResult();
+                Long j = (Long) em.createQuery("select count(x) from X x").getSingleResult();
+                return (Integer) other(a).toString().length();
+            }
+        }
+        """
+    REPO = """
+        package a;
+
+        public interface StatsRepository extends JpaRepository<X, Long> {
+            @Query(value = "select A, G from NQ", nativeQuery = true)
+            List<Object[]> stats();
+            @Query("select x from X x")
+            List<Object[]> jpql();
+        }
+        """
+    SERVICE = """
+        package a;
+
+        public class StatsService {
+            StatsRepository repo;
+            void run() {
+                for (Object[] row : repo.stats()) {
+                    use((String) row[1]);
+                }
+            }
+        }
+        """
+
+    def test_casts(self):
+        new, n = sm._rewrite_native_casts(textwrap.dedent(self.DAO), set())
+        self.assertEqual(6, n)
+        for part in ("new Row((r[0] == null ? null : ((Number) r[0]).intValue()), ((Number) r[1]).intValue(), "
+                     "(r[2] == null ? null : ((Number) r[2]).longValue()), Objects.toString(r[3], null))",
+                     'Integer a = Optional.ofNullable(em.createNativeQuery("select count(*) from NQ").getSingleResult())'
+                     '.map(Number.class::cast).map(Number::intValue).orElse(null);',
+                     "String g = Objects.toString(q.setParameter(1, a).getSingleResult(), null);",
+                     "String p = (String) parts[0];",                                   # a String[]: no native value
+                     'Long j = (Long) em.createQuery("select count(x) from X x").getSingleResult();',   # JPQL: Long as before
+                     "import java.util.Objects;", "import java.util.Optional;"):
+            self.assertIn(part, new)
+        self.assertEqual(0, sm._rewrite_native_casts(new, set())[1])
+
+    def test_repository_methods(self):
+        pr = Project({"src/main/java/a/StatsRepository.java": self.REPO, "src/main/java/a/StatsService.java": self.SERVICE})
+        self.assertEqual({"stats"}, sm._native_repository_methods(pr.root))
+        changes, _ = sm.fix_native_result_casts(pr.root)
+        self.assertEqual(1, len(changes))
+        self.assertIn("use(Objects.toString(row[1], null));", pr["src/main/java/a/StatsService.java"])
+        pr.close()
+
+    def test_distinct_order_by(self):
+        pr = Project({"src/main/java/a/Repo.java": """
+            package a;
+
+            public interface Repo {
+                @Query("select distinct p.name from Prb p order by p.id")
+                List<String> names();
+                @Query("select distinct p from Prb p join p.owner o order by o.name desc")
+                List<Prb> byOwner();
+                @Query("select distinct p from Prb p order by p.name")
+                List<Prb> ok1();
+                @Query("select distinct p.name, p.id from Prb p order by p.id asc")
+                List<Object[]> ok2();
+                @Query("select distinct new a.Dto(p.name, p.id) from Prb p order by p.id")
+                List<Dto> ok3();
+                @Query("select distinct p.name as n from Prb p order by n")
+                List<String> ok4();
+                @Query(value = "select distinct NAME from PRB order by ID", nativeQuery = true)
+                List<String> nativeOne();
+            }
+            """})
+        todo = sm.check_distinct_order_by(pr.root)
+        self.assertEqual(2, len(todo), todo)
+        self.assertTrue(todo[0].startswith("src/main/java/a/Repo.java:4: JPQL `select distinct ... order by p.id`"), todo[0])
+        self.assertIn("order by o.name`", todo[1])
+        pr.close()
+
+    def test_native_datetime_setting(self):
+        entity = "package a;\n\n@Entity\npublic class X { @Id Long id; }\n"
+        pr = Project({"src/main/java/a/X.java": entity, "src/main/java/a/Dao.java": self.DAO,
+                      "src/test/resources/hibernate.properties": "hibernate.show_sql=true\n"})
+        changes, _ = sm.fix_native_datetime_types(pr.root)
+        self.assertEqual(2, len(changes))
+        self.assertIn("hibernate.query.native.prefer_jdbc_datetime_types=true", pr["src/main/resources/hibernate.properties"])
+        self.assertIn("hibernate.show_sql=true\n\n# spring-migrate:", pr["src/test/resources/hibernate.properties"])
+        (pr.root / "src/main/resources/hibernate.properties").write_text("")      # removed on purpose: stays removed
+        self.assertEqual(([], []), sm.fix_native_datetime_types(pr.root))
+        pr.close()
+        pr = Project({"src/main/java/a/X.java": entity})                        # no native queries: nothing to keep
+        self.assertEqual(([], []), sm.fix_native_datetime_types(pr.root))
+        pr.close()

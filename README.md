@@ -477,6 +477,16 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   java.lang.Long") and, without the class, returns the JDBC type (`Short`). On Hibernate 5.6 the calls go through a
   generated `NativeQueries.create(em, sql, Long.class)` that converts like OpenJPA; the Boot 3 stage turns them back into
   `createNativeQuery(sql, Long.class)` (Hibernate 6/7 do the same as OpenJPA) and removes the helper;
+- values of native queries without a result class: OpenJPA returned what the JDBC driver returns (`SMALLINT` ->
+  `Integer`, `CHAR(1)` -> `String`, `BIGINT` -> `Long`), Hibernate returns `Short`, `Character` and on 5.6 `BigInteger`,
+  so `(Integer) row[0]` or `(String) query.getSingleResult()` threw a `ClassCastException`. Such casts (of `Object[]`
+  elements and of a native query's `getSingleResult()`, also for `@Query(nativeQuery = true)` repository methods that
+  return `Object`/`Object[]`) become conversions that give the same values for both (`Objects.toString(row[3], null)`,
+  `((Number) row[0]).intValue()` null-safe). On Hibernate 7, `hibernate.query.native.prefer_jdbc_datetime_types=true`
+  keeps `java.sql.Timestamp`/`Date`/`Time` for date and time columns (Hibernate 7 returns `java.time` types there);
+- `select distinct X ... order by Y` with `Y` not selected: OpenJPA silently added `Y` to the `SELECT`, Hibernate sends
+  the query as written and DB2 rejects it (SQL0214N) - reported with file and line, since which fix keeps the results
+  depends on the data;
 - UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
   integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
   same transaction with the entity's stale value;
@@ -623,6 +633,9 @@ multi-module build with a module outside the top POM's inheritance.
 JSON of the same DTOs (hand-written acronym and lower-case accessors, Lombok `@Data`, `Date`, `Calendar`, `Locale`,
 null for primitives, trailing content) over HTTP: Boot 4.1 differs from 3.5 in names, order, formats and accepted input;
 after the tool's changes every response and every accepted or rejected request is identical to 3.5.
+Native queries and JPQL on the same table with OpenJPA 3.2 and Hibernate 5.6, 6.6 and 7.4: casts of `SMALLINT`,
+`INTEGER`, `BIGINT` and `CHAR(1)` values that work on OpenJPA fail on all three Hibernate versions and give OpenJPA's
+values after the tool's rewrite; Hibernate 7.4 returns `Timestamp`/`Date`/`Time` again with the setting.
 
 Not verified: the Gradle path (implemented, untested; dependency detection is Maven-only), Gradle multi-project builds, Kotlin projects, non-H2 databases, PowerMock
 (cannot run on JDK 21 at all, so no green baseline was possible here; the OpenRewrite recipe handles it).
