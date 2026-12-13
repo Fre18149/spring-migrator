@@ -37,11 +37,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.9"
+__version__ = "2.7.10"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.10", "The early-persist check, continued: in a method that seeds data with each entity referring to the one "
+               "before (a2.setParent(a1)), every save was followed to the end of the method, and for every save the "
+               "check for factory methods searched the rest of the method for 'return x;'. 2,400 such entities took 17 s "
+               "per pass, now under 2 s (the whole fix 3 s); saved before they are filled, 1,600 entities took 6.6 s, now "
+               "0.9 s. A save wired to an earlier one goes on exactly as the earlier one's scan, which now serves both "
+               "(same results: 7,000 random methods, 3,000 random factory methods and 7,267 project files compared)"),
     ("2.7.9", "Runs that did not finish, continued: the check that moves persist()/save*() behind the code that fills "
               "the entity took time growing with the cube of the saves in one method - every statement after a save was "
               "tested with every variable collected so far, each time compiling a pattern per variable - and the fixer "
@@ -4003,6 +4009,53 @@ class _Mentions:
         return max([j for j, (x, y) in enumerate(self.stmts) if name in self.st.facts(x, y)[0]] + [self.wild])
 
 
+def _persist_scan(mask: str, st: _Statements, stmts: list[tuple[int, int]], mentions: _Mentions, k: int, unit, known: dict):
+    """What follows the save stmts[k] (unit: its _persist_unit), up to where that is settled: (index of the last statement
+    that fills it, (index, reason) of the first that needs it persisted, whether it is filled after that, group, gi, vs,
+    vi) - group[gi:] the saves wired to it (itself first), vs the names from position vi on. A save wired in where none of
+    the names before it is mentioned any more (and this save does not flush) goes on from there exactly as its own scan
+    would: that scan is noted in known, sharing group and vs - in a method that seeds data with each entity referring to
+    the one before, every save otherwise scanned to the end of the method."""
+    s, e = stmts[k]
+    v, lhs, op, kind, decl = unit
+    vs = _names([v, lhs] if lhs else [v])
+    if op in ("saveAll", "saveAllAndFlush"):
+        for w in sorted(_saveall_elements(mask, stmts, k, v, st)):
+            vs.setdefault(w, len(vs))
+    vs_last = max(mentions.last(w) for w in vs)
+    flushing = op in _FLUSHING_OPS
+    last_mut, stop, later_mut = None, None, False
+    group = [(s, e)]
+    marks: list[tuple[int, int, int]] = []
+    for j in range(k + 1, len(stmts)):
+        if j > vs_last and (stop is not None or not mentions.live[j]):
+            break                                     # nothing after names vs (or wires in a name used later): settled
+        x, y = stmts[j]
+        if stop is not None:                          # from here on only a later change of vs matters
+            code, _, words, _, _ = st.facts(x, y)
+            if st.changes(x, y, _among(code, vs, words)):
+                later_mut = True
+                break
+            continue
+        cls, why = _classify(mask, x, y, vs, flushing, st)
+        other = st.unit(x, y) if cls in ("barrier", "stop") else None
+        if other and other[2] not in ("saveAll", "saveAllAndFlush") and other[3] == "plain" and not other[1] \
+                and other[0] not in vs and other[2] not in _FLUSHING_OPS:
+            if not flushing and vs_last <= j:         # the rest is the scan of that save
+                marks.append((j, len(group), len(vs)))
+            vs.setdefault(other[0], len(vs))          # wired together: persist both once both are filled
+            vs_last = max(vs_last, mentions.last(other[0]))
+            group.append((x, y))
+            continue
+        if cls == "mutation":
+            last_mut = j
+        elif cls in ("stop", "barrier"):
+            stop = (j, why)
+    for j, gi, vi in marks:                           # that save's part: group[gi:], the names from position vi on
+        known.setdefault(j, (last_mut if last_mut is not None and last_mut > j else None, stop, later_mut, group, gi, vs, vi))
+    return last_mut, stop, later_mut, group, 0, vs, 0
+
+
 def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_only: bool = False):
     """[(kind, start, end, var, op, detail, move_after)] for one Java file: 'fix' units that can move behind position
     move_after, and 'report' units whose filling continues past something that needs the persisted entity.
@@ -4015,46 +4068,21 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
         b0 = bm.start()
         stmts = st.block(b0 + 1, closes.get(b0, len(mask) - 1))
         mentions = None
+        known: dict[int, tuple] = {}                  # save -> its scan, read off the scan of an earlier save
         for k, (s, e) in enumerate(stmts):
             unit = st.unit(s, e)
             if not unit:
                 continue
             mentions = mentions or _Mentions(st, stmts)
             v, lhs, op, kind, decl = unit
-            vs = _names([v, lhs] if lhs else [v])
-            if op in ("saveAll", "saveAllAndFlush"):
-                for w in sorted(_saveall_elements(mask, stmts, k, v, st)):
-                    vs.setdefault(w, len(vs))
-            vs_last = max(mentions.last(w) for w in vs)
-            flushing = op in _FLUSHING_OPS
-            last_mut, stop, later_mut = None, None, False
-            group = [(s, e)]
-            for j in range(k + 1, len(stmts)):
-                if j > vs_last and (stop is not None or not mentions.live[j]):
-                    break                             # nothing after names vs (or wires in a name used later): settled
-                x, y = stmts[j]
-                if stop is not None:                  # from here on only a later change of vs matters
-                    code, _, words, _, _ = st.facts(x, y)
-                    if st.changes(x, y, _among(code, vs, words)):
-                        later_mut = True
-                        break
-                    continue
-                cls, why = _classify(mask, x, y, vs, flushing, st)
-                other = st.unit(x, y) if cls in ("barrier", "stop") else None
-                if other and other[2] not in ("saveAll", "saveAllAndFlush") and other[3] == "plain" and not other[1] \
-                        and other[0] not in vs and other[2] not in _FLUSHING_OPS:
-                    vs.setdefault(other[0], len(vs))  # wired together: persist both once both are filled
-                    vs_last = max(vs_last, mentions.last(other[0]))
-                    group.append((x, y))
-                    continue
-                if cls == "mutation":
-                    last_mut = j
-                elif cls in ("stop", "barrier"):
-                    stop = (j, why)
+            # its scan: group[gi:] are the saves wired to it, vs from position vi on its names (gi = vi = 0 unless the
+            # scan of an earlier save was also its own, see _persist_scan)
+            last_mut, stop, later_mut, group, gi, vs, vi = known[k] if k in known else \
+                _persist_scan(mask, st, stmts, mentions, k, unit, known)
             if stop and last_mut is None and not later_mut:
                 call = re.match(r"^(?:[\w$.]+ ?\. ?)?([\w$]+) ?\(", st.facts(*stmts[stop[0]])[1])
                 passed = re.match(r"([\w$]+) passed on", stop[1])
-                if call and passed and passed.group(1) in vs and not re.match(
+                if call and passed and vs.get(passed.group(1), -1) >= vi and not re.match(
                         r"(?:log|debug|info|warn|error|trace|println|print|printf|format|assert\w*|requireNonNull|add|put|"
                         r"contains|remove|equals|hash\w*|validate\w*|check\w*)$", call.group(1)):
                     found.append(("report", s, e, v, op, f"{v} is passed to {call.group(1)}() right after {op}() - if that "
@@ -4067,7 +4095,7 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
                 found.append(("report", s, e, v, op, f"the result of {op}() ({lhs}) is used while {v} is still being filled", None, None))
                 continue
             if last_mut is not None:
-                group = [g for g in group if g[1] <= stmts[last_mut][1]]
+                group = [g for g in group[gi:] if g[1] <= stmts[last_mut][1]]
                 found.append(("fix", s, e, v, op, kind, stmts[last_mut][1], group))
                 if first_fix_only:
                     break
@@ -4175,10 +4203,12 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
                 continue
             b0 = m.end() - 1
             body = mask[b0:_match_close(mask, b0)]
+            returned = None                           # name -> where it is returned last
             for pm in re.finditer(r"(?:^|[;{}]\s*)(?:(?:final\s+)?[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+)?([\w$]+\s*=\s*)?"
                                   r"[\w$.()]+\s*\.\s*(?:persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
-                v = pm.group(2)
-                if re.search(rf"\breturn\s+{re.escape(v)}\s*;", body[pm.end():]):
+                if returned is None:                  # one pass, not a search of the rest of the method per save
+                    returned = {rm.group(1): rm.start() for rm in re.finditer(r"\breturn\s+([\w$]+)\s*;", body)}
+                if returned.get(pm.group(2), -1) >= pm.end():
                     factories[name] = f"{rel(p, root)}:{_line_of(t, b0 + pm.start())}"
     if factories:
         rx = re.compile(r"(?:[\w.<>?\[\], ]+\s+)?([\w$]+)\s*=\s*(?:[\w$.()]+\s*\.\s*)?(" + "|".join(map(re.escape, factories)) + r")\s*\(")

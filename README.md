@@ -735,8 +735,8 @@ plan cache); paged fetch-join queries get `hibernate.query.plan.cacheable=false`
 Long runs: on a generated project with 6,800 Java files and 32 Boot applications the tool's own steps (OpenJPA
 conversion, post-fixes of the 3.5 and 4.1 stages) take about 2 minutes instead of 7 before 2.7.6 (same edits, file by
 file); a method that saves 400 entities one after another (test-data seeding) took 13 minutes per pass of the
-early-persist check before 2.7.9, and a migration runs that check 12 times per file (hours); now a pass takes under a
-second (1,600 saves: up to 7 s); all fixes ran on thousands of damaged Java files (cut off, quotes, brackets and comment markers removed or added,
+early-persist check before 2.7.9, and a migration runs that check 12 times per file (hours); now the whole fix takes
+under 3 s even for 2,400 entities that each refer to the one before; all fixes ran on thousands of damaged Java files (cut off, quotes, brackets and comment markers removed or added,
 long runs of repeated tokens) without hanging; a JVM that waits forever is stopped with its thread dump, one that
 computes without output is not.
 

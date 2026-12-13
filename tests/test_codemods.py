@@ -4727,6 +4727,39 @@ class HangGuardTest(unittest.TestCase):
         ok = sm.java_code_mask("void f() { if (a) { b.setX(1); } else if (c) d(); else { try { e(); } catch (X x) { } } }")
         self.assertTrue(sm._Statements(ok).sound(ok.index("if"), len(ok) - 2))
 
+        # A save wired to an earlier one goes on as the earlier save's scan: that part is not scanned again. Random
+        # methods of saves, fills, references to earlier entities, reads and calls: the same findings either way.
+        import random
+        scan = sm._persist_scan
+        for seed in range(60):
+            rnd, lines, made = random.Random(seed), [], []
+            for i in range(rnd.randint(5, 40)):
+                a = f"a{i}"
+                pick = [f"Firma {a} = new Firma();", f'{a}.setName("{i}");', f"firmaRepository.save({a});"]
+                rnd.shuffle(pick)
+                pick.insert(0, pick.pop(pick.index(f"Firma {a} = new Firma();")))
+                if made:
+                    pick.insert(rnd.randint(1, 3), rnd.choice([f"{a}.setParent({rnd.choice(made)});",
+                                                               f"{rnd.choice(made)}.setOther({a});",
+                                                               f"check({rnd.choice(made)}.getId());",
+                                                               f"service.fill({rnd.choice(made)});",
+                                                               f"firmaRepository.saveAndFlush({rnd.choice(made)});",
+                                                               f"List<Firma> l{i} = firmaRepository.findAll();",
+                                                               f"{rnd.choice(made)}.setNr({i});"]))
+                lines += pick
+                made.append(a)
+            src = "class S {\n    void m() {\n" + "".join(f"        {x}\n" for x in lines) + "    }\n}\n"
+            found = sm.analyze_early_persists(src)
+            with mock.patch.object(sm, "_persist_scan", lambda *a: scan(*a[:-1], {})):    # every save scanned alone
+                self.assertEqual(found, sm.analyze_early_persists(src), src)
+        import time
+        chain = "".join(f'        Firma a{i} = new Firma();\n        a{i}.setName("{i}");\n'
+                        + (f"        a{i}.setParent(a{i - 1});\n" if i else "") + f"        firmaRepository.save(a{i});\n"
+                        for i in range(2000))
+        t = time.perf_counter()                       # each entity refers to the one before: a scan to the end per save
+        self.assertEqual([], sm.analyze_early_persists("class S {\n    void m() {\n" + chain + "    }\n}\n"))
+        self.assertLess(time.perf_counter() - t, 8)
+
     def test_a_failing_fix_is_reported_not_fatal(self):
         pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
         log_dir = Path(tempfile.mkdtemp())
