@@ -4483,6 +4483,27 @@ class HangGuardTest(unittest.TestCase):
         self.assertIsNone(sm.raise_maven_heap(root, {"MAVEN_OPTS": "-Xmx12g"}, 16 << 30))
         self.assertIsNone(sm.raise_maven_heap(root, {}, 0))                          # memory unknown
 
+    def test_running_step_and_live_build_output(self):
+        """Each labelled build announces itself with its log (the dashboard follows it); --live shows its output too."""
+        import os
+        log = Path(tempfile.mkdtemp()) / "b.log"
+        code, out = self.quiet(sm.run, [sys.executable, "-c", "print('[INFO] Building a 1')\nprint('Tests run: 2')"],
+                               Path("."), log, dict(os.environ), label="build + tests (2-boot-3.5)")
+        self.assertEqual(0, code)
+        self.assertEqual(f"  > build + tests (2-boot-3.5) - log: {log}\n", out)
+        old = sm.LIVE_OUTPUT
+        try:
+            sm.LIVE_OUTPUT = True
+            code, out = self.quiet(sm.run, [sys.executable, "-c", "import time\nprint('one', flush=True)\ntime.sleep(2.5)\n"
+                                            "print('two', end='')"], Path("."), log, dict(os.environ), label="tests")
+        finally:
+            sm.LIVE_OUTPUT = old
+        self.assertEqual(f"  > tests - log: {log}\n    | one\n    | two\n", out)   # not the earlier run's lines
+        self.assertEqual("[####################]", sm.progress_bar(5, 5))
+        self.assertEqual("[##########..........]", sm.progress_bar(2, 4))
+        self.assertEqual("[....................]", sm.progress_bar(0, 3))
+        self.assertTrue(sm.build_parser().parse_args(["migrate", ".", "--live"]).live)
+
     def test_finished_build_returns_its_exit_code(self):
         import os
         log = Path(tempfile.mkdtemp()) / "x.log"

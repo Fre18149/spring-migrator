@@ -37,11 +37,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.12"
+__version__ = "2.7.13"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.13", "Progress you can follow: the stages are listed at the start, each stage shows a progress bar (stage n "
+               "of N, time since the start), every build and code-fix step is announced with its log, and --live "
+               "streams the running build's output to the console. The dashboard shows the percentage, one bar "
+               "segment per stage, the step running now, the stages still to come, and a Build output tab that "
+               "follows the running build; it has a new look"),
     ("2.7.12", "Runs that did not finish, continued: a build JVM short of heap (OpenRewrite holds the whole project in "
                "memory; the JVM's default heap is a quarter of the machine's memory) spends nearly all its time "
                "collecting garbage - busy and silent, so it got up to 90 minutes. Once a build has been silent for 2 "
@@ -10054,7 +10059,7 @@ def run_strict_gate(root: Path, builder, key: str, profiles: list[str], no_git: 
     cmd = cmd + [x for x in builder.extra if x not in QUALITY_SKIP]
     for rnd in range(3):
         log = builder.log_dir / f"{key}-strict{rnd or ''}-build.log"
-        if run(cmd, root, log, builder.env) == 0:
+        if run(cmd, root, log, builder.env, label=f"strict gate ({key})") == 0:
             return True, log, changes_all, todo_all
         changes, todo = fix_enforcer_failures(root, log, local_repo)
         todo_all += [t for t in todo if t not in todo_all]
@@ -13841,7 +13846,7 @@ class MavenRepo:
             cmd.insert(1, "-U")
         log = self.log_dir / f"resolve-{name}.log"
         t0 = time.time()
-        run(cmd + self.extra, work, log, self.env)
+        run(cmd + self.extra, work, log, self.env, label=f"company dependencies: {name}")
         self.timings.append((name, len(items), time.time() - t0))
         self.problems.update(repository_problems(log))
         for repo_id, st in repository_traffic(log).items():
@@ -14430,6 +14435,21 @@ def say(msg: str):
     print(msg, flush=True)
 
 
+LIVE_OUTPUT = False             # --live: the running build's output on the console too (indented with "| ")
+_RUN_T0 = time.time()
+
+
+def progress_bar(done: int, total: int, width: int = 20) -> str:
+    """[#######.............] - ASCII, so a Windows console or a redirected cp1252 stream can print it."""
+    filled = round(width * done / total) if total else width
+    return "[" + "#" * filled + "." * (width - filled) + "]"
+
+
+def step(what: str, log: Path | None = None):
+    """The step that starts now: "  > what - log: path". The dashboard shows it as the current step and follows the log."""
+    say(f"  > {what}" + (f" - log: {log}" if log else ""))
+
+
 # A fix that fails on code it did not expect (a construct it misreads, a .java file that is a template or a test
 # fixture) must not end a migration that has run for an hour: the error goes with its stack into logs/fixer-errors.log,
 # the report lists it under TODO, and the migration goes on without that fix. The tests set STRICT_FIXERS to see it.
@@ -14744,6 +14764,29 @@ def _gc_state(jstat: str, pid: int) -> "tuple[float, float] | None":
     return None
 
 
+class _LiveTail:
+    """--live: prints what a build appends to its log, line by line, indented."""
+    def __init__(self, log: Path, offset: int):
+        self.log, self.offset, self.rest = log, offset, b""
+
+    def show(self, final: bool = False):
+        try:
+            with self.log.open("rb") as fh:
+                fh.seek(self.offset)
+                data = fh.read(4 << 20)
+        except OSError:
+            return
+        self.offset += len(data)
+        data = self.rest + data
+        lines = data.split(b"\n")
+        self.rest = b"" if final else lines.pop()
+        out = "".join(f"    | {l.decode('utf-8', 'replace').rstrip()}\n" for l in lines if l.strip())
+        if out:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            _STALL["last"] = time.time()
+
+
 def _starving_jvm(proc: "subprocess.Popen", env: dict, seen: dict, now: float) -> "str | None":
     """Why the command is stopped when one of its JVMs is out of memory (GC_STARVING), else None. seen keeps the jstat
     path and each JVM's last reading."""
@@ -14798,7 +14841,10 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
         t0 = last_growth = last_beat = time.time()
         size = start_size
         what = label or " ".join(Path(cmd[0]).name.split()[:1] + [c for c in cmd[1:] if not c.startswith("-")][:3])
+        if label:
+            step(label, log)
         _RUNNING.update(cmd=what, log=log, start=t0, offset=start_size)
+        live = _LiveTail(log, start_size) if LIVE_OUTPUT else None
         _stall_watch(False)
         reason = None
         scanned, env_hits, first_env, env_warned = start_size, 0, "", False
@@ -14818,6 +14864,8 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
                     cur = size
                 if cur != size:
                     size, last_growth, cpu_probe, busy_said = cur, now, None, False
+                    if live:
+                        live.show()
                     gc_seen = {k: v for k, v in gc_seen.items() if k == "jstat"}
                 if now - last_growth >= GC_CHECK_AFTER and now - gc_at >= GC_WINDOW:
                     gc_at = now
@@ -14865,6 +14913,8 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
                     f"{_minutes(time.time() - last_growth)} before): {_log_activity(log, start_size) or '-'}\n    log: {log}")
             raise
         finally:
+            if live:
+                live.show(final=True)
             _RUNNING.clear()
             _stall_watch(True)
             fs_changed()
@@ -15131,7 +15181,8 @@ rootProject {{
             return []
         # compile: lets the reactor resolve sibling modules; one output file per module (relative path)
         run([self.exe, "-B", "-ntp", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmdep.outputFile=target/spring-migrate-cp.txt",
-             "-Dmdep.includeScope=runtime"] + self.extra, self.root, self.log_dir / "classpath.log", self.env)
+             "-Dmdep.includeScope=runtime"] + self.extra, self.root, self.log_dir / "classpath.log", self.env,
+            label="compile + runtime classpath")
         cp = []
         for f in module_outputs(self.root, "target/spring-migrate-cp.txt"):
             cp += [x for x in (read(f) or "").strip().split(os.pathsep) if x and x not in cp]
@@ -15148,7 +15199,7 @@ rootProject {{
             return self._test_cp
         run([self.exe, "-B", "-ntp", "-fae", "compile", f"{DEP_PLUGIN}:build-classpath", "-Dmaven.main.skip=true",
              "-Dmdep.outputFile=target/spring-migrate-testcp.txt", "-Dmdep.includeScope=test"] + QUALITY_SKIP + FRONTEND_SKIP + self.extra,
-            self.root, self.log_dir / "classpath.log", self.env)
+            self.root, self.log_dir / "classpath.log", self.env, label="test classpath")
         for f in module_outputs(self.root, "target/spring-migrate-testcp.txt"):
             self._test_cp += [x for x in (read(f) or "").strip().split(os.pathsep) if x and x not in self._test_cp]
             f.unlink()
@@ -15166,7 +15217,7 @@ rootProject {{
             cmd = [self.exe, "-B", "-ntp", self.format_goal] + (["-DspotlessFiles=" + patterns] if "spotless" in self.format_goal else [])
         else:
             cmd = [self.exe, "--no-daemon", self.format_goal]
-        code = run(cmd + self.extra, self.root, log, self.env)
+        code = run(cmd + self.extra, self.root, log, self.env, label=f"formatting ({self.format_goal})")
         text = read(log) or ""
         if code != 0 and re.search(r"No plugin found for prefix|Task '\w+' not found|could not find task|NoPluginFoundForPrefix", text, re.I):
             self.format_goal = None
@@ -15408,8 +15459,10 @@ def cmd_migrate(a) -> int:
     todo_all: list[str] = list(todo_pre)
     failed_stage = None
     rewrite_failed = False
-    for st in stages:
+    say("[plan] " + " | ".join(f"{st.key}: {st.title}" for st in stages))
+    for st_i, st in enumerate(stages):
         say(f"\n[stage {st.key}] {st.title}")
+        say(f"  {progress_bar(st_i, len(stages))} stage {st_i + 1} of {len(stages)}, {_minutes(time.time() - _RUN_T0)} since the start")
         t0 = time.time()
         changes = []
         wiring_before = wiring_snapshot(root)
@@ -15419,6 +15472,7 @@ def cmd_migrate(a) -> int:
         if st.key == OPENJPA_STAGE:
             stage_rev = git(root, "rev-parse", "HEAD").strip() if not a.no_git else None
             providers_before = jpa_provider_profiles(root)
+            step("OpenJPA -> Hibernate: code, mappings and configuration")
             changes, todo = migrate_openjpa(root, semantics=not a.no_openjpa_semantics,
                                             missing_refs=a.openjpa_missing_references, compat=a.openjpa_compat)
             todo += check_provider_profiles(root, providers_before)
@@ -15514,6 +15568,7 @@ def cmd_migrate(a) -> int:
                 pre_changes.append(c)
                 say(f"  fixer: {c}")
         if st.java_fix:
+            step(f"code fixes for Boot {st.boot_line or '3.5'}")
             changes, todo = run_fixers(root, a.java, st.boot_line or "3.5", base_rev,
                                        trailing_slash=st.key.startswith("2-") and not a.no_trailing_slash_compat,
                                        stage_rev=stage_rev, boot_version=stage_boot_version(root, builder, env),
@@ -16279,6 +16334,9 @@ def build_parser() -> argparse.ArgumentParser:
                               f"smoke test: at most {SMOKE_IDLE_TIMEOUT // 60}; 0 = never)")
         sp_.add_argument("--build-timeout", type=float, metavar="MINUTES",
                          help="stop any single build that runs longer than this (default: no limit)")
+        sp_.add_argument("--live", action="store_true",
+                         help="show the output of the running build (Maven, OpenRewrite, tests) on the console as it "
+                              "comes, indented with '| ' (it is always written to the logs folder of the report)")
     # catchup takes migrate's options (it runs migrate's stages in place) - except the ones that make no sense there
     for act in m._actions:
         if act.dest not in ("help", "path", "dry_run", "no_git", "openjpa_only", "skip_baseline", "openjpa", "no_openjpa", "json"):
@@ -16320,8 +16378,10 @@ def main(argv=None) -> int:
 
 def _main(argv=None) -> int:
     a = build_parser().parse_args(argv)
-    global OFFLINE, IDLE_TIMEOUT, BUILD_TIMEOUT
+    global OFFLINE, IDLE_TIMEOUT, BUILD_TIMEOUT, LIVE_OUTPUT, _RUN_T0
     OFFLINE = getattr(a, "offline", False)
+    LIVE_OUTPUT = bool(getattr(a, "live", False))
+    _RUN_T0 = time.time()
     if getattr(a, "idle_timeout", None) is not None:
         IDLE_TIMEOUT = max(0, int(a.idle_timeout * 60))
     if getattr(a, "build_timeout", None) is not None:

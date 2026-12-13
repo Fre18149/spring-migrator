@@ -39,7 +39,7 @@ import spring_migrate as sm  # noqa: E402
 COMMANDS = ("migrate", "scan", "deps", "update", "catchup")
 TERMINAL = ("succeeded", "failed", "stopped", "cancelled", "error")
 # options the dashboard sets itself or that need a terminal
-HIDDEN_OPTIONS = {"help", "path", "report_dir", "interactive", "out"}
+HIDDEN_OPTIONS = {"help", "path", "report_dir", "interactive", "out", "live"}   # live: the dashboard has its own view
 # catchup: the dashboard shows its own assessment table and passes the chosen steps
 CATCHUP_INTERNAL = {"steps", "yes", "plan", "no_preview", "json"}
 
@@ -114,6 +114,9 @@ class StageTracker:
         self.steps: list[dict] = []
         self.current: dict | None = None
         self.summary = {}
+        self.plan: list[dict] = []             # [plan] line: the stages this run will go through
+        self.phase: dict | None = None         # "  > what - log: path": the step running now
+        self.build_log: str | None = None      # the log of the last build that was started
 
     def _step(self, key: str, title: str) -> dict:
         for s in self.steps:
@@ -126,14 +129,39 @@ class StageTracker:
         self.current = s
         return s
 
-    @staticmethod
-    def _finish(s: dict, status: str):
+    def _finish(self, s: dict, status: str):
         if s["status"] in ("running", "retrying"):
             s["status"] = status
             s["ended"] = time.time()
+            if self.phase and self.phase.get("step") == s["key"]:
+                self.phase = None
+
+    def progress(self) -> dict:
+        """Share of the planned stages done (a running stage counts half), and where the run is."""
+        keys = [p["key"] for p in self.plan]
+        done = sum(1 for s in self.steps if s["key"] in keys and s["status"] == "ok")
+        running = any(s["key"] in keys and s["status"] in ("running", "retrying") for s in self.steps)
+        idx = next((i for i, k in enumerate(keys) for s in self.steps
+                    if s["key"] == k and s["status"] in ("running", "retrying")), None)
+        return {"total": len(keys), "done": done, "index": idx,
+                "percent": round(100 * (done + (0.5 if running else 0)) / len(keys)) if keys else None}
 
     def feed(self, line: str):
         line = line.rstrip("\n")
+        if line.startswith("[plan] "):
+            self.plan = []
+            for part in line[7:].split(" | "):
+                key, _, title = part.partition(": ")
+                if key.strip():
+                    self.plan.append({"key": key.strip(), "title": title.strip()})
+            return
+        ph = re.match(r"\s+> (.+?)(?: - log: (.+))?$", line)
+        if ph:
+            self.phase = {"what": ph.group(1), "started": time.time(), "step": self.current["key"] if self.current else None}
+            if ph.group(2):
+                self.build_log = ph.group(2).strip()
+                self.phase["log"] = self.build_log
+            return
         if line.startswith("error: "):
             self.summary["error"] = line[7:]
             if self.current:
@@ -185,6 +213,7 @@ class StageTracker:
             self.current["changes"] += 1
 
     def close(self, status: str):
+        self.phase = None
         for s in self.steps:
             self._finish(s, "failed" if status in ("failed", "error") and s is self.current else
                          ("cancelled" if status == "cancelled" else "ok"))
@@ -225,8 +254,21 @@ class Job:
 
     def summary(self) -> dict:
         cur = next((s for s in reversed(self.tracker.steps) if s["status"] in ("running", "retrying")), None)
-        return {**self.d, "steps": self.tracker.steps, "current": cur["title"] if cur else None,
-                "lineCount": len(self.lines), **{k: v for k, v in self.tracker.summary.items() if k != "report"}}
+        t = self.tracker
+        return {**self.d, "steps": t.steps, "current": cur["title"] if cur else None, "plan": t.plan,
+                "phase": t.phase, "progress": t.progress(), "hasBuildLog": bool(t.build_log),
+                "lineCount": len(self.lines), **{k: v for k, v in t.summary.items() if k != "report"}}
+
+    def build_log(self) -> Path | None:
+        """The log of the build that runs (or ran last) - only one inside this job's folder."""
+        if not self.tracker.build_log:
+            return None
+        p = Path(self.tracker.build_log)
+        try:
+            p.resolve().relative_to(self.dir.resolve())
+        except (ValueError, OSError):
+            return None
+        return p
 
     def append(self, line: str):
         with self.cond:
@@ -535,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({**job.summary(), "lines": job.lines[-int(q.get("tail", 4000)):]})
             if parts[3] == "events":
                 return self._events(job, int(q.get("from", 0)))
+            if parts[3] == "buildlog":
+                return self._build_log(job, q)
             if parts[3] in ("report", "plan", "scan"):
                 f = {"report": job.dir / "report" / "MIGRATION_REPORT.md", "plan": job.dir / ("report" if job.d["command"] == "migrate" else "") / sm.DEP_PLAN_FILE,
                      "scan": job.dir / "scan.md"}[parts[3]]
@@ -569,6 +613,25 @@ class Handler(BaseHTTPRequestHandler):
                            "dirty": bool(sm.git(root, "status", "--porcelain").strip()),
                            "steps": [s.__dict__ for s in steps]})
 
+    def _build_log(self, job: Job, q: dict):
+        """New output of the running build's log from byte `offset` (-1: its last 64 KB), at most 512 KB per call."""
+        p = job.build_log()
+        if p is None or not p.is_file():
+            return self._json({"path": None, "offset": 0, "text": "", "phase": job.tracker.phase})
+        size = p.stat().st_size
+        try:
+            off = int(q.get("offset", -1))
+        except ValueError:
+            off = -1
+        if off < 0 or off > size or q.get("path") not in (None, str(p)):
+            off = max(0, size - 65536)                        # a new log, or the start: its tail
+        with p.open("rb") as fh:
+            fh.seek(off)
+            data = fh.read(512 << 10)
+        text = data.decode("utf-8", "replace")
+        return self._json({"path": str(p), "offset": off + len(data), "size": size, "start": off, "text": text,
+                           "phase": job.tracker.phase})
+
     def _events(self, job: Job, start: int):
         """Server-sent events: one 'line' event per output line, 'status' when steps/status change."""
         self.send_response(200)
@@ -588,7 +651,8 @@ class Handler(BaseHTTPRequestHandler):
                 chunks = []
                 if new:
                     chunks.append("event: lines\ndata: " + json.dumps(new) + "\n\n")
-                sig = json.dumps([summ["status"], [(s["key"], s["status"], s["changes"]) for s in summ["steps"]]])
+                sig = json.dumps([summ["status"], [(s["key"], s["status"], s["changes"]) for s in summ["steps"]],
+                                  summ["phase"], len(summ["plan"])], default=str)
                 if sig != last_sig:
                     chunks.append("event: status\ndata: " + json.dumps(summ, default=str) + "\n\n")
                     last_sig = sig
@@ -707,156 +771,218 @@ INDEX_HTML = r"""<!doctype html>
 <title>spring-migrate</title>
 <style>
 :root {
-  --bg: #f6f7f9; --panel: #ffffff; --panel-2: #f1f3f6; --border: #e2e5ea; --text: #1b1f24; --muted: #5f6b7a;
-  --accent: #2f6f4f; --accent-ink: #ffffff; --accent-soft: #e3f1e9;
-  --ok: #2f7d4f; --ok-soft: #e2f3e9; --run: #2b62c4; --run-soft: #e4edfc; --warn: #a4660a; --warn-soft: #fbf0dc;
-  --bad: #b8322a; --bad-soft: #fbe5e3; --idle: #6b7280; --idle-soft: #eceef1;
-  --log-bg: #0f1419; --log-text: #d7dde4; --log-muted: #7d8794; --log-step: #8fc1ff; --log-change: #9ad6a8; --log-err: #ff8e85; --log-warn: #f3c776;
-  --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
-  --radius: 10px; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --bg: #f4f6f8; --bg-grad: radial-gradient(1200px 600px at 10% -10%, #e3f4ea 0, transparent 60%), radial-gradient(900px 500px at 100% 0, #e6eefc 0, transparent 55%);
+  --panel: rgba(255,255,255,.86); --panel-solid: #ffffff; --panel-2: #f1f4f7; --border: #e3e7ec; --border-strong: #d3d9e0;
+  --text: #121820; --muted: #5d6877; --accent: #1f8a5b; --accent-2: #19a7a0; --accent-ink: #ffffff; --accent-soft: #e2f4ea;
+  --ok: #1f8a5b; --ok-soft: #dff3e8; --run: #2f6fe4; --run-soft: #e3ecfd; --warn: #b26a00; --warn-soft: #fcf0d9;
+  --bad: #c93a30; --bad-soft: #fbe4e1; --idle: #6b7482; --idle-soft: #eaedf1;
+  --log-bg: #0c1117; --log-head: #131a22; --log-text: #d6dde6; --log-muted: #7b8796; --log-step: #8cc0ff; --log-change: #8fdcaa; --log-err: #ff8f86; --log-warn: #f5c873;
+  --shadow: 0 1px 2px rgba(16,24,40,.04), 0 8px 24px -12px rgba(16,24,40,.18);
+  --shadow-lg: 0 24px 64px -24px rgba(16,24,40,.35);
+  --radius: 16px; --radius-s: 10px;
+  --font: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0e1116; --panel: #161b22; --panel-2: #1c222b; --border: #2a313c; --text: #e6e9ee; --muted: #98a2b0;
-    --accent: #5fb588; --accent-ink: #0b1510; --accent-soft: #1b2e24;
-    --ok: #63c48a; --ok-soft: #173023; --run: #7aa7f5; --run-soft: #182a45; --warn: #e5b45a; --warn-soft: #34290f;
-    --bad: #f0857c; --bad-soft: #3a1a18; --idle: #9aa3af; --idle-soft: #232a33;
-    --log-bg: #0a0d11; --shadow: none; color-scheme: dark;
+    --bg: #0b0f14; --bg-grad: radial-gradient(1100px 600px at 5% -10%, rgba(31,138,91,.18) 0, transparent 60%), radial-gradient(900px 500px at 100% 0, rgba(47,111,228,.14) 0, transparent 55%);
+    --panel: rgba(20,26,34,.82); --panel-solid: #141a22; --panel-2: #1b222c; --border: #26303c; --border-strong: #334050;
+    --text: #e7ebf0; --muted: #96a1b0; --accent: #3cc486; --accent-2: #2fc7bf; --accent-ink: #06140d; --accent-soft: rgba(60,196,134,.14);
+    --ok: #4fd194; --ok-soft: rgba(79,209,148,.14); --run: #7eaaff; --run-soft: rgba(126,170,255,.14); --warn: #f0bb5a; --warn-soft: rgba(240,187,90,.14);
+    --bad: #ff8a80; --bad-soft: rgba(255,138,128,.14); --idle: #9aa4b1; --idle-soft: rgba(154,164,177,.12);
+    --log-bg: #080b0f; --log-head: #0f141a; --shadow: 0 1px 0 rgba(255,255,255,.03) inset, 0 8px 24px -12px rgba(0,0,0,.6); --shadow-lg: 0 24px 64px -24px rgba(0,0,0,.8);
+    color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #0e1116; --panel: #161b22; --panel-2: #1c222b; --border: #2a313c; --text: #e6e9ee; --muted: #98a2b0;
-  --accent: #5fb588; --accent-ink: #0b1510; --accent-soft: #1b2e24;
-  --ok: #63c48a; --ok-soft: #173023; --run: #7aa7f5; --run-soft: #182a45; --warn: #e5b45a; --warn-soft: #34290f;
-  --bad: #f0857c; --bad-soft: #3a1a18; --idle: #9aa3af; --idle-soft: #232a33;
-  --log-bg: #0a0d11; --shadow: none; color-scheme: dark;
+  --bg: #0b0f14; --bg-grad: radial-gradient(1100px 600px at 5% -10%, rgba(31,138,91,.18) 0, transparent 60%), radial-gradient(900px 500px at 100% 0, rgba(47,111,228,.14) 0, transparent 55%);
+  --panel: rgba(20,26,34,.82); --panel-solid: #141a22; --panel-2: #1b222c; --border: #26303c; --border-strong: #334050;
+  --text: #e7ebf0; --muted: #96a1b0; --accent: #3cc486; --accent-2: #2fc7bf; --accent-ink: #06140d; --accent-soft: rgba(60,196,134,.14);
+  --ok: #4fd194; --ok-soft: rgba(79,209,148,.14); --run: #7eaaff; --run-soft: rgba(126,170,255,.14); --warn: #f0bb5a; --warn-soft: rgba(240,187,90,.14);
+  --bad: #ff8a80; --bad-soft: rgba(255,138,128,.14); --idle: #9aa4b1; --idle-soft: rgba(154,164,177,.12);
+  --log-bg: #080b0f; --log-head: #0f141a; --shadow: 0 1px 0 rgba(255,255,255,.03) inset, 0 8px 24px -12px rgba(0,0,0,.6); --shadow-lg: 0 24px 64px -24px rgba(0,0,0,.8);
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); -webkit-font-smoothing: antialiased; }
+body { background-image: var(--bg-grad); background-attachment: fixed; min-height: 100vh; }
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); }
-.app { max-width: 1440px; margin: 0 auto; padding: 16px; }
-header.top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
-.brand { display: flex; align-items: center; gap: 10px; margin-right: auto; }
-.brand .mark { width: 30px; height: 30px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; color: var(--accent-ink); font-weight: 700; }
-.brand h1 { font-size: 17px; margin: 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.app { max-width: 1480px; margin: 0 auto; padding: 0 20px 24px; }
+header.top { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 0; margin-bottom: 8px;
+  backdrop-filter: saturate(1.4) blur(12px); -webkit-backdrop-filter: saturate(1.4) blur(12px); }
+.brand { display: flex; align-items: center; gap: 12px; margin-right: auto; }
+.brand .mark { width: 36px; height: 36px; border-radius: 11px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); display: grid; place-items: center;
+  color: #fff; font-weight: 800; letter-spacing: -.02em; box-shadow: 0 6px 16px -6px var(--accent); }
+.brand h1 { font-size: 17px; margin: 0; letter-spacing: -.01em; }
 .brand .ver { color: var(--muted); font-size: 12px; }
-.btn { border: 1px solid var(--border); background: var(--panel); border-radius: 8px; padding: 7px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-.btn:hover { background: var(--panel-2); }
-.btn:disabled { opacity: .5; cursor: default; }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
-.btn.primary:hover { filter: brightness(1.05); }
+.btn { border: 1px solid var(--border); background: var(--panel-solid); border-radius: 10px; padding: 7px 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  transition: background .15s, border-color .15s, transform .05s, box-shadow .15s; }
+.btn:hover { background: var(--panel-2); border-color: var(--border-strong); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); border-color: transparent; color: #fff; font-weight: 600; box-shadow: 0 6px 18px -8px var(--accent); }
+.btn.primary:hover { filter: brightness(1.06); }
 .btn.danger { color: var(--bad); }
-.btn.small { padding: 4px 9px; font-size: 13px; }
+.btn.small { padding: 5px 10px; font-size: 13px; border-radius: 9px; }
 .control { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
-.control select { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; }
-.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-.stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; box-shadow: var(--shadow); }
-.stat .n { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.control select { background: var(--panel-solid); border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; }
+.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); position: relative; overflow: hidden; }
+.stat::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--c, var(--idle)); }
+.stat:nth-child(1) { --c: var(--run); } .stat:nth-child(2) { --c: var(--idle); } .stat:nth-child(3) { --c: var(--ok); } .stat:nth-child(4) { --c: var(--warn); } .stat:nth-child(5) { --c: var(--bad); }
+.stat .n { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .stat .l { color: var(--muted); font-size: 12px; }
-.grid { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 16px; align-items: start; }
-.panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
-.panel > .hd { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
-.panel > .hd h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; margin-right: auto; }
-.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-.seg button { border: 0; background: transparent; padding: 4px 10px; cursor: pointer; font-size: 12px; color: var(--muted); }
-.seg button.on { background: var(--panel-2); color: var(--text); font-weight: 600; }
-.jobs { list-style: none; margin: 0; padding: 6px; max-height: calc(100vh - 230px); overflow: auto; }
-.job { padding: 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
+.grid { display: grid; grid-template-columns: 370px minmax(0, 1fr); gap: 16px; align-items: start; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.panel > .hd { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+.panel > .hd h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0; margin-right: auto; font-weight: 700; }
+.seg { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 2px; gap: 2px; }
+.seg button { border: 0; background: transparent; padding: 4px 10px; cursor: pointer; font-size: 12px; color: var(--muted); border-radius: 8px; }
+.seg button.on { background: var(--panel-solid); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.jobs { list-style: none; margin: 0; padding: 8px; max-height: calc(100vh - 250px); overflow: auto; display: grid; gap: 6px; }
+.job { padding: 11px 12px; border-radius: 12px; cursor: pointer; border: 1px solid transparent; transition: background .15s, border-color .15s, transform .15s; }
 .job:hover { background: var(--panel-2); }
-.job.sel { border-color: var(--accent); background: var(--accent-soft); }
+.job.sel { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); }
 .job .r1 { display: flex; align-items: center; gap: 8px; }
-.job .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: auto; }
+.job .name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: auto; }
 .job .r2 { color: var(--muted); font-size: 12px; margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; }
-.bar { height: 4px; background: var(--idle-soft); border-radius: 4px; margin-top: 8px; overflow: hidden; }
-.bar > i { display: block; height: 100%; background: var(--run); transition: width .4s; }
-.pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.job .r2 span + span::before { content: "·"; margin-right: 8px; opacity: .6; }
+.bar { height: 6px; background: var(--idle-soft); border-radius: 99px; margin-top: 9px; overflow: hidden; }
+.bar > i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--run), var(--accent-2)); transition: width .5s ease; position: relative; }
+.bar.live > i { background-image: linear-gradient(90deg, var(--run), var(--accent-2)), repeating-linear-gradient(45deg, rgba(255,255,255,.25) 0 8px, transparent 8px 16px);
+  background-blend-mode: overlay; background-size: 100% 100%, 32px 32px; animation: stripes 1s linear infinite; }
+@keyframes stripes { to { background-position: 0 0, 32px 0; } }
+.pill { font-size: 11.5px; font-weight: 650; padding: 3px 9px 3px 8px; border-radius: 999px; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.s-preparing::before, .s-running::before, .s-cancelling::before { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; box-shadow: 0 0 0 0 currentColor; } 50% { opacity: .55; box-shadow: 0 0 0 4px transparent; } }
 .s-queued, .s-cancelled { background: var(--idle-soft); color: var(--idle); }
 .s-preparing, .s-running, .s-cancelling { background: var(--run-soft); color: var(--run); }
 .s-succeeded { background: var(--ok-soft); color: var(--ok); }
 .s-stopped { background: var(--warn-soft); color: var(--warn); }
 .s-failed, .s-error { background: var(--bad-soft); color: var(--bad); }
-.empty { padding: 32px 18px; text-align: center; color: var(--muted); }
-.detail .hd2 { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+.empty { padding: 40px 20px; text-align: center; color: var(--muted); }
+.empty .big { font-size: 34px; margin-bottom: 6px; opacity: .6; }
+.detail .hd2 { padding: 16px 18px 12px; display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
 .detail .hd2 .t { margin-right: auto; min-width: 0; }
-.detail .hd2 h2 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
-.detail .path { color: var(--muted); font-family: var(--mono); font-size: 12px; word-break: break-all; }
-.detail .meta { color: var(--muted); font-size: 12px; margin-top: 4px; display: flex; gap: 12px; flex-wrap: wrap; }
+.detail .hd2 h2 { margin: 0; font-size: 20px; letter-spacing: -.015em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.detail .path { color: var(--muted); font-family: var(--mono); font-size: 12px; word-break: break-all; margin-top: 2px; }
+.detail .meta { color: var(--muted); font-size: 12px; margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; }
+.detail .meta span { background: var(--panel-2); border: 1px solid var(--border); padding: 1px 8px; border-radius: 99px; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.body2 { display: grid; grid-template-columns: 320px minmax(0, 1fr); }
-.steps { list-style: none; margin: 0; padding: 12px 14px; border-right: 1px solid var(--border); }
-.step { display: grid; grid-template-columns: 22px 1fr; gap: 8px; padding: 6px 0; position: relative; }
-.step:not(:last-child)::after { content: ""; position: absolute; left: 10px; top: 28px; bottom: -6px; width: 2px; background: var(--border); }
-.dot { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; z-index: 1; }
-.d-ok { background: var(--ok-soft); color: var(--ok); }
-.d-running, .d-retrying { background: var(--run-soft); color: var(--run); }
-.d-failed { background: var(--bad-soft); color: var(--bad); }
-.d-cancelled, .d-pending { background: var(--idle-soft); color: var(--idle); }
-.d-running::before { content: ""; width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+.hero { margin: 0 18px 14px; padding: 14px 16px; border-radius: 14px; border: 1px solid var(--border); background: linear-gradient(180deg, var(--panel-2), transparent); }
+.hero .row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.hero .pct { font-size: 28px; font-weight: 750; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.hero .what { color: var(--muted); font-size: 13px; margin-right: auto; }
+.hero .what b { color: var(--text); font-weight: 650; }
+.hero .el { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.segbar { display: flex; gap: 4px; margin-top: 10px; }
+.segbar > div { flex: 1; height: 8px; border-radius: 99px; background: var(--idle-soft); position: relative; overflow: hidden; }
+.segbar > .ok { background: var(--ok); }
+.segbar > .failed { background: var(--bad); }
+.segbar > .running, .segbar > .retrying { background: color-mix(in srgb, var(--run) 32%, var(--idle-soft)); }
+.segbar > .running::after, .segbar > .retrying::after { content: ""; position: absolute; inset: 0; width: 40%; border-radius: 99px; background: linear-gradient(90deg, transparent, var(--run), transparent); animation: sweep 1.6s ease-in-out infinite; }
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+.seglabels { display: flex; gap: 4px; margin-top: 6px; }
+.seglabels > div { flex: 1; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.now { margin-top: 10px; display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.now .spin { width: 14px; height: 14px; border: 2px solid var(--run); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+.now code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 6px; border-radius: 6px; }
+.body2 { display: grid; grid-template-columns: 330px minmax(0, 1fr); border-top: 1px solid var(--border); }
+.steps { list-style: none; margin: 0; padding: 14px 16px; border-right: 1px solid var(--border); }
+.step { display: grid; grid-template-columns: 24px 1fr; gap: 10px; padding: 7px 0; position: relative; }
+.step:not(:last-child)::after { content: ""; position: absolute; left: 11px; top: 31px; bottom: -7px; width: 2px; background: var(--border); border-radius: 2px; }
+.step.done:not(:last-child)::after { background: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.dot { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; z-index: 1; }
+.d-ok { background: var(--ok); color: #fff; }
+.d-running, .d-retrying { background: var(--run-soft); color: var(--run); box-shadow: 0 0 0 4px color-mix(in srgb, var(--run) 15%, transparent); }
+.d-failed { background: var(--bad); color: #fff; }
+.d-cancelled { background: var(--idle-soft); color: var(--idle); }
+.d-pending { background: var(--panel-solid); border: 2px dashed var(--border-strong); }
+.d-running::before { content: ""; width: 11px; height: 11px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .d-running::before { animation: none; } .bar > i { transition: none; } }
-.step .st { font-weight: 600; font-size: 13px; }
+.step .st { font-weight: 650; font-size: 13px; }
+.step.pending .st { color: var(--muted); font-weight: 500; }
 .step .sm { color: var(--muted); font-size: 12px; }
+.step .ph { font-size: 12px; color: var(--run); margin-top: 2px; }
 .step details { font-size: 12px; color: var(--muted); }
 .step details summary { cursor: pointer; }
-.tabs { display: flex; gap: 2px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-.tabs button { border: 0; background: none; padding: 8px 12px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
-.tabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.tabs { display: flex; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.tabs button { border: 0; background: none; padding: 6px 12px; cursor: pointer; color: var(--muted); border-radius: 9px; font-weight: 550; }
+.tabs button:hover { background: var(--panel-2); color: var(--text); }
+.tabs button.on { color: var(--text); background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--border); }
+.tabs button .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--bad); margin-left: 6px; vertical-align: middle; animation: pulse 1.4s infinite; }
 .tabpane { padding: 12px; min-width: 0; }
-.logtools { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
-.logtools input[type=search] { flex: 1; min-width: 140px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
-.log { background: var(--log-bg); color: var(--log-text); font: 12px/1.5 var(--mono); border-radius: 8px; padding: 10px 12px; height: calc(100vh - 390px); min-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.logtools { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.logtools input[type=search] { flex: 1; min-width: 140px; background: var(--panel-solid); border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; }
+.term { border-radius: 12px; overflow: hidden; border: 1px solid #1d2630; box-shadow: var(--shadow); }
+.term .th { background: var(--log-head); color: var(--log-muted); font: 12px var(--mono); padding: 7px 12px; display: flex; gap: 10px; align-items: center; border-bottom: 1px solid #1d2630; }
+.term .th .dots { display: inline-flex; gap: 5px; } .term .th .dots i { width: 9px; height: 9px; border-radius: 50%; background: #3a4552; display: block; }
+.term .th .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: auto; min-width: 0; }
+.term .th > span:last-child { white-space: nowrap; flex: none; }
+.log { background: var(--log-bg); color: var(--log-text); font: 12px/1.55 var(--mono); padding: 10px 14px; height: calc(100vh - 470px); min-height: 340px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .log .l-step { color: var(--log-step); font-weight: 700; }
 .log .l-change { color: var(--log-change); }
 .log .l-err { color: var(--log-err); }
 .log .l-warn { color: var(--log-warn); }
 .log .l-muted { color: var(--log-muted); }
+.log .l-now { color: #c7a8ff; }
 .md { max-width: 980px; overflow-x: auto; }
 .md h1 { font-size: 20px; } .md h2 { font-size: 16px; margin-top: 22px; } .md h3 { font-size: 14px; }
 .md table { border-collapse: collapse; font-size: 13px; margin: 8px 0; }
-.md th, .md td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+.md th, .md td { border: 1px solid var(--border); padding: 5px 9px; text-align: left; vertical-align: top; }
 .md th { background: var(--panel-2); }
-.md code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 4px; border-radius: 4px; }
-.md blockquote { margin: 8px 0; padding: 4px 12px; border-left: 3px solid var(--warn); background: var(--warn-soft); }
-pre.cmd { background: var(--panel-2); border: 1px solid var(--border); padding: 10px; border-radius: 8px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
-dialog { border: 1px solid var(--border); border-radius: 12px; padding: 0; background: var(--panel); color: var(--text); width: min(920px, calc(100vw - 24px)); max-height: calc(100vh - 32px); }
-dialog::backdrop { background: rgba(10, 14, 20, .45); }
+.md code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 5px; border-radius: 5px; }
+.md blockquote { margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--warn); background: var(--warn-soft); border-radius: 0 8px 8px 0; }
+pre.cmd { background: var(--panel-2); border: 1px solid var(--border); padding: 12px; border-radius: 10px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
+dialog { border: 1px solid var(--border); border-radius: 18px; padding: 0; background: var(--panel-solid); color: var(--text); width: min(940px, calc(100vw - 24px)); max-height: calc(100vh - 32px); box-shadow: var(--shadow-lg); }
+dialog[open] { animation: pop .18s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+dialog::backdrop { background: rgba(8, 12, 18, .5); backdrop-filter: blur(3px); }
 dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 34px); }
-dialog .dh { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; }
-dialog .dh h2 { margin: 0; font-size: 16px; margin-right: auto; }
-dialog .db { padding: 14px 18px; overflow: auto; }
-dialog .df { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
-fieldset { border: 1px solid var(--border); border-radius: 10px; margin: 0 0 12px; padding: 10px 12px; }
-legend { font-weight: 600; font-size: 13px; padding: 0 4px; }
-textarea, .field input[type=text], .field input[type=number], .field select { width: 100%; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; }
+dialog .dh { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; }
+dialog .dh h2 { margin: 0; font-size: 17px; margin-right: auto; }
+dialog .db { padding: 16px 20px; overflow: auto; }
+dialog .df { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+fieldset { border: 1px solid var(--border); border-radius: 12px; margin: 0 0 14px; padding: 12px 14px; }
+legend { font-weight: 650; font-size: 13px; padding: 0 6px; }
+textarea, .field input[type=text], .field input[type=number], .field select { width: 100%; background: var(--panel-solid); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; transition: border-color .15s, box-shadow .15s; }
+textarea:focus, .field input:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
 textarea { font-family: var(--mono); font-size: 12px; min-height: 84px; resize: vertical; }
-.fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 14px; }
-.field label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 3px; }
-.field .h { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px 16px; }
+.field label { display: block; font-size: 12px; font-weight: 650; margin-bottom: 4px; }
+.field .h { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
 .check { display: flex; gap: 8px; align-items: flex-start; }
-.check input { margin-top: 3px; }
-.check label { font-weight: 600; font-size: 12.5px; }
+.check input { margin-top: 3px; accent-color: var(--accent); }
+.check label { font-weight: 650; font-size: 12.5px; }
 .radio-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.radio-row label { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+.radio-row label { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; cursor: pointer; display: flex; gap: 6px; align-items: center; transition: border-color .15s, background .15s; }
+.radio-row label:hover { border-color: var(--border-strong); }
 .radio-row label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
-.browser { border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
-.browser .bh { display: flex; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.radio-row input { accent-color: var(--accent); }
+.browser { border: 1px solid var(--border); border-radius: 10px; margin-top: 8px; overflow: hidden; }
+.browser .bh { display: flex; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
 .browser .bh code { font-family: var(--mono); font-size: 12px; margin-right: auto; word-break: break-all; }
 .browser ul { list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow: auto; }
-.browser li { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+.browser li { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 8px; }
 .browser li:hover { background: var(--panel-2); }
 .browser li .nm { cursor: pointer; margin-right: auto; }
-.tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .cu-done { background: var(--ok-soft); color: var(--ok); white-space: nowrap; }
 .cu-partial { background: var(--warn-soft); color: var(--warn); white-space: nowrap; }
 .cu-missing { background: var(--bad-soft); color: var(--bad); white-space: nowrap; }
 .cu-na { background: var(--idle-soft); color: var(--idle); white-space: nowrap; }
 .note { color: var(--muted); font-size: 12px; }
-.toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--bg); padding: 10px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 420px; }
-.toast.on { opacity: 1; }
-@media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } .jobs { max-height: 320px; } }
-@media (max-width: 760px) { .body2 { grid-template-columns: 1fr; } .steps { border-right: 0; border-bottom: 1px solid var(--border); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.toast { position: fixed; bottom: 18px; right: 18px; background: var(--text); color: var(--bg); padding: 11px 16px; border-radius: 12px; font-size: 13px; opacity: 0; transform: translateY(6px);
+  transition: opacity .2s, transform .2s; pointer-events: none; max-width: 420px; box-shadow: var(--shadow-lg); }
+.toast.on { opacity: 1; transform: none; }
+::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 35%, transparent); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } .jobs { max-height: 340px; } }
+@media (max-width: 760px) { .app { padding: 0 12px 16px; } .body2 { grid-template-columns: 1fr; } .steps { border-right: 0; border-bottom: 1px solid var(--border); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .log { height: 60vh; } }
 </style>
 </head>
 <body>
@@ -973,6 +1099,7 @@ $("#themeBtn").onclick = () => {
 // ---------------- jobs list
 function progress(j) {
   if (j.status === "succeeded") return 100;
+  if (j.progress && j.progress.percent != null) return Math.max(3, Math.min(99, j.progress.percent));
   if (!j.steps || !j.steps.length) return ACTIVE.includes(j.status) ? 3 : 0;
   const target = (j.options && j.options.target) || "4.1";
   const total = j.command === "migrate" ? 4 + ({"3.5": 1, "4.0": 2, "4.1": 3}[target] || 3) : 2;
@@ -996,9 +1123,9 @@ function renderJobs() {
     <li class="job ${j.id === SEL ? "sel" : ""}" data-id="${esc(j.id)}" tabindex="0">
       <div class="r1"><span class="name" title="${esc(j.project)}">${esc(j.name)}</span><span class="pill s-${esc(j.status)}">${esc(STATUS_LABEL[j.status] || j.status)}</span></div>
       <div class="r2"><span>${esc(j.command)}${j.command === "migrate" ? " → " + esc((j.options && j.options.target) || "4.1") : ""}</span>
-        <span>${esc(j.current || (j.stopped_at ? "stopped at " + j.stopped_at : ""))}</span>
+        <span>${esc((j.phase && ACTIVE.includes(j.status) ? j.phase.what : "") || j.current || (j.stopped_at ? "stopped at " + j.stopped_at : ""))}</span>
         <span>${j.started ? fmtDur((j.ended || Date.now() / 1000) - j.started) : ago(j.created)}</span></div>
-      ${ACTIVE.includes(j.status) || j.status === "succeeded" ? `<div class="bar"><i style="width:${progress(j)}%; ${j.status === "succeeded" ? "background:var(--ok)" : ""}"></i></div>` : ""}
+      ${ACTIVE.includes(j.status) || j.status === "succeeded" ? `<div class="bar ${ACTIVE.includes(j.status) ? "live" : ""}"><i style="width:${progress(j)}%; ${j.status === "succeeded" ? "background:var(--ok)" : ""}"></i></div>` : ""}
     </li>`).join("");
   ul.querySelectorAll(".job").forEach(li => {
     li.onclick = () => select(li.dataset.id);
@@ -1012,7 +1139,7 @@ async function refreshJobs() {
 $("#filter").onclick = e => { const b = e.target.closest("button"); if (!b) return; FILTER = b.dataset.f; $("#filter").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b)); renderJobs(); };
 
 // ---------------- detail
-function renderDetailEmpty() { $("#detail").innerHTML = `<div class="empty"><p><strong>No job selected.</strong></p></div>`; }
+function renderDetailEmpty() { $("#detail").innerHTML = `<div class="empty"><div class="big">⇢</div><p><strong>No job selected.</strong></p><p>Pick a job on the left, or start one with <em>+ New migration</em>.</p></div>`; }
 function select(id) {
   SEL = id; store.set("sel", id); renderJobs();
   const j = JOBS.find(x => x.id === id); if (!j) return;
@@ -1025,11 +1152,13 @@ function select(id) {
         <button class="btn small" id="aUpdate" type="button" title="Apply the fixes of the current spring-migrate version to this branch (no full re-run)">Apply tool updates</button>
         <button class="btn small" id="aDelete" type="button">Delete</button>
       </div></div>
+    <div class="hero" id="hero" hidden></div>
     <div class="body2">
       <ol class="steps" id="steps" aria-label="Steps"></ol>
       <div style="min-width:0">
         <div class="tabs" role="tablist">
-          <button data-t="log">Live log</button><button data-t="report">Report</button><button data-t="plan">Dependency plan</button>
+          <button data-t="log">Live log</button><button data-t="build">Build output<span class="live-dot" id="buildDot" hidden></span></button>
+          <button data-t="report">Report</button><button data-t="plan">Dependency plan</button>
           <button data-t="scan">Scan</button><button data-t="cmd">Command</button>
         </div>
         <div class="tabpane" id="pane"></div>
@@ -1059,11 +1188,36 @@ function updateHeader(j) {
   $("#aRerun").disabled = ACTIVE.includes(j.status);
   $("#aUpdate").disabled = ACTIVE.includes(j.status) || j.command === "scan" || j.command === "deps";
   $("#aDelete").disabled = ACTIVE.includes(j.status);
+  renderHero(j);
   renderSteps(j);
+}
+function renderHero(j) {
+  const el = $("#hero"); if (!el) return;
+  const plan = j.plan || [], steps = j.steps || [];
+  const active = ACTIVE.includes(j.status);
+  if (!plan.length && !active) { el.hidden = true; return; }
+  el.hidden = false;
+  const byKey = Object.fromEntries(steps.map(s => [s.key, s]));
+  const pg = j.progress || {};
+  const pct = j.status === "succeeded" ? 100 : progress(j);
+  const cur = plan.length && pg.index != null ? plan[pg.index] : null;
+  const where = cur ? `Stage <b>${pg.index + 1} of ${plan.length}</b> · ${esc(cur.title || cur.key)}`
+    : plan.length ? `<b>${pg.done || 0} of ${plan.length}</b> stages done` : (j.current ? esc(j.current) : "Preparing…");
+  const segs = plan.map(p => `<div class="${esc((byKey[p.key] || {}).status || "pending")}" title="${esc(p.key + ": " + p.title)}"></div>`).join("");
+  const labels = plan.map(p => `<div title="${esc(p.title)}">${esc(p.key)}</div>`).join("");
+  const ph = active && j.phase ? `<div class="now"><span class="spin" aria-hidden="true"></span><span>Now: <b>${esc(j.phase.what)}</b></span>
+      <span class="note">${j.phase.started ? "for " + fmtDur(Date.now() / 1000 - j.phase.started) : ""}</span>
+      ${j.phase.log ? `<button class="btn small" type="button" id="heroBuild">Watch build output</button>` : ""}</div>` : "";
+  el.innerHTML = `<div class="row"><span class="pct">${pct}%</span><span class="what">${where}</span>
+      <span class="el">${j.started ? fmtDur((j.ended || Date.now() / 1000) - j.started) + " elapsed" : ""}</span></div>
+    ${plan.length ? `<div class="segbar">${segs}</div><div class="seglabels">${labels}</div>` : `<div class="bar live"><i style="width:${pct}%"></i></div>`}${ph}`;
+  const hb = $("#heroBuild"); if (hb) hb.onclick = () => showTab("build");
+  const dot = $("#buildDot"); if (dot) dot.hidden = !(active && j.phase && j.phase.log);
 }
 function renderSteps(j) {
   const ol = $("#steps"); if (!ol) return;
   const steps = (j.steps || []).slice();
+  for (const p of (j.plan || [])) if (!steps.find(s => s.key === p.key)) steps.push({ key: p.key, title: p.title, status: j.status === "succeeded" ? "ok" : (ACTIVE.includes(j.status) ? "pending" : "cancelled"), notes: [], changes: 0, planned: true });
   if (!steps.length) {
     const msg = j.status === "queued" ? "Waiting for a free slot…" : ACTIVE.includes(j.status) ? "Starting…"
       : j.command === "scan" ? (j.status === "succeeded" ? "Scan finished - see the Scan tab." : "The scan did not finish - see the log.")
@@ -1072,9 +1226,10 @@ function renderSteps(j) {
   }
   const icon = { ok: "✓", failed: "✕", cancelled: "–", retrying: "↻", running: "", pending: "" };
   ol.innerHTML = steps.map(s => `
-    <li class="step"><div class="dot d-${esc(s.status)}" aria-label="${esc(s.status)}">${icon[s.status] ?? ""}</div>
+    <li class="step ${s.status === "ok" ? "done" : ""} ${s.status === "pending" ? "pending" : ""}"><div class="dot d-${esc(s.status)}" aria-label="${esc(s.status)}">${icon[s.status] ?? ""}</div>
       <div><div class="st">${esc(s.title || s.key)}</div>
-        <div class="sm">${esc(s.key)}${s.started ? " · " + fmtDur((s.ended || Date.now() / 1000) - s.started) : ""}${s.changes ? " · " + s.changes + " tool change" + (s.changes > 1 ? "s" : "") : ""}</div>
+        <div class="sm">${esc(s.key)}${s.planned && s.status === "pending" ? " · up next" : ""}${s.started ? " · " + fmtDur((s.ended || Date.now() / 1000) - s.started) : ""}${s.changes ? " · " + s.changes + " tool change" + (s.changes > 1 ? "s" : "") : ""}</div>
+        ${(s.status === "running" || s.status === "retrying") && j.phase && j.phase.step === s.key ? `<div class="ph">▸ ${esc(j.phase.what)}</div>` : ""}
         ${s.notes && s.notes.length ? `<details><summary>${s.notes.length} note${s.notes.length > 1 ? "s" : ""}</summary>${s.notes.map(n => `<div>${esc(n)}</div>`).join("")}</details>` : ""}
       </div></li>`).join("");
 }
@@ -1083,10 +1238,12 @@ function lineClass(l) {
   if (/^\s+(legacy|fixer|bump|deps|openjpa|props-migrator):/.test(l)) return "l-change";
   if (/\[ERROR\]|^error:|FAILED|Exception|cannot find symbol/.test(l)) return "l-err";
   if (/TODO|WARN|retrying/.test(l)) return "l-warn";
+  if (/^\s+> /.test(l)) return "l-now";
+  if (/^\[plan\]|^\s+\[[#.]+\] stage /.test(l)) return "l-muted";
   if (/^\[dashboard\]|^\[git\]|^\s*\(full log/.test(l)) return "l-muted";
   return "";
 }
-const LOG_FILTERS = { all: () => true, steps: l => /^\[|^\s+(legacy|fixer|bump|deps|openjpa|props-migrator):|TODO/.test(l), errors: l => /ERROR|FAILED|error:|Exception|TODO|cannot find symbol/.test(l) };
+const LOG_FILTERS = { all: () => true, steps: l => /^\[|^\s+> |^\s+(legacy|fixer|bump|deps|openjpa|props-migrator):|TODO/.test(l), errors: l => /ERROR|FAILED|error:|Exception|TODO|cannot find symbol/.test(l) };
 function showTab(t) {
   TAB = t; store.set("tab", t);
   $("#detail").querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === t));
@@ -1097,11 +1254,20 @@ function showTab(t) {
         <div class="seg" id="lf"><button data-f="all">Everything</button><button data-f="steps">Steps &amp; changes</button><button data-f="errors">Errors &amp; TODOs</button></div>
         <input type="search" id="lq" placeholder="Search the log">
         <label class="control"><input type="checkbox" id="auto" ${auto ? "checked" : ""}> follow</label></div>
-      <div class="log" id="log" tabindex="0" aria-label="Log output"></div>`;
+      <div class="term"><div class="th"><span class="dots"><i></i><i></i><i></i></span><span class="ttl">spring_migrate.py output</span><span id="logCount"></span></div>
+      <div class="log" id="log" tabindex="0" aria-label="Log output"></div></div>`;
     $("#lf").querySelectorAll("button").forEach(b => { b.classList.toggle("on", b.dataset.f === f); b.onclick = () => { store.set("logFilter", b.dataset.f); showTab("log"); }; });
     $("#lq").oninput = () => paintLog(true);
     $("#auto").onchange = e => store.set("autoscroll", e.target.checked);
     paintLog(true);
+  } else if (t === "build") {
+    const auto = store.get("autoscroll", true);
+    pane.innerHTML = `<div class="logtools"><span class="note" id="bInfo">Waiting for a build to start…</span><span style="margin-left:auto"></span>
+        <label class="control"><input type="checkbox" id="bAuto" ${auto ? "checked" : ""}> follow</label></div>
+      <div class="term"><div class="th"><span class="dots"><i></i><i></i><i></i></span><span class="ttl" id="bPathT">build output</span><span id="bState"></span></div>
+      <div class="log" id="blog" tabindex="0" aria-label="Build output"></div></div>`;
+    $("#bAuto").onchange = e => store.set("autoscroll", e.target.checked);
+    startBuildTail(SEL);
   } else if (t === "report" || t === "plan" || t === "scan") {
     pane.innerHTML = `<div class="note">Loading…</div>`;
     api(`/api/jobs/${SEL}/${t}`).then(txt => {
@@ -1113,11 +1279,42 @@ function showTab(t) {
       <p class="note">Options:</p><pre class="cmd">${esc(JSON.stringify(j.options, null, 2))}</pre>` : "";
   }
 }
+let BT = null;
+function startBuildTail(id) {
+  if (BT) clearTimeout(BT.timer);
+  const st = BT = { id, path: null, offset: -1, timer: null };
+  const tick = async () => {
+    if (BT !== st || TAB !== "build" || SEL !== id) return;
+    const j = JOBS.find(x => x.id === id);
+    try {
+      const r = await api(`/api/jobs/${id}/buildlog?offset=${st.offset}` + (st.path ? "&path=" + encodeURIComponent(st.path) : ""));
+      const el = $("#blog"); if (!el || BT !== st) return;
+      if (r.path && r.path !== st.path) {
+        el.textContent = r.start > 0 ? "… (earlier output in the log file)\n" : "";
+        st.path = r.path;
+        $("#bPathT").textContent = r.path;
+      }
+      if (r.text) {
+        el.appendChild(document.createTextNode(r.text));
+        if (el.textContent.length > 2000000) el.textContent = el.textContent.slice(-1500000);
+        if (store.get("autoscroll", true)) el.scrollTop = el.scrollHeight;
+      }
+      st.offset = r.path ? r.offset : -1;
+      const ph = r.phase;
+      $("#bInfo").innerHTML = ph && j && ACTIVE.includes(j.status) ? `Running: <b>${esc(ph.what)}</b>` : (r.path ? "Last build of this job" : "No build output yet - the tool's own steps print to the live log.");
+      $("#bState").textContent = j && ACTIVE.includes(j.status) ? "● live" : "";
+    } catch (e) { /* job deleted or server restarting */ }
+    const active = j && ACTIVE.includes(j.status);
+    st.timer = setTimeout(tick, active ? 1200 : 5000);
+  };
+  tick();
+}
 function paintLog(full) {
   const el = $("#log"); if (!el) return;
   const f = LOG_FILTERS[store.get("logFilter", "all")]; const q = ($("#lq") && $("#lq").value || "").toLowerCase();
   const lines = LOGLINES.filter(l => f(l) && (!q || l.toLowerCase().includes(q)));
   const shown = lines.slice(-6000);
+  const lc = $("#logCount"); if (lc) lc.textContent = LOGLINES.length + " lines";
   el.innerHTML = (lines.length > shown.length ? `<div class="l-muted">… ${lines.length - shown.length} earlier lines hidden</div>` : "") +
     shown.map(l => `<div class="${lineClass(l)}">${esc(l) || "&nbsp;"}</div>`).join("");
   if (store.get("autoscroll", true)) el.scrollTop = el.scrollHeight;

@@ -69,8 +69,12 @@ python3 spring_migrate_web.py            # then open http://127.0.0.1:8765
 python3 spring_migrate_web.py --parallel 2 --port 9000
 ```
 A local web app around the same tool (stdlib only, no install). It runs `spring_migrate.py` for you and shows:
-* **Live progress**: a timeline of the steps (pre-flight, baseline, company dependencies, each stage with duration
-  and number of tool changes, retries) and the streaming log, filterable to steps/changes or errors/TODOs
+* **Live progress**: the percentage and a bar with one segment per planned stage, the stage it is in ("stage 3 of 5")
+  and the step running now (OpenRewrite, build + tests, strict gate, code fixes ...) with its time; a timeline of the
+  steps (pre-flight, baseline, company dependencies, each stage with duration and number of tool changes, retries,
+  the stages still to come) and the streaming log, filterable to steps/changes or errors/TODOs
+* **Build output**: the output of the running Maven/Gradle build or OpenRewrite run, as it is written (the tool's
+  own log only has its progress lines); it follows each new build of the job
 * **Many projects**: paste several paths, browse folders, or "find projects in a folder" (Maven/Gradle builds found
   3 levels deep, with their Boot version); each project becomes a job in a queue. Jobs run **one after the other**
   by default, or up to 4 **at the same time** (selector in the header; parallel builds share `~/.m2`)
@@ -365,8 +369,11 @@ every profile's config file, and reports any profile still on OpenJPA as BLOCKIN
 
 Every stage runs at least one full `clean verify` with your tests, plus the baseline, compile-fix rounds and the strict
 gate (without tests): with a 10-minute test suite a migration from 2.7 to 4.1 takes one and a half to two hours. The
-builds write to `<report>/logs/`; on the console a line every 5 minutes says how long the running build has taken and
-what it did last (module, test class, download), and each stage ends with its duration.
+builds write to `<report>/logs/`. On the console, the stages are listed at the start (`[plan]`), each stage starts with
+a progress bar (`[########............] stage 3 of 5, 41 min since the start`), every build and code-fix step is
+announced with its log (`  > build + tests (2-boot-3.5) - log: ...`), a line every 5 minutes says how long the running
+build has taken and what it did last (module, test class, download), and each stage ends with its duration.
+`--live` also shows the running build's own output on the console, indented with `| `.
 
 - A build or OpenRewrite run that **writes nothing for 30 minutes and uses no CPU** is treated as hung (a test waiting
   on a lock, a database or a socket; a repository that accepts the connection and never answers): the JVMs print their

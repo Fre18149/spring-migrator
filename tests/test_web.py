@@ -110,6 +110,29 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(t.summary["error"], "Not a git repository.")
 
 
+    def test_plan_current_step_and_progress(self):
+        t = web.StageTracker()
+        t.feed("[plan] 1-boot-2.7-latest: Spring Boot 2.7 -> latest | 1b-openjpa-hibernate: OpenJPA -> Hibernate | 2-boot-3.5: Boot 3.5")
+        self.assertEqual(["1-boot-2.7-latest", "1b-openjpa-hibernate", "2-boot-3.5"], [x["key"] for x in t.plan])
+        self.assertEqual("OpenJPA -> Hibernate", t.plan[1]["title"])
+        self.assertEqual({"total": 3, "done": 0, "index": None, "percent": 0}, t.progress())
+        t.feed("[stage 1-boot-2.7-latest] Spring Boot 2.7 -> latest")
+        t.feed("  [#######.............] stage 1 of 3, 2 s since the start")
+        t.feed("  > OpenRewrite (1-boot-2.7-latest) - log: /r/logs/1-boot-2.7-latest-rewrite.log")
+        self.assertEqual("OpenRewrite (1-boot-2.7-latest)", t.phase["what"])
+        self.assertEqual("1-boot-2.7-latest", t.phase["step"])
+        self.assertEqual("/r/logs/1-boot-2.7-latest-rewrite.log", t.build_log)
+        self.assertEqual({"total": 3, "done": 0, "index": 0, "percent": 17}, t.progress())
+        self.assertEqual(0, t.steps[0]["changes"])                         # step and progress lines are no changes
+        t.feed("[stage 1-boot-2.7-latest] build OK (60 s for the stage)")
+        self.assertIsNone(t.phase)                                          # the step ended with its stage
+        t.feed("[stage 1b-openjpa-hibernate] OpenJPA -> Hibernate")
+        t.feed("  > OpenJPA -> Hibernate: code, mappings and configuration")
+        self.assertNotIn("log", t.phase)
+        self.assertEqual("/r/logs/1-boot-2.7-latest-rewrite.log", t.build_log)   # the last build's log stays
+        self.assertEqual({"total": 3, "done": 1, "index": 1, "percent": 50}, t.progress())
+
+
 class ServerTest(unittest.TestCase):
     """Runs the real HTTP server with a fake tool, to check queueing, streaming state and persistence."""
 
@@ -158,6 +181,39 @@ class ServerTest(unittest.TestCase):
         # history survives a restart of the dashboard
         again = web.JobStore(self.store.root, parallel=1)
         self.assertEqual(again.jobs[jobs[0]["id"]].d["status"], "succeeded")
+
+    def test_build_output_of_the_running_step(self):
+        fake = Path(self.tmp.name) / "fake_build.py"
+        fake.write_text("import sys, time\nfrom pathlib import Path\n"
+                        "log = Path(sys.argv[sys.argv.index('--report-dir') + 1]) / 'logs' / '1-x-build.log'\n"
+                        "log.parent.mkdir(parents=True, exist_ok=True)\nlog.write_text('[INFO] Building app 1\\n')\n"
+                        "print('[plan] 1-x: Step one | 2-x: Step two', flush=True)\nprint('[stage 1-x] Step one', flush=True)\n"
+                        "print(f'  > build + tests (1-x) - log: {log}', flush=True)\n"
+                        "time.sleep(1.5)\nwith log.open('a') as f: f.write('Tests run: 3\\n')\ntime.sleep(1.5)\n"
+                        "print('  > secret - log: /etc/passwd', flush=True)\ntime.sleep(1.5)\n"
+                        "print('[stage 1-x] build OK', flush=True)\n")
+        web.TOOL = fake
+        job = self.call("/api/jobs", {"command": "migrate", "projects": [str(self.project)], "options": {}, "copy": False})[0]
+        deadline, first = time.time() + 15, None
+        while time.time() < deadline and not first:
+            r = self.call(f"/api/jobs/{job['id']}/buildlog?offset=-1")
+            first = r if r["path"] else None
+            time.sleep(0.1)
+        self.assertIsNotNone(first)
+        self.assertEqual("[INFO] Building app 1\n", first["text"])
+        j = self.call(f"/api/jobs/{job['id']}")
+        self.assertEqual(["1-x", "2-x"], [x["key"] for x in j["plan"]])
+        self.assertEqual("build + tests (1-x)", j["phase"]["what"])
+        self.assertEqual(25, j["progress"]["percent"])
+        while time.time() < deadline:
+            r = self.call(f"/api/jobs/{job['id']}/buildlog?offset={first['offset']}&path={first['path']}")
+            if r["text"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual("Tests run: 3\n", r["text"])                                    # only what was added
+        while time.time() < deadline and self.call(f"/api/jobs/{job['id']}")["phase"]["what"] != "secret":
+            time.sleep(0.1)
+        self.assertIsNone(self.call(f"/api/jobs/{job['id']}/buildlog?offset=-1")["path"])   # not a file of the job
 
     def test_cross_origin_post_refused(self):
         with self.assertRaises(urllib.error.HTTPError) as e:
