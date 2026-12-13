@@ -4760,6 +4760,29 @@ class HangGuardTest(unittest.TestCase):
         self.assertEqual([], sm.analyze_early_persists("class S {\n    void m() {\n" + chain + "    }\n}\n"))
         self.assertLess(time.perf_counter() - t, 8)
 
+    def test_entity_model_reads_each_file_once(self):
+        """The entity model scanned a whole file for fields once per class declared in it: one file of 400 entity classes
+        took 19 s, and six fixers build the model in every step. A file is now scanned once (same results)."""
+        import time
+        many = "".join(f'@Entity(name = "E{i}")\nclass C{i} extends Base {{\n    @Id\n    private Long id{i};\n'
+                       f'    @Temporal(TemporalType.DATE)\n    private Date d{i};\n}}\n' for i in range(1500))
+        pr = Project({"src/main/java/a/Many.java": "package a;\n\nimport javax.persistence.*;\n\n" + many,
+                      "src/main/java/a/Base.java": "package a;\n@MappedSuperclass\nabstract class Base { @Id private Long id; }\n",
+                      "src/main/java/a/One.java": "package a;\n@Entity\nclass One { @Id private Long key; private String name; }\n",
+                      "src/main/java/a/Two.java": "package a;\n@Entity\nclass One { private Integer extra; }\n",
+                      "src/main/java/a/Pk.java": "package a;\n@Entity\nclass Pk { @EmbeddedId private PkId pk; }\n",
+                      "src/main/java/a/Comp.java": "package a;\n@Entity\nclass Comp { @Id private Long a; @Id private Long b; }\n"})
+        t = time.perf_counter()
+        model = sm.EntityModel(pr.root)
+        self.assertLess(time.perf_counter() - t, 5)            # 26 s before
+        self.assertEqual(("C7", "Base"), (model.entity["E7"], model.parent["C7"]))
+        self.assertEqual(("Date", "DATE"), model.field("C7", "d7"))
+        self.assertEqual(("Long", None), model.field("C7", "id"))           # inherited
+        self.assertEqual(["extra", "key", "name"], sorted(model.fields["One"]))   # one name in two files: fields of both
+        self.assertEqual(("key", "id", None, None),
+                         (model.id_of("One"), model.id_of("Base"), model.id_of("Pk"), model.id_of("Comp")))
+        pr.close()
+
     def test_a_failing_fix_is_reported_not_fatal(self):
         pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
         log_dir = Path(tempfile.mkdtemp())

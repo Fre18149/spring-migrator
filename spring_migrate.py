@@ -37,11 +37,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.10"
+__version__ = "2.7.11"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.11", "Runs that did not finish, continued: the entity model (fields and ids of the entity classes, which six "
+               "fixers build in every step) scanned a whole Java file for fields once per class declared in it. One "
+               "file of 400 entity classes took 19 s per build (the OpenJPA step 130 s, each post-fix step about 100 "
+               "s), now 0.3 s (the steps 8-14 s); 1,500 classes took 26 s, now 0.04 s. A file is scanned once and "
+               "its classes share the result (the same model on 12 projects, among them 72 files of edge cases)"),
     ("2.7.10", "The early-persist check, continued: in a method that seeds data with each entity referring to the one "
                "before (a2.setParent(a1)), every save was followed to the end of the method, and for every save the "
                "check for factory methods searched the rest of the method for 'return x;'. 2,400 such entities took 17 s "
@@ -11197,6 +11202,8 @@ class EntityModel:
             if not re.search(r"@(?:[\w.]+\.)?(?:Entity|Embeddable|MappedSuperclass)\b", t):
                 continue
             body = re.sub(r"//[^\n]*|/\*.*?\*/", "", t, flags=re.S)
+            fields: dict | None = None
+            ids: list = []
             for cm in re.finditer(r"((?:@[\w.]+(?:\s*\([^)]*\))?\s*)*)(?:public\s+|abstract\s+|final\s+)*class\s+(\w+)(?:<[^>]*>)?"
                                   r"(?:\s+extends\s+([\w.]+))?", body):
                 name = cm.group(2)
@@ -11205,16 +11212,20 @@ class EntityModel:
                     self.entity[en.group(1) if en else name] = name
                 if cm.group(3):
                     self.parent[name] = cm.group(3).rsplit(".", 1)[-1]
-                f = self.fields.setdefault(name, {})
-                for fm in re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:private|protected|public)\s+(?!static\b)"
-                                      r"(?:final\s+|transient\s+)*([\w.]+(?:\s*<[\w.<>, ?]+>)?(?:\[\])?)\s+(\w+)\s*[;=]", body):
-                    temporal = re.search(r"@Temporal\s*\(\s*(?:TemporalType\.)?(\w+)", fm.group(1))
-                    f[fm.group(3)] = (fm.group(2).replace(" ", ""), temporal.group(1) if temporal else None)
-                    if re.search(r"@(?:[\w.]+\.)?EmbeddedId\b", fm.group(1)) or \
-                            (re.search(r"@(?:[\w.]+\.)?Id\b", fm.group(1)) and name in self.ids):
-                        self.ids[name] = None
-                    elif re.search(r"@(?:[\w.]+\.)?Id\b", fm.group(1)):
-                        self.ids[name] = fm.group(3)
+                if fields is None:                   # every class of the file takes all its fields: found once per file,
+                    fields = {}                      # not once per class (a file of 400 classes took 400 scans)
+                    for fm in re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:private|protected|public)\s+(?!static\b)"
+                                          r"(?:final\s+|transient\s+)*([\w.]+(?:\s*<[\w.<>, ?]+>)?(?:\[\])?)\s+(\w+)\s*[;=]", body):
+                        temporal = re.search(r"@Temporal\s*\(\s*(?:TemporalType\.)?(\w+)", fm.group(1))
+                        fields[fm.group(3)] = (fm.group(2).replace(" ", ""), temporal.group(1) if temporal else None)
+                        if re.search(r"@(?:[\w.]+\.)?EmbeddedId\b", fm.group(1)):
+                            ids.append(None)
+                        elif re.search(r"@(?:[\w.]+\.)?Id\b", fm.group(1)):
+                            ids.append(fm.group(3))
+                # the classes of a file share one dict (only read later); a name declared in two files gets both
+                self.fields[name] = {**self.fields[name], **fields} if name in self.fields else fields
+                if ids:                              # a second @Id or an @EmbeddedId: composite
+                    self.ids[name] = ids[0] if len(ids) == 1 and ids[0] is not None and name not in self.ids else None
 
     def field(self, cls: str, name: str):
         seen = set()
