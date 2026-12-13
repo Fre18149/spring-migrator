@@ -21,8 +21,10 @@ Python 3.9+, standard library only.
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as dt
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -35,11 +37,25 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.8"
+__version__ = "2.7.9"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.9", "Runs that did not finish, continued: the check that moves persist()/save*() behind the code that fills "
+              "the entity took time growing with the cube of the saves in one method - every statement after a save was "
+              "tested with every variable collected so far, each time compiling a pattern per variable - and the fixer "
+              "repeated it after every single move. One pass over a method that seeds 200 entities took 8-27 s, 400 took "
+              "13 minutes, and a migration runs the check 12 times per file (3 passes in each of 4 stages) - hours; now "
+              "400 take 0.02-0.6 s and 1,600 0.07-7 s, "
+              "the moves of different blocks are made in the same round, and the results are the same (7,000 random "
+              "methods and 7,267 project files compared; where a report named one of several variables, the old choice "
+              "changed from run to run). More than 50 moves in one file were dropped without a word, "
+              "now they are made (or reported); an else-if chain of 1,000+ branches stopped the whole check with a "
+              "recursion error"),
+    ("2.7.9", "Also quadratic before: the save()/merge() check looked up the declaration of every saved variable from "
+              "the start of the method (one pass per method now; 5,000 random methods compared), and bracket matching "
+              "in a file with thousands of unclosed '{' (20,000: 9 s -> 0.25 s)"),
     ("2.7.8", "Runs that did not finish: finding the methods of a Java file (for the save()/merge() analysis) took time "
               "that grew with the cube of the longest run of blanks - a long string literal or comment, blanked while "
               "scanning, took minutes to hours per file; it is linear now (7,143 files: 1,041 s -> 1.5 s, same results). "
@@ -3549,12 +3565,24 @@ def java_code_mask(text: str) -> str:
     return _LITERAL_RX.sub(_blank, text)
 
 
+_CLOSES: list = [(None, None)]     # (masked source, its bracket pairs) of the latest _match_close calls
+
+
 def _match_close(mask: str, i: int) -> int:
     """Index of the bracket closing the one at i ('(', '[' or '{'), in masked source; the last index when it is never
     closed. Never smaller than i: without an opening bracket at i (source that does not compile, or a scan that took a
-    wrong turn) it returns i, so callers that continue after the result still move forward."""
+    wrong turn) it returns i, so callers that continue after the result still move forward. From the second call on the
+    same source all pairs come from one pass: walking to the end for each of thousands of brackets that are never closed
+    took quadratic time."""
     if not 0 <= i < len(mask) or mask[i] not in "([{":
         return max(i, 0)
+    src, pairs = _CLOSES[0]
+    if src is mask:
+        if pairs is None:
+            pairs = {p[0]: _bracket_closes(mask, p) for p in ("()", "[]", "{}")}
+            _CLOSES[0] = (mask, pairs)
+        return pairs[mask[i]].get(i, len(mask) - 1)
+    _CLOSES[0] = (mask, None)
     opening, closing = mask[i], {"(": ")", "[": "]", "{": "}"}[mask[i]]
     depth = 0
     for j in range(i, len(mask)):
@@ -3581,12 +3609,14 @@ def _word_at(mask: str, i: int) -> str:
 
 def _statement_end(mask: str, i: int, end: int) -> int:
     """End (exclusive) of the Java statement starting at i."""
-    if i >= min(end, len(mask)):
-        return i
-    if mask[i] == "{":
-        return _match_close(mask, i) + 1
-    kw = _word_at(mask, i)
-    if kw in _STMT_KEYWORDS:
+    while True:                                  # an else-if chain loops here: no recursion per branch
+        if i >= min(end, len(mask)):
+            return i
+        if mask[i] == "{":
+            return _match_close(mask, i) + 1
+        kw = _word_at(mask, i)
+        if kw not in _STMT_KEYWORDS:
+            break
         j = _skip_ws(mask, i + len(kw), end)
         if kw == "do":
             j = _skip_ws(mask, _statement_end(mask, j, end), end)          # body, then while (...);
@@ -3617,8 +3647,8 @@ def _statement_end(mask: str, i: int, end: int) -> int:
         if kw == "if":
             k = _skip_ws(mask, j, end)
             if _word_at(mask, k) == "else":
-                k = _skip_ws(mask, k + 4, end)
-                return _statement_end(mask, k, end)
+                i = _skip_ws(mask, k + 4, end)
+                continue
         return j
     depth = 0
     for j in range(i, end):
@@ -3702,8 +3732,9 @@ _PERSIST_STMT = re.compile(
 _GUARDED_PERSIST = re.compile(r"^if ?\( ?(?P<v>[\w$]+) ?\. ?getId ?\( ?\) ?== ?null ?\) ?(?:\{ ?(?P<a>.*;) ?\}|(?P<b>.*;))$")
 
 
-def _persist_unit(stmt_norm: str, file_mask: str):
-    """(var, alias, op, kind) when the statement persists one variable (also 'if (x.getId() == null) repo.save(x);')."""
+def _persist_unit(stmt_norm: str, file_mask: str, receivers: dict | None = None):
+    """(var, alias, op, kind) when the statement persists one variable (also 'if (x.getId() == null) repo.save(x);').
+    receivers: the caller's record of what _repo_receiver said per receiver (it searches the whole file)."""
     inner, kind = stmt_norm, "plain"
     g = _GUARDED_PERSIST.match(stmt_norm)
     if g:
@@ -3711,73 +3742,220 @@ def _persist_unit(stmt_norm: str, file_mask: str):
     m = _PERSIST_STMT.match(inner)
     if not m or (kind == "guarded" and m.group("arg") != g.group("v")):
         return None
-    if m.group("op") != "persist" and not _repo_receiver(file_mask, m.group("recv")):
-        return None
+    if m.group("op") != "persist":
+        recv = m.group("recv")
+        ok = receivers.get(recv) if receivers is not None else None
+        if ok is None:
+            ok = _repo_receiver(file_mask, recv)
+            if receivers is not None:
+                receivers[recv] = ok
+        if not ok:
+            return None
     return m.group("arg"), m.group("lhs"), m.group("op"), kind, bool(m.group("decl"))
 
 
+@functools.lru_cache(maxsize=4096)
+def _rx(pattern: str) -> "re.Pattern[str]":
+    """re.compile with room for more patterns than re's own cache (512): the early-persist checks build patterns per
+    variable name, and with the hundreds of names of a method that seeds data, re compiled them again on every use."""
+    return re.compile(pattern)
+
+
 def _uses(code: str, v: str) -> bool:
-    return bool(re.search(rf"(?<![\w$.]){re.escape(v)}\b", code)) or bool(re.search(rf"\bthis\s*\.\s*{re.escape(v)}\b", code))
+    return bool(_rx(rf"(?<![\w$.]){re.escape(v)}\b").search(code)) or bool(_rx(rf"\bthis\s*\.\s*{re.escape(v)}\b").search(code))
 
 
 _BARRIER = re.compile(r"\.\s*(?:flush|saveAndFlush|saveAllAndFlush|executeUpdate|persist|merge|save|saveAll|remove|delete"
                       r"|deleteAll|deleteById|refresh|lock|detach|clear)\s*\(|^(?:return|throw|break|continue)\b")
 _QUERY = re.compile(r"\.\s*(?:createQuery|createNativeQuery|createNamedQuery|find\w*|get\w*By\w*|load\w*By\w*|query\w*|count\w*"
                     r"|exists\w*|getReference\w*|getById)\s*\(")
+_WORD_RX = re.compile(r"\w+")
 
 
-def _classify(mask: str, s: int, e: int, vs: set[str], flushing: bool) -> tuple[str, str]:
-    """('neutral'|'mutation'|'read'|'barrier'|'stop', reason) for one statement after the persist of vs."""
-    code = mask[s:e]
-    norm = _norm(code)
+def _between_words(mask: str, p: int) -> bool:
+    """p does not split a word (\\w+, as _WORD_RX finds words)."""
+    return not (0 < p < len(mask) and _WORD_RX.fullmatch(mask, p - 1, p + 1))
+
+
+def _names(names) -> dict[str, int]:
+    """Variable names without repeats, in order: name -> position (what _classify and _among take)."""
+    out: dict[str, int] = {}
+    for n in names:
+        out.setdefault(n, len(out))
+    return out
+
+
+def _among(code: str, names: dict[str, int], words=None) -> list[str]:
+    """The names that code can mention as names of their own, in their order: at least every name the exact checks then
+    confirm (a name without $ that code uses is one of its words). Found through the words of code instead of by trying
+    each name: a method that seeds data saves hundreds of entities, and every statement after a save was tried with all
+    the names collected so far - cubic in the number of saves."""
+    if words is None:
+        words = frozenset(_WORD_RX.findall(code))
+    found = [w for w in words if w in names] if len(words) < len(names) else [w for w in names if w in words]
+    if "$" in code:                                   # \w+ splits a name with a $ (rare): those are checked one by one
+        found += [w for w in names if "$" in w and w in code]
+    return sorted(found, key=names.__getitem__) if len(found) > 1 else found
+
+
+class _Statements:
+    """What the statements of one masked source are, as far as it does not depend on the variables asked about - worked
+    out once per statement: every persist of a block looks at all the statements after it."""
+
+    def __init__(self, mask: str, file_mask: str | None = None):
+        self.mask, self.file_mask = mask, file_mask or mask
+        self._facts: dict = {}
+        self._blocks: dict = {}
+        self._parts: dict = {}
+        self._units: dict = {}
+        self._receivers: dict = {}
+        self.classified: dict = {}
+        self._changes: dict = {}
+        self._sound: dict = {}
+
+    def facts(self, s: int, e: int) -> tuple:
+        """(code, code with normalised whitespace, its words, a barrier?, a query?)"""
+        f = self._facts.get((s, e))
+        if f is None:
+            code = self.mask[s:e]
+            norm = _norm(code)
+            f = self._facts[(s, e)] = (code, norm, frozenset(_WORD_RX.findall(code)), bool(_BARRIER.search(norm)),
+                                       bool(_QUERY.search(norm)))
+        return f
+
+    def block(self, s: int, e: int) -> list[tuple[int, int]]:
+        b = self._blocks.get((s, e))
+        if b is None:
+            b = self._blocks[(s, e)] = _block_statements(self.mask, s, e)
+        return b
+
+    def parts(self, s: int, e: int):
+        p = self._parts.get((s, e))
+        if p is None:
+            p = self._parts[(s, e)] = _compound_parts(self.mask, s, e)
+        return p
+
+    def unit(self, s: int, e: int):
+        """_persist_unit of the statement: one starts like a name (or 'if', 'this') and every persist operation has 'save'
+        or 'persist' in its name - checked without copying the statement (a block that is never closed runs to the end)."""
+        if (s, e) not in self._units:
+            c = self.mask[s:s + 1]
+            self._units[(s, e)] = _persist_unit(self.facts(s, e)[1], self.file_mask, self._receivers) \
+                if (c.isalnum() or c in ("_", "$", ".")) and (self.mask.find("save", s, e) >= 0 or self.mask.find("persist", s, e) >= 0) \
+                else None
+        return self._units[(s, e)]
+
+    def kids(self, s: int, e: int) -> list[tuple[int, int]]:
+        """The statements in the bodies of a compound statement, in order (what _classify_named looks at)."""
+        if self.mask[s:s + 1] != "{" and _word_at(self.mask, s) not in _STMT_KEYWORDS:
+            return []
+        out: list[tuple[int, int]] = []
+        for b0, b1, block in self.parts(s, e)[1]:
+            out += self.block(b0 + 1, b1) if block else [(b0, b1)]
+        return out
+
+    def sound(self, s: int, e: int) -> bool:
+        """Classifying the statement reads nothing but its own words: every statement in its bodies lies inside it and
+        begins and ends between words, down to the innermost. Braces that do not match (code that does not compile) can
+        let a body run past the statement - then _classify must not answer from the names the statement mentions.
+        Worked out without recursion: thousands of unclosed braces nest that deep."""
+        todo = [(s, e)]
+        while todo:
+            x, y = todo[-1]
+            if (x, y) in self._sound:
+                todo.pop()
+                continue
+            kids = self.kids(x, y)
+            if not all(x < a and b <= y and _between_words(self.mask, a) and _between_words(self.mask, b) for a, b in kids):
+                self._sound[(x, y)] = False
+                todo.pop()
+                continue
+            pending = [k for k in kids if k not in self._sound]     # each lies inside x..y and starts after x: no cycle
+            if pending:
+                todo += pending
+                continue
+            self._sound[(x, y)] = all(self._sound[k] for k in kids)
+            todo.pop()
+        return self._sound[(s, e)]
+
+    def changes(self, s: int, e: int, names: list[str]) -> bool:
+        """The statement sets a field of one of names (x.setY(...), x.y = ...)."""
+        key = (s, e, *names)
+        r = self._changes.get(key)
+        if r is None:
+            code = self.facts(s, e)[0]
+            r = self._changes[key] = any(_rx(rf"\b{re.escape(w)}\s*\.\s*(?:set\w+\s*\(|[\w$]+\s*=[^=])").search(code)
+                                         for w in names)
+        return r
+
+
+def _classify(mask: str, s: int, e: int, vs, flushing: bool, st: _Statements | None = None) -> tuple[str, str]:
+    """('neutral'|'mutation'|'read'|'barrier'|'stop', reason) for one statement after the persist of vs (names, see
+    _names). st: what is already known about the statements of mask. The answer depends only on the names of vs that the
+    statement mentions, in their order - it is kept per statement and those names: every persist of a block asks about
+    the statements after it."""
+    if not isinstance(vs, dict):
+        vs = _names(sorted(vs))
+    st = st or _Statements(mask)
+    if not st.sound(s, e):                         # braces that do not match: a body runs past the statement
+        return _classify_named(mask, s, e, vs, flushing, st)
+    code, _, words, _, _ = st.facts(s, e)
+    named = _among(code, vs, words)
+    key = (s, e, flushing, *named)
+    r = st.classified.get(key)
+    if r is None:
+        r = st.classified[key] = _classify_named(mask, s, e, _names(named), flushing, st)
+    return r
+
+
+def _classify_named(mask: str, s: int, e: int, vs: dict[str, int], flushing: bool, st: _Statements) -> tuple[str, str]:
+    code, norm, words, barrier, query = st.facts(s, e)
     hit = [v for v in vs if _uses(code, v)]
     kw = _word_at(mask, s)
     if not hit:
-        if _BARRIER.search(norm):
+        if barrier:
             return "barrier", norm[:80]
-        if flushing and _QUERY.search(norm):
+        if flushing and query:
             return "barrier", "query after " + "saveAndFlush: " + norm[:60]
         return "neutral", ""
     for v in hit:
-        if re.search(rf"\b{re.escape(v)}\s*\.\s*getId\s*\(", code):
+        if _rx(rf"\b{re.escape(v)}\s*\.\s*getId\s*\(").search(code):
             return "stop", f"{v}.getId() is read"
     if mask[s] == "{" or kw in _STMT_KEYWORDS:
-        heads, bodies = _compound_parts(mask, s, e)
+        heads = st.parts(s, e)[0]
         for h0, h1 in heads:
             head = mask[h0:h1]
             used = [v for v in hit if _uses(head, v)]
-            reads_only = all(not _uses(re.sub(rf"\b{re.escape(v)}\s*\.\s*(?:get|is|has)(?!Id\b)\w*\s*\(", "", head), v) for v in used)
+            reads_only = all(not _uses(_rx(rf"\b{re.escape(v)}\s*\.\s*(?:get|is|has)(?!Id\b)\w*\s*\(").sub("", head), v) for v in used)
             if used and not reads_only:
                 return "stop", _norm(head)[:80]
         kinds = set()
-        for b0, b1, block in bodies:
-            parts = _block_statements(mask, b0 + 1, b1) if block else [(b0, b1)]
-            for (x, y) in parts:
-                k, why = _classify(mask, x, y, vs, flushing)
-                if k in ("stop", "barrier"):
-                    return "stop", why
-                kinds.add(k)
+        for (x, y) in st.kids(s, e):
+            k, why = _classify(mask, x, y, vs, flushing, st)
+            if k in ("stop", "barrier"):
+                return "stop", why
+            kinds.add(k)
         return ("mutation" if "mutation" in kinds else "read"), ""
     for v in hit:
         ve = re.escape(v)
-        if re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:add|remove|put|clear)\w* ?\(.*\) ?;$", norm) \
-                or re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:get|is)\w+ ?\( ?\) ?\. ?(?:add|addAll|put|putAll|remove|removeAll|removeIf|set|clear) ?\(.*\) ?;$", norm):
+        if _rx(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:add|remove|put|clear)\w* ?\(.*\) ?;$").match(norm) \
+                or _rx(rf"^(?:this ?\. ?)?{ve} ?\. ?(?:get|is)\w+ ?\( ?\) ?\. ?(?:add|addAll|put|putAll|remove|removeAll|removeIf|set|clear) ?\(.*\) ?;$").match(norm):
             # collections: Hibernate writes them at flush with their content then - not an early-persist problem
             last = re.search(r"\. ?[\w$]+ ?\(((?:[^()]|\([^()]*\))*)\) ?;$", norm)
             value = last.group(1) if last else norm
-            if any(re.search(rf"[\w$]+ ?\([^)]*\b{re.escape(w)}\b(?! ?\. ?(?:get|is|has))", value) for w in vs):
+            if any(_rx(rf"[\w$]+ ?\([^)]*\b{re.escape(w)}\b(?! ?\. ?(?:get|is|has))").search(value) for w in _among(value, vs)):
                 return "stop", f"{v} passed on: {norm[:70]}"
             return "read", ""
-        m_set = re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?set\w* ?\((.*)\) ?;$", norm)
-        m_fld = re.match(rf"^(?:this ?\. ?)?{ve} ?\. ?[\w$]+ ?= ?([^=].*);$", norm)
+        m_set = _rx(rf"^(?:this ?\. ?)?{ve} ?\. ?set\w* ?\((.*)\) ?;$").match(norm)
+        m_fld = _rx(rf"^(?:this ?\. ?)?{ve} ?\. ?[\w$]+ ?= ?([^=].*);$").match(norm)
         if m_set or m_fld:
             value = (m_set or m_fld).group(1)
-            if any(re.search(rf"[\w$]+ ?\([^)]*\b{re.escape(w)}\b(?! ?\. ?(?:get|is|has))", value) for w in vs):
+            if any(_rx(rf"[\w$]+ ?\([^)]*\b{re.escape(w)}\b(?! ?\. ?(?:get|is|has))").search(value) for w in _among(value, vs)):
                 return "stop", f"{v} passed on: {norm[:70]}"
             return "mutation", ""
     if (re.match(r"^[\w$]+(?: ?\. ?get\w+ ?\( ?\))? ?\. ?(?:set|add)\w* ?\( ?[\w$]+ ?\) ?;$", norm) and
-            any(re.search(rf"\( ?{re.escape(v)} ?\) ?;$", norm) for v in hit)) or \
-            any(re.match(rf"^(?:this ?\. ?)?[\w$]+ ?\. ?[\w$]+ ?= ?{re.escape(v)} ?;$", norm) for v in hit):
+            any(_rx(rf"\( ?{re.escape(v)} ?\) ?;$").search(norm) for v in hit)) or \
+            any(_rx(rf"^(?:this ?\. ?)?[\w$]+ ?\. ?[\w$]+ ?= ?{re.escape(v)} ?;$").match(norm) for v in hit):
         return "read", ""                                  # association: another object now references the entity
     others = re.sub(r"\b([\w$]+) ?\. ?(?:get|is|has)(?!Id\b)\w* ?\(", lambda m: "" if m.group(1) in vs else m.group(0), norm)
     if not any(_uses(others, v) for v in hit):
@@ -3785,58 +3963,98 @@ def _classify(mask: str, s: int, e: int, vs: set[str], flushing: bool) -> tuple[
     return "stop", f"{hit[0]} passed on: {norm[:70]}"
 
 
-def _saveall_elements(mask: str, stmts, k: int, lst: str) -> set[str]:
+def _saveall_elements(mask: str, stmts, k: int, lst: str, st: _Statements | None = None) -> set[str]:
     els = set()
     for (s, e) in stmts[:k]:
-        n = _norm(mask[s:e])
-        m = re.match(rf"^{re.escape(lst)} ?\. ?add ?\( ?([\w$]+) ?\) ?;$", n)
+        n = st.facts(s, e)[1] if st else _norm(mask[s:e])
+        m = _rx(rf"^{re.escape(lst)} ?\. ?add ?\( ?([\w$]+) ?\) ?;$").match(n)
         if m:
             els.add(m.group(1))
-        m = re.match(rf"^(?:final )?[\w.<>?, ]+ {re.escape(lst)} ?= ?(?:new [\w.<>]+ ?\( ?)?(?:List\.of|Arrays\.asList|Set\.of) ?\((.*)\)(?: ?\))? ?;$", n)
+        m = _rx(rf"^(?:final )?[\w.<>?, ]+ {re.escape(lst)} ?= ?(?:new [\w.<>]+ ?\( ?)?(?:List\.of|Arrays\.asList|Set\.of) ?\((.*)\)(?: ?\))? ?;$").match(n)
         if m:
             els |= set(re.findall(r"\b([a-z_$][\w$]*)\b", m.group(1)))
     return els
 
 
-def analyze_early_persists(text: str, file_mask: str | None = None):
+class _Mentions:
+    """For the statements of one block: the last one that mentions a name (as _among finds names), and whether a save
+    that could be wired to an earlier one (see analyze_early_persists) of a name used after it is still ahead."""
+
+    def __init__(self, st: _Statements, stmts: list[tuple[int, int]]):
+        self.st, self.stmts = st, stmts
+        self.words: dict[str, int] = {}
+        self.wild = -1                                 # the last statement that can read past its words (st.sound)
+        for j, (x, y) in enumerate(stmts):
+            for w in st.facts(x, y)[2]:
+                self.words[w] = j
+            if not st.sound(x, y):
+                self.wild = j
+        self.live = [False] * (len(stmts) + 1)
+        for j in range(len(stmts) - 1, -1, -1):
+            u = st.unit(*stmts[j])
+            self.live[j] = self.live[j + 1] or bool(
+                u and u[2] not in ("saveAll", "saveAllAndFlush") and u[3] == "plain" and not u[1]
+                and u[2] not in _FLUSHING_OPS and self.last(u[0]) > j)
+
+    def last(self, name: str) -> int:
+        """Taken as mentioned by the last statement that can read past its words, too."""
+        if "$" not in name:
+            return max(self.words.get(name, -1), self.wild)
+        return max([j for j, (x, y) in enumerate(self.stmts) if name in self.st.facts(x, y)[0]] + [self.wild])
+
+
+def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_only: bool = False):
     """[(kind, start, end, var, op, detail, move_after)] for one Java file: 'fix' units that can move behind position
-    move_after, and 'report' units whose filling continues past something that needs the persisted entity."""
+    move_after, and 'report' units whose filling continues past something that needs the persisted entity.
+    first_fix_only: per block only up to its first fix (what the fixer moves next), no reports after it."""
     mask = java_code_mask(text)
+    st = _Statements(mask, file_mask)
+    closes = _bracket_closes(mask, "{}")
     found = []
     for bm in re.finditer(r"\{", mask):
         b0 = bm.start()
-        b1 = _match_close(mask, b0)
-        stmts = _block_statements(mask, b0 + 1, b1)
+        stmts = st.block(b0 + 1, closes.get(b0, len(mask) - 1))
+        mentions = None
         for k, (s, e) in enumerate(stmts):
-            unit = _persist_unit(_norm(mask[s:e]), file_mask or mask)
+            unit = st.unit(s, e)
             if not unit:
                 continue
+            mentions = mentions or _Mentions(st, stmts)
             v, lhs, op, kind, decl = unit
-            vs = {v} | ({lhs} if lhs else set())
+            vs = _names([v, lhs] if lhs else [v])
             if op in ("saveAll", "saveAllAndFlush"):
-                vs |= _saveall_elements(mask, stmts, k, v)
+                for w in sorted(_saveall_elements(mask, stmts, k, v, st)):
+                    vs.setdefault(w, len(vs))
+            vs_last = max(mentions.last(w) for w in vs)
             flushing = op in _FLUSHING_OPS
             last_mut, stop, later_mut = None, None, False
             group = [(s, e)]
             for j in range(k + 1, len(stmts)):
+                if j > vs_last and (stop is not None or not mentions.live[j]):
+                    break                             # nothing after names vs (or wires in a name used later): settled
                 x, y = stmts[j]
-                cls, why = _classify(mask, x, y, vs, flushing)
-                other = _persist_unit(_norm(mask[x:y]), file_mask or mask) if cls in ("barrier", "stop") and stop is None else None
+                if stop is not None:                  # from here on only a later change of vs matters
+                    code, _, words, _, _ = st.facts(x, y)
+                    if st.changes(x, y, _among(code, vs, words)):
+                        later_mut = True
+                        break
+                    continue
+                cls, why = _classify(mask, x, y, vs, flushing, st)
+                other = st.unit(x, y) if cls in ("barrier", "stop") else None
                 if other and other[2] not in ("saveAll", "saveAllAndFlush") and other[3] == "plain" and not other[1] \
                         and other[0] not in vs and other[2] not in _FLUSHING_OPS:
-                    vs.add(other[0])                  # wired together: persist both once both are filled
+                    vs.setdefault(other[0], len(vs))  # wired together: persist both once both are filled
+                    vs_last = max(vs_last, mentions.last(other[0]))
                     group.append((x, y))
                     continue
-                if stop is None:
-                    if cls == "mutation":
-                        last_mut = j
-                    elif cls in ("stop", "barrier"):
-                        stop = (j, why)
-                elif any(re.search(rf"\b{re.escape(w)}\s*\.\s*(?:set\w+\s*\(|[\w$]+\s*=[^=])", mask[x:y]) for w in vs):
-                    later_mut = True
+                if cls == "mutation":
+                    last_mut = j
+                elif cls in ("stop", "barrier"):
+                    stop = (j, why)
             if stop and last_mut is None and not later_mut:
-                call = re.match(r"^(?:[\w$.]+ ?\. ?)?([\w$]+) ?\(", _norm(mask[stmts[stop[0]][0]:stmts[stop[0]][1]]))
-                if call and stop[1].startswith(tuple(f"{w} passed on" for w in vs)) and not re.match(
+                call = re.match(r"^(?:[\w$.]+ ?\. ?)?([\w$]+) ?\(", st.facts(*stmts[stop[0]])[1])
+                passed = re.match(r"([\w$]+) passed on", stop[1])
+                if call and passed and passed.group(1) in vs and not re.match(
                         r"(?:log|debug|info|warn|error|trace|println|print|printf|format|assert\w*|requireNonNull|add|put|"
                         r"contains|remove|equals|hash\w*|validate\w*|check\w*)$", call.group(1)):
                     found.append(("report", s, e, v, op, f"{v} is passed to {call.group(1)}() right after {op}() - if that "
@@ -3845,12 +4063,14 @@ def analyze_early_persists(text: str, file_mask: str | None = None):
             if last_mut is None and not later_mut:
                 continue
             if lhs and decl and lhs != v and last_mut is not None and any(
-                    _uses(mask[stmts[j][0]:stmts[j][1]], lhs) for j in range(k + 1, last_mut + 1)):
+                    _uses(st.facts(*stmts[j])[0], lhs) for j in range(k + 1, last_mut + 1)):
                 found.append(("report", s, e, v, op, f"the result of {op}() ({lhs}) is used while {v} is still being filled", None, None))
                 continue
             if last_mut is not None:
                 group = [g for g in group if g[1] <= stmts[last_mut][1]]
                 found.append(("fix", s, e, v, op, kind, stmts[last_mut][1], group))
+                if first_fix_only:
+                    break
             if later_mut and stop:
                 found.append(("report", s, e, v, op, f"{v} is filled further after: {stop[1]}", None, None))
     return found
@@ -3902,22 +4122,49 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
         if not re.search(r"\.\s*(?:" + "|".join(_PERSIST_OPS) + r")\s*\(", t):
             continue
         moved = 0
-        for _ in range(50 if apply else 0):                    # one move per round; positions change after each
-            fixes = [f for f in analyze_early_persists(t) if f[0] == "fix"]
+        for _ in range(50 if apply else 0):                    # positions change with each round
+            fixes = [f for f in analyze_early_persists(t, first_fix_only=True) if f[0] == "fix"]
             if not fixes:
                 break
-            _, s, e, v, op, kind, after, group = fixes[0]
-            t2 = _move_statements(t, group, after)
-            if t2 == t:
+            # The first move of each block, in the order one move per round would make them: a block's next move depends
+            # on its earlier ones, not on moves in other blocks (a compound statement is a barrier, a change or a read
+            # whatever the order inside it). Moves whose lines overlap wait for the next round.
+            mask = java_code_mask(t)
+            closes = _bracket_closes(mask, "{}")
+            opens = [m.start() for m in re.finditer(r"\{", mask)]
+            taken: list[tuple[int, int, tuple]] = []
+            blocks: set[int] = set()
+            for f in fixes:
+                k = bisect.bisect_left(opens, f[1]) - 1
+                while k >= 0 and closes.get(opens[k], len(mask)) < f[1]:
+                    k -= 1
+                block = opens[k] if k >= 0 else -1
+                if block in blocks:
+                    continue
+                blocks.add(block)
+                lo = t.rfind("\n", 0, f[7][0][0]) + 1              # the lines the move rewrites
+                hi = t.find("\n", f[6])
+                hi = len(t) if hi < 0 else hi + 1
+                if all(hi <= a or lo >= b for a, b, _ in taken):
+                    taken.append((lo, hi, f))
+            done, t2, shifts = 0, t, []
+            for lo, hi, (_, s, e, v, op, kind, after, group) in taken:
+                d = sum(dl for h, dl in shifts if h <= lo)       # moves made before it in the text
+                t3 = _move_statements(t2, [(a + d, b + d) for a, b in group], after + d)
+                if t3 == t2:
+                    continue
+                changes.append(f"{rel(p, root)}:{_line_of(t2, s + d)}: {op}({v}) moved behind the code that fills {v} (Hibernate "
+                               f"inserts the state at {op}(), OpenJPA the state at flush)")
+                shifts.append((hi, len(t3) - len(t2)))
+                t2, done = t3, done + 1
+            if not done:
                 break
-            changes.append(f"{rel(p, root)}:{_line_of(t, s)}: {op}({v}) moved behind the code that fills {v} (Hibernate "
-                           f"inserts the state at {op}(), OpenJPA the state at flush)")
-            t, moved = t2, moved + 1
+            t, moved = t2, moved + done
         if moved:
             write_file(p, t)
         mask = java_code_mask(t)
         for kind_, s, e, v, op, detail, _, _ in analyze_early_persists(t, mask):
-            if kind_ == "fix" and not apply:
+            if kind_ == "fix":                         # apply: one that could not be moved
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {v} is filled afterwards")
             elif kind_ == "report":
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {detail}. Hibernate writes the state of "
@@ -3937,19 +4184,20 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
         rx = re.compile(r"(?:[\w.<>?\[\], ]+\s+)?([\w$]+)\s*=\s*(?:[\w$.()]+\s*\.\s*)?(" + "|".join(map(re.escape, factories)) + r")\s*\(")
         for p in java_sources(root):
             t = read(p) or ""
-            if not any(f in t for f in factories):
+            if factories.keys().isdisjoint(re.findall(r"[\w$]+", t)):
                 continue
             mask = java_code_mask(t)
+            st, closes = _Statements(mask), _bracket_closes(mask, "{}")
             for bm in re.finditer(r"\{", mask):
                 b0 = bm.start()
-                stmts = _block_statements(mask, b0 + 1, _match_close(mask, b0))
+                stmts = st.block(b0 + 1, closes.get(b0, len(mask) - 1))
                 for k, (s, e) in enumerate(stmts):
-                    m = rx.match(_norm(mask[s:e]))
+                    m = rx.match(st.facts(s, e)[1])
                     if not m:
                         continue
                     w = m.group(1)
                     for (x, y) in stmts[k + 1:]:
-                        if _classify(mask, x, y, {w}, False)[0] == "mutation":
+                        if _classify(mask, x, y, {w: 0}, False, st)[0] == "mutation":
                             todo.append(f"{rel(p, root)}:{_line_of(t, x)}: {w} comes from {m.group(2)}() which already persisted "
                                         f"it ({factories[m.group(2)]}) and is filled afterwards - Hibernate writes the state of "
                                         f"persist(): fill it before {m.group(2)}() persists it, or persist it here after filling")
@@ -4193,9 +4441,12 @@ def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dic
                     continue
                 managed.pop(v, None)
                 fresh.pop(v, None)
+        decls: dict[str, str] | None = None
         for sm_ in _SAVE_STMT.finditer(body):
-            lead = body[:sm_.start()].rstrip()
-            if lead and lead[-1] not in ";{}":
+            k = sm_.start() - 1                      # a statement of its own: nothing but blanks back to ; { or }
+            while k >= 0 and body[k].isspace():
+                k -= 1
+            if k >= 0 and body[k] not in ";{}":
                 continue
             v, op, recv = sm_.group("var"), sm_.group("op"), sm_.group("recv")
             if op == "merge" and not re.search(r"em\b|entityManager|session", recv, re.I) and not _repo_receiver(mask, recv):
@@ -4203,8 +4454,11 @@ def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dic
             if op != "merge" and not _repo_receiver(mask, recv):
                 continue
             s, e = b0 + sm_.start(), b0 + sm_.end()
-            decl_t = next((d.group(1) for d in re.finditer(rf"(?<![\w.$])([A-Z]\w*)\s+{re.escape(v)}\s*[=:;,)]",
-                                                         mm.group("params") + ")" + body)), None)
+            if decls is None:                        # the first declaration of each name, in one pass (not one per save)
+                decls = {}
+                for d in re.finditer(r"(?<![\w.$])([A-Z]\w*)\s+([\w$]+)\s*[=:;,)]", mm.group("params") + ")" + body):
+                    decls.setdefault(d.group(2), d.group(1))
+            decl_t = decls.get(v)
             if v in managed and managed[v] < sm_.start() and tx and decl_t in entities and not _merge_only_cascade(decl_t, files, parents):
                 if sm_.group("ret"):
                     out.append(("return", s, e, v, op, f"return {v};"))

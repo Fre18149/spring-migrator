@@ -4670,6 +4670,63 @@ class HangGuardTest(unittest.TestCase):
         self.assertEqual([("a.b", "1"), ("c\\=d", "2"), ("key\\\\", "value"), ("x", esc)], [(e["key"], e["value"]) for e in entries])
         self.assertEqual(["a.b", "c\\=d", "key\\\\", "x"], [e[0] for e in logical])
 
+    def test_many_saves_in_one_method(self):
+        """A method that seeds data took the early-persist check cubic time (each statement after a save was tried with
+        every variable collected so far) and the fixer one analysis per move - hours for one file. More than 50 moves in a
+        file were dropped silently, and an else-if chain of 1000+ branches overflowed the recursion of the statement scan."""
+        import time
+        filled = "".join(f'        Firma a{i} = new Firma();\n        a{i}.setName("{i}");\n        firmaRepository.save(a{i});\n'
+                         for i in range(300))
+        late = "".join(f'        Firma b{i} = new Firma();\n        firmaRepository.save(b{i});\n        b{i}.setName("{i}");\n'
+                       for i in range(300))
+        single = "".join(f"    void m{i}() {{\n        Firma f = new Firma();\n        firmaRepository.save(f);\n        f.setNr({i});\n    }}\n"
+                         for i in range(60))
+        chain = ("    int k(int x) {\n        if (x == 0) { return 0; }\n"
+                 + "".join(f"        else if (x == {i}) {{ return {i}; }}\n" for i in range(1, 1500)) + "        return -1;\n    }\n")
+        pr = Project({"src/main/java/a/Seed.java": "package a;\n\nclass Seed {\n    void filled() {\n" + filled + "    }\n"
+                      "    void late() {\n" + late + "    }\n" + single + chain + "}\n"})
+        t = time.perf_counter()
+        self.assertEqual([], sm.analyze_redundant_merges(pr["src/main/java/a/Seed.java"], {"Firma"}, {}, {}))
+        changes, todo = sm.fix_early_persists(pr.root)
+        self.assertLess(time.perf_counter() - t, 15)
+        s = pr["src/main/java/a/Seed.java"]
+        self.assertEqual(([], 61), (todo, len(changes)))      # late(): its saves move together; m0..m59: one each
+        self.assertIn('a7.setName("7");\n        firmaRepository.save(a7);\n        Firma a8', s)
+        self.assertIn('b299.setName("299");\n        firmaRepository.save(b0);\n        firmaRepository.save(b1);\n', s)
+        self.assertIn("firmaRepository.save(b299);\n    }\n", s)
+        self.assertEqual(60, s.count(");\n        firmaRepository.save(f);\n    }\n"))
+        self.assertEqual(([], []), sm.fix_early_persists(pr.root))
+        t = time.perf_counter()                       # 20,000 braces never closed: each was matched by walking to the end
+        self.assertEqual([], sm.analyze_early_persists("class A {\n  void f() {\n" + "{" * 20000 + "\n    repo.save(x);\n  }\n"))
+        self.assertLess(time.perf_counter() - t, 3)
+
+    def test_shortcuts_of_the_early_persist_check_change_nothing(self):
+        """The check answers for a statement from the names it mentions and stops scanning a block where none is
+        mentioned any more. Code that does not compile can break that: the '}' of the do block below is commented out, so
+        its body runs on into the next method. Those statements take the long way - the same findings as without the
+        shortcuts (found by comparing random methods with the version before them)."""
+        from unittest import mock
+        src = ("class S {\n"
+               "        this.repo.saveAll(list);\n"
+               "        firmaRepository.save(b);\n"
+               '        do { // service.save(x$y); validateIt(x$y); c.setName("x3"); } while (c.next());\n'
+               "    }\n"
+               "    void m1() {\n"
+               "        list.add(c);\n"
+               "        synchronized (this) { if (d.isOk()) { b = cache.save(a); } else { list.forEach(f -> f.setName(\"a\")); }"
+               " c = service.save(a); b.setOther(make(d)); }\n")
+        found = sm.analyze_early_persists(src)
+        with mock.patch.object(sm._Statements, "sound", lambda self, s, e: False):        # no statement taken as sound
+            self.assertEqual(found, sm.analyze_early_persists(src))
+        self.assertEqual("list is filled further after: b passed on: b = cache.save(a);", found[0][5])
+        with mock.patch.object(sm._Statements, "sound", lambda self, s, e: True):         # what the shortcut alone says
+            self.assertNotEqual(found, sm.analyze_early_persists(src))
+        st = sm._Statements(sm.java_code_mask(src))
+        do = src.index("do {")
+        self.assertFalse(st.sound(do, sm._statement_end(st.mask, do, len(src))))
+        ok = sm.java_code_mask("void f() { if (a) { b.setX(1); } else if (c) d(); else { try { e(); } catch (X x) { } } }")
+        self.assertTrue(sm._Statements(ok).sound(ok.index("if"), len(ok) - 2))
+
     def test_a_failing_fix_is_reported_not_fatal(self):
         pr = Project({"pom.xml": "<project/>", "src/main/java/a/A.java": "class A {}"})
         log_dir = Path(tempfile.mkdtemp())
