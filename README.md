@@ -375,6 +375,14 @@ what it did last (module, test class, download), and each stage ends with its du
   nothing while it applies the recipes to a large project) gets up to three times as long. `--idle-timeout MINUTES`
   changes the limit (0 = never; the context smoke test stops after at most 10 minutes), `--build-timeout MINUTES`
   limits any single build.
+- A JVM that is **short of heap** also computes without printing: nearly all its time goes to garbage collection and
+  it hardly gets on. Once a build has been silent for 2 minutes, its JVMs are read every minute with the JDK's
+  `jstat` (their performance counters, nothing is attached). A JVM that spent 85% of a minute collecting garbage
+  with its heap 90% full is stopped as out of memory, after about 3 minutes instead of 90. When OpenRewrite (which
+  holds the whole project in memory) runs out of memory that way or with an `OutOfMemoryError`, the stage is run
+  again once with `-Xmx` of 60% of the machine's memory (a container's limit, if lower) added to `MAVEN_OPTS`,
+  for the rest of the run. It is not run again if that is not clearly more than the JVM had (its default is a
+  quarter of the memory). To choose the heap yourself, set `MAVEN_OPTS=-Xmx<size>`. Gradle builds get the hint only.
 - Ctrl+C, closing the terminal, `kill` and the dashboard's cancel also stop the running build.
 - The tool's own steps between the builds print a line when one takes longer than 5 minutes (the function it is in);
   the Python stacks go to `logs/python-stall-stacks.log` every 10 minutes while one stalls.

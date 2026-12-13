@@ -37,11 +37,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.11"
+__version__ = "2.7.12"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.7.12", "Runs that did not finish, continued: a build JVM short of heap (OpenRewrite holds the whole project in "
+               "memory; the JVM's default heap is a quarter of the machine's memory) spends nearly all its time "
+               "collecting garbage - busy and silent, so it got up to 90 minutes. Once a build has been silent for 2 "
+               "minutes its JVMs are read with jstat: 85% of a minute in garbage collection with the heap 90% full "
+               "stops it as out of memory (after about 3 minutes). An OpenRewrite step that ran out of memory, that "
+               "way or with an OutOfMemoryError, runs again once with -Xmx of 60% of the memory in MAVEN_OPTS, for "
+               "the rest of the run"),
     ("2.7.11", "Runs that did not finish, continued: the entity model (fields and ids of the entity classes, which six "
                "fixers build in every step) scanned a whole Java file for fields once per class declared in it. One "
                "file of 400 entity classes took 19 s per build (the OpenJPA step 130 s, each post-fix step about 100 "
@@ -14553,6 +14560,15 @@ IDLE_TIMEOUT = 30 * 60          # --idle-timeout (minutes, 0 = never)
 # IDLE_CPU_WINDOW seconds) gets up to IDLE_BUSY_FACTOR times the limit; one that waits (a lock, a socket) is stopped.
 IDLE_CPU_WINDOW = 60
 IDLE_BUSY_FACTOR = 3
+# A JVM short of heap computes without printing too: nearly all its time goes to garbage collection, so it hardly gets on
+# (hours for minutes of work, often an OutOfMemoryError at the end). Once a command has been silent for GC_CHECK_AFTER
+# seconds, its JVMs are read with the JDK's jstat every GC_WINDOW seconds; one that spent GC_STARVING of a window
+# collecting garbage with its old generation GC_FULL percent full is stopped as out of memory (the OpenRewrite step
+# is then run again with more heap).
+GC_CHECK_AFTER = 120
+GC_WINDOW = 60
+GC_STARVING = 0.85
+GC_FULL = 90
 SMOKE_IDLE_TIMEOUT = 10 * 60    # the context smoke test: a context that prints nothing for 10 minutes is not starting
 BUILD_TIMEOUT = 0               # --build-timeout (minutes, 0 = no limit)
 HEARTBEAT = 5 * 60
@@ -14642,12 +14658,14 @@ def _ps_seconds(t: str) -> float:
     return secs + (int(days) * 86400 if days else 0)
 
 
-def _tree_cpu_seconds(proc: "subprocess.Popen") -> "float | None":
-    """CPU seconds the command and the processes it started have used so far (None when it cannot be told). Tells a
-    build that computes without printing (OpenRewrite applying recipes to a large project) from one that waits."""
+def _tree_processes(proc: "subprocess.Popen") -> "list[tuple[int, str, float]] | None":
+    """(pid, program name, CPU seconds used so far) of the command and the processes it started; None when it cannot be
+    told. The CPU time tells a build that computes without printing (OpenRewrite applying recipes to a large project)
+    from one that waits; the names find its JVMs."""
     try:
         if sys.platform.startswith("linux"):
-            total = 0
+            found = []
+            tck = os.sysconf("SC_CLK_TCK")
             for d in os.listdir("/proc"):
                 if not d.isdigit():
                     continue
@@ -14658,36 +14676,92 @@ def _tree_cpu_seconds(proc: "subprocess.Popen") -> "float | None":
                     continue
                 fields = st[st.rfind(")") + 2:].split()
                 if len(fields) > 14 and int(fields[2]) == proc.pid:     # its process group (_popen: a session of its own)
-                    total += sum(int(x) for x in fields[11:15])          # utime, stime, cutime, cstime
-            return total / os.sysconf("SC_CLK_TCK")
+                    found.append((int(d), st[st.find("(") + 1:st.rfind(")")],
+                                  sum(int(x) for x in fields[11:15]) / tck))   # utime, stime, cutime, cstime
+            return found
         if os.name == "posix":
-            out = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True, text=True, timeout=30,
+            out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,time=,comm="], capture_output=True, text=True, timeout=30,
                                  stdin=subprocess.DEVNULL).stdout
-            return sum(_ps_seconds(t) for g, t in (line.split() for line in out.splitlines() if len(line.split()) == 2)
-                       if g == str(proc.pid))
+            return [(int(f[0]), Path(f[3]).name, _ps_seconds(f[2])) for f in (line.split(None, 3) for line in out.splitlines())
+                    if len(f) == 4 and f[0].isdigit() and f[1] == str(proc.pid)]
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                               "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) "
-                              "$($_.UserModeTime + $_.KernelModeTime)\" }"],
+                              "$($_.UserModeTime + $_.KernelModeTime) $($_.Name)\" }"],
                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout
         kids: dict = {}
-        cpu: dict = {}
+        info: dict = {}
         for line in out.splitlines():
-            f = line.split()
-            if len(f) == 3 and all(x.isdigit() for x in f):
+            f = line.split(None, 3)
+            if len(f) >= 3 and all(x.isdigit() for x in f[:3]):
                 kids.setdefault(int(f[1]), []).append(int(f[0]))
-                cpu[int(f[0])] = int(f[2])
-        if proc.pid not in cpu:
+                info[int(f[0])] = (f[3].strip() if len(f) > 3 else "", int(f[2]) / 1e7)     # 100 ns units
+        if proc.pid not in info:
             return None
-        total, todo, seen = 0, [proc.pid], set()
+        found, todo, seen = [], [proc.pid], set()
         while todo:
             pid = todo.pop()
             if pid not in seen:
                 seen.add(pid)
-                total += cpu.get(pid, 0)
+                if pid in info:
+                    found.append((pid, *info[pid]))
                 todo += kids.get(pid, [])
-        return total / 1e7                                               # 100 ns units
+        return found
     except Exception:
         return None
+
+
+def _tree_cpu_seconds(proc: "subprocess.Popen") -> "float | None":
+    """CPU seconds the command and the processes it started have used so far (None when it cannot be told)."""
+    found = _tree_processes(proc)
+    return None if found is None else sum(cpu for _, _, cpu in found)
+
+
+def _jstat(env: dict) -> str:
+    """The JDK's jstat next to the java the build runs with ("" when there is none: a JRE, no JAVA_HOME)."""
+    home = env.get("JAVA_HOME")
+    for name in (("jstat.exe", "jstat") if os.name == "nt" else ("jstat",)):
+        if home and (Path(home) / "bin" / name).is_file():
+            return str(Path(home) / "bin" / name)
+    return shutil.which("jstat", path=env.get("PATH")) or ""
+
+
+def _gc_state(jstat: str, pid: int) -> "tuple[float, float] | None":
+    """(seconds the JVM has spent collecting garbage, old generation use in percent), read with jstat (from the JVM's
+    performance counters, nothing is attached); None when it cannot be read."""
+    try:
+        out = subprocess.run([jstat, "-gcutil", str(pid)], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = [l.split() for l in out.splitlines() if l.strip()]
+    for head, vals in zip(rows, rows[1:]):
+        if "GCT" in head and "O" in head and len(vals) == len(head):
+            row = dict(zip(head, vals))
+            try:                                            # a German locale prints 98,83
+                return float(row["GCT"].replace(",", ".")), float(row["O"].replace(",", "."))
+            except ValueError:
+                return None
+    return None
+
+
+def _starving_jvm(proc: "subprocess.Popen", env: dict, seen: dict, now: float) -> "str | None":
+    """Why the command is stopped when one of its JVMs is out of memory (GC_STARVING), else None. seen keeps the jstat
+    path and each JVM's last reading."""
+    if "jstat" not in seen:
+        seen["jstat"] = _jstat(env)
+    if not seen["jstat"]:
+        return None
+    for pid, name, _ in _tree_processes(proc) or []:
+        if not re.fullmatch(r"javaw?(?:\.exe)?", name, re.I):
+            continue
+        st = _gc_state(seen["jstat"], pid)
+        if st is None:
+            continue
+        last, seen[pid] = seen.get(pid), (now, *st)
+        if last and now > last[0] and st[0] - last[1] >= GC_STARVING * (now - last[0]) and st[1] >= GC_FULL:
+            return (f"out of memory - its JVM spent {min(1.0, (st[0] - last[1]) / (now - last[0])):.0%} of the last "
+                    f"{_minutes(now - last[0])} collecting garbage, with the heap {st[1]:.0f}% full")
+    return None
 
 
 def _append_thread_dumps(cwd: Path, log: Path, since: float):
@@ -14729,6 +14803,7 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
         reason = None
         scanned, env_hits, first_env, env_warned = start_size, 0, "", False
         cpu_probe, busy_said = None, False
+        gc_seen, gc_at = {}, 0.0
         try:
             while True:
                 try:
@@ -14743,7 +14818,11 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
                     cur = size
                 if cur != size:
                     size, last_growth, cpu_probe, busy_said = cur, now, None, False
-                if idle and now - last_growth > idle:
+                    gc_seen = {k: v for k, v in gc_seen.items() if k == "jstat"}
+                if now - last_growth >= GC_CHECK_AFTER and now - gc_at >= GC_WINDOW:
+                    gc_at = now
+                    reason = _starving_jvm(proc, env, gc_seen, now)
+                if not reason and idle and now - last_growth > idle:
                     if cpu_probe is None:
                         cpu = _tree_cpu_seconds(proc)
                         cpu_probe = (now, cpu)
@@ -14833,9 +14912,10 @@ def show_errors(log: Path, limit: int = 10):
     if any(re.search(r"Fatal error compiling.*NoClassDefFoundError: javax/", l) for l in all_lines):
         say("    hint: an annotation processor (or compiler plugin) is still built for javax - check <annotationProcessorPaths> and "
             "maven-processor-plugin dependencies for Boot 2-era versions (company processors: see the dependency plan)")
-    if any(re.search(r"OutOfMemoryError|GC overhead limit exceeded|Java heap space", l) for l in all_lines):
+    if any(_OOM_RX.search(l) for l in all_lines):
         say("    hint: the build JVM ran out of memory (OpenRewrite holds the whole project in memory) - give Maven more heap, "
-            "e.g. MAVEN_OPTS=\"-Xmx6g\" (or more on large projects), and re-run; the migration continues with this stage")
+            "e.g. MAVEN_OPTS=\"-Xmx8g\" (as much as the machine can spare; close other programs), and re-run; the "
+            "migration continues with this stage. Forked test JVMs take their heap from surefire's argLine instead")
     elif any("[spring-migrate] STOPPED" in l for l in all_lines):
         say("    hint: the log ends with the JVMs' thread dumps - the stack of the waiting thread shows what it waited for "
             "(a test, a database, a download). If the step was only slow, raise --idle-timeout; OpenRewrite on a large "
@@ -14869,6 +14949,66 @@ def rewrite_had_download_failures(log: Path) -> list[str]:
                 continue
         real.append(l[:200])
     return real[:5]
+
+
+_OOM_RX = re.compile(r"OutOfMemoryError|GC overhead limit exceeded|Java heap space|\[spring-migrate\] STOPPED: out of memory")
+
+
+def ran_out_of_memory(log: Path) -> bool:
+    """The last command in the log ran out of heap (an OutOfMemoryError, or stopped as starving: _starving_jvm)."""
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        return False
+    return bool(_OOM_RX.search(text.rsplit("\n$ ", 1)[-1]))
+
+
+def _physical_memory() -> int:
+    """Bytes of physical memory (0 when it cannot be told)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + \
+                           [(n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                                                              "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+            st = _Status()
+            st.dwLength = ctypes.sizeof(_Status)
+            return int(st.ullTotalPhys) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else 0
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=10,
+                                 stdin=subprocess.DEVNULL).stdout.strip()
+            return int(out) if out.isdigit() else 0
+        memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        for limit in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):   # a container's limit
+            try:
+                text = Path(limit).read_text().strip()
+            except OSError:
+                continue
+            if text.isdigit():
+                memory = min(memory, int(text))
+        return memory
+    except Exception:
+        return 0
+
+
+def raise_maven_heap(root: Path, env: dict, memory: int | None = None) -> str | None:
+    """After Maven's JVM ran out of heap: -Xmx of 60% of the physical memory in MAVEN_OPTS (the mvn script puts MAVEN_OPTS
+    after .mvn/jvm.config, so it wins), for this and all later builds of the run. Returns "old -> new" or None when that
+    would not be clearly more than the JVM had (its default is a quarter of the memory)."""
+    memory = memory if memory is not None else _physical_memory()
+    if memory <= 0:
+        return None
+    units = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
+    opts = (read(root / ".mvn" / "jvm.config") or "") + " " + env.get("MAVEN_OPTS", "")
+    xmx = re.findall(r"-Xmx(\d+)([kKmMgGtT]?)(?!\S)", opts)
+    had = int(xmx[-1][0]) * units[xmx[-1][1].lower()] if xmx else memory // 4
+    new = int(memory * 0.6) >> 30 << 30                     # whole GB
+    if new < had * 1.25:
+        return None
+    env["MAVEN_OPTS"] = (env.get("MAVEN_OPTS", "") + f" -Xmx{new >> 30}g").strip()
+    return f"{had / (1 << 30):.1f} GB -> {new >> 30} GB"
 
 
 GIT_TIMEOUT = 30 * 60
@@ -15182,6 +15322,11 @@ def cmd_migrate(a) -> int:
         recipes = [r for s in stages[1:] for r in s.recipes]
         arts = sorted({x for s in stages for x in s.artifacts})
         code = builder.rewrite("dry-run", recipes, arts, dry=True)
+        more = raise_maven_heap(root, builder.env) if code and builder.tool == "maven" and \
+            ran_out_of_memory(log_dir / "dry-run-rewrite.log") else None
+        if more:
+            say(f"[dry-run] OpenRewrite ran out of memory; running it again with more heap for Maven ({more})")
+            code = builder.rewrite("dry-run", recipes, arts, dry=True)
         patches = module_outputs(root, "target/rewrite/rewrite.patch", "build/reports/rewrite/rewrite.patch")
         for p in patches:
             shutil.copy(p, report_dir / "rewrite.patch")
@@ -15301,14 +15446,20 @@ def cmd_migrate(a) -> int:
                 for c in bump_boot(root, bv_new):
                     pre_changes.append(c)
                     say(f"  bump: {c}")
-            code, dl = 1, []
-            for attempt in range(1, a.retries + 2):
+            code, dl, heap_tried, more_heap = 1, [], False, None
+            for attempt in range(1, a.retries + 3):
                 code = builder.rewrite(st.key, st.recipes, st.artifacts, dry=False) if st.recipes else 0
                 dl = rewrite_had_download_failures(log_dir / f"{st.key}-rewrite.log") if st.recipes else []
                 if code == 0 and not dl:
                     break
-                # only repository/download problems are worth retrying; a build or recipe failure would fail again
-                last = attempt > a.retries or not dl
+                more_heap = None
+                if code != 0 and not dl and not heap_tried and builder.tool == "maven" and \
+                        ran_out_of_memory(log_dir / f"{st.key}-rewrite.log"):
+                    heap_tried = True
+                    more_heap = raise_maven_heap(root, builder.env)
+                # only repository/download problems are worth retrying, and a JVM out of memory once with more heap;
+                # a build or recipe failure would fail again
+                last = not more_heap and (attempt > a.retries or not dl)
                 if not a.no_git and not a.allow_dirty:
                     # the tree was clean when we started -> discard the partial edits; redo our pre-steps only for a retry,
                     # so a final failure leaves a clean tree that a re-run can start from
@@ -15321,6 +15472,10 @@ def cmd_migrate(a) -> int:
                             bump_boot(root, boot_version_for(st.bump_to))
                 if last:
                     break
+                if more_heap:
+                    say(f"[stage {st.key}] OpenRewrite ran out of memory; running it again with more heap for Maven "
+                        f"({more_heap} for the rest of this run; to choose it yourself, set MAVEN_OPTS=-Xmx<size>)")
+                    continue
                 say(f"[stage {st.key}] attempt {attempt} failed (repository/download problem); retrying in 30s")
                 time.sleep(30)
             if code != 0 or dl:

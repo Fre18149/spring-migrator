@@ -4426,6 +4426,63 @@ class HangGuardTest(unittest.TestCase):
         self.assertGreater(sm._ps_seconds("1-02:03:04.5"), 93784)
         self.assertEqual(65.25, sm._ps_seconds("1:05.25"))
 
+    def test_jvm_out_of_memory_is_stopped_and_gets_more_heap(self):
+        """A JVM short of heap spends nearly all its time collecting garbage: busy and silent, so it ran up to 90 minutes
+        before it was stopped. Its GC time (jstat) now stops it within minutes, and OpenRewrite runs again with more heap."""
+        import os
+        import types
+        from unittest import mock
+        table = ("  S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT   \n"
+                 "     -      -   0,00  99,17  40,68   6,43  18271    7,053   162    1,916  1348    0,240    9,208\n")
+        with mock.patch.object(sm.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=table)):
+            self.assertEqual((9.208, 99.17), sm._gc_state("jstat", 1))               # a German locale's commas
+        with mock.patch.object(sm.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="1 not found\n")):
+            self.assertIsNone(sm._gc_state("jstat", 1))
+
+        def starving(readings):
+            it = iter(readings)
+            with mock.patch.object(sm, "_tree_processes", lambda p: [(7, "sh", 0.0), (8, "java", 1.0)]), \
+                    mock.patch.object(sm, "_gc_state", lambda tool, pid: next(it)), \
+                    mock.patch.object(sm, "_jstat", lambda env: "jstat"):
+                seen = {}
+                self.assertIsNone(sm._starving_jvm(None, {}, seen, 100.0))         # the first reading
+                return sm._starving_jvm(None, {}, seen, 160.0)
+        self.assertIn("out of memory - its JVM spent 92% of the last 60 s", starving([(10.0, 99.0), (65.0, 99.5)]))
+        self.assertIsNone(starving([(10.0, 92.0), (14.0, 93.0)]))                  # a full heap, but little GC
+        self.assertIsNone(starving([(10.0, 50.0), (65.0, 55.0)]))                  # much GC, but room on the heap
+
+        old = sm.GC_CHECK_AFTER, sm.GC_WINDOW
+        log = Path(tempfile.mkdtemp()) / "x.log"
+        try:
+            sm.GC_CHECK_AFTER, sm.GC_WINDOW = 1, 1
+            import time
+            with mock.patch.object(sm, "_tree_processes", lambda p: [(p.pid, "java", 0.0)]), \
+                    mock.patch.object(sm, "_gc_state", lambda tool, pid: (time.time(), 99.0)), \
+                    mock.patch.object(sm, "_jstat", lambda env: "jstat"):
+                code, out = self.quiet(sm.run, [sys.executable, "-c", "print('[INFO] Running recipe', flush=True)\n"
+                                                "import time\ntime.sleep(60)"], Path("."), log, dict(os.environ))
+        finally:
+            sm.GC_CHECK_AFTER, sm.GC_WINDOW = old
+        self.assertEqual(sm.TIMEOUT_EXIT, code)
+        self.assertIn("STOPPED: out of memory - its JVM spent 100% of the last", log.read_text())
+        self.assertTrue(sm.ran_out_of_memory(log))
+        with log.open("a") as fh:
+            fh.write("\n$ mvn again\n[INFO] BUILD SUCCESS\n")
+        self.assertFalse(sm.ran_out_of_memory(log))                                  # only the last command counts
+
+        root = Path(tempfile.mkdtemp())
+        env = {}
+        self.assertEqual("4.0 GB -> 9 GB", sm.raise_maven_heap(root, env, 16 << 30))    # default: a quarter of 16 GB
+        self.assertEqual("-Xmx9g", env["MAVEN_OPTS"])
+        self.assertIsNone(sm.raise_maven_heap(root, env, 16 << 30))                  # it has 9 GB: nothing more to give
+        (root / ".mvn").mkdir()
+        (root / ".mvn" / "jvm.config").write_text("-Xmx2048m -Dfile.encoding=UTF-8\n")
+        env = {"MAVEN_OPTS": "-Dx=1"}
+        self.assertEqual("2.0 GB -> 4 GB", sm.raise_maven_heap(root, env, 8 << 30))
+        self.assertEqual("-Dx=1 -Xmx4g", env["MAVEN_OPTS"])                           # after jvm.config: it wins
+        self.assertIsNone(sm.raise_maven_heap(root, {"MAVEN_OPTS": "-Xmx12g"}, 16 << 30))
+        self.assertIsNone(sm.raise_maven_heap(root, {}, 0))                          # memory unknown
+
     def test_finished_build_returns_its_exit_code(self):
         import os
         log = Path(tempfile.mkdtemp()) / "x.log"
