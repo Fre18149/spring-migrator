@@ -981,8 +981,8 @@ textarea { font-family: var(--mono); font-size: 12px; min-height: 84px; resize: 
 .toast.on { opacity: 1; transform: none; }
 ::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 35%, transparent); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
-@media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } .jobs { max-height: 340px; } }
-@media (max-width: 760px) { .app { padding: 0 12px 16px; } .body2 { grid-template-columns: 1fr; } .steps { border-right: 0; border-bottom: 1px solid var(--border); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .log { height: 60vh; } }
+@media (max-width: 1100px) { .grid { grid-template-columns: minmax(0, 1fr); } .grid > * { min-width: 0; } .jobs { max-height: 340px; } }
+@media (max-width: 760px) { .app { padding: 0 12px 16px; } .body2 { grid-template-columns: minmax(0, 1fr); } .jobs .meta, .jobs .sub { overflow-wrap: anywhere; } .steps { border-right: 0; border-bottom: 1px solid var(--border); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .log { height: 60vh; } }
 </style>
 </head>
 <body>
