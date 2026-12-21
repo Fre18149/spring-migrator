@@ -5132,8 +5132,9 @@ public class Par {
     }
 """)
         dao, _, _ = self.run_twice(sm.fix_dropped_duplicates, pr)
-        self.assertIn(".setMaxResults(3).getResultStream().collect(Collectors.toList());", dao)
-        self.assertIn("return (List) q.getResultStream().collect(Collectors.toList());", dao)
+        self.assertIn('return Stream.of(em.createQuery("select k.par from Kid k", Par.class).setMaxResults(3).getResultStream())'
+                      ".flatMap(rows -> rows).collect(Collectors.toList());", dao)
+        self.assertIn("return (List) Stream.<Stream<?>>of(q.getResultStream()).flatMap(rows -> rows).collect(Collectors.toList());", dao)
         self.assertEqual(3, dao.count(".getResultList()"))
         self.assertIn("import java.util.stream.Collectors;", dao)
         pr.close()
@@ -5239,7 +5240,7 @@ public class Par {
         self.assertIn('cb.equal(r.join("par", JoinType.LEFT).get("name"), "a")', dao)
         self.assertIn('par == null ? cb.isNull(r.get("par")) : cb.equal(r.get("par"), par)', dao)
         self.assertIn('cb.like(r.get("num").as(String.class), "1%")', dao)
-        self.assertIn('q.select(r.join("par", JoinType.LEFT));\n        return em.createQuery(q).getResultStream().collect(Collectors.toList());', dao)
+        self.assertIn('q.select(r.join("par", JoinType.LEFT));\n        return Stream.of(em.createQuery(q).getResultStream()).flatMap(rows -> rows).collect(Collectors.toList());', dao)
         self.assertIn('q.select(r.get("name")).groupBy(r.get("name"), r.get("num")).orderBy(cb.asc(r.get("num")));', dao)
         self.assertIn("import javax.persistence.criteria.JoinType;", dao)
         pr.close()
@@ -5276,9 +5277,13 @@ public class Par {
         kid = self.KID.replace("    private boolean flag;", "    private char kind;\n    @Column(name = \"C\") private Character other;")
         for url, n in (("jdbc:oracle:thin:@x", 2), ("jdbc:db2://x", 0)):
             pr = Project({"pom.xml": pom(), "src/main/java/a/Kid.java": kid,
+                          "src/main/java/a/Dao.java": "package a;\nclass Dao {\n    void a() {\n        em.createQuery(\"select k from Kid k where "
+                                                      "k.kind = 'A' or k.other in ('B', 'C') or k.name = 'D'\");\n    }\n}\n",
                           "src/main/resources/application.properties": f"spring.datasource.url={url}\n"})
             sm.fix_char_columns(pr.root)
             t = pr["src/main/java/a/Kid.java"]
+            self.assertIn("k.kind = 65 or k.other in (66, 67) or k.name = 'D'" if n else "k.kind = 'A' or k.other in ('B', 'C')",
+                          pr["src/main/java/a/Dao.java"])
             self.assertEqual(n, t.count("@Convert(converter = CharAsNumber.class)"))
             self.assertEqual(n > 0, any(p.name == "CharAsNumber.java" for p in pr.root.rglob("*.java")))
             self.assertEqual([], sm.fix_char_columns(pr.root)[0])

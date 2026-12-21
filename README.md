@@ -449,8 +449,8 @@ generated - each `update`/`catchup` run removes it again once the code no longer
 - *Bulk updates* - entities changed by JPQL or native `UPDATE ... SET` get `@DynamicUpdate` (OpenJPA wrote only changed
   columns; Hibernate would overwrite the bulk-updated columns with the loaded values) - only these, not every entity.
 - *`equals()` with `getClass()`* on entities -> `Hibernate.getClass(this) != Hibernate.getClass(o)` (a proxy's class is a
-  subclass: an entity was not equal to its own proxy). `final` entities/methods are only reported: Hibernate then makes no
-  proxies and loads such references at once (removing `final` would switch on lazy proxies).
+  subclass: an entity was not equal to its own proxy). `final` is removed from entities and their methods: Hibernate
+  makes no proxies for them and loads every lazy reference to them at once (OpenJPA loaded them lazily).
 - *Ids* - `em.find(X.class, 10000L)` where the id of X is `Short`/`Integer`: the literal gets the id's type, a `Long`
   variable or getter is converted (`id.shortValue()`, `(short) id`) - Hibernate throws `TypeMismatchException`, OpenJPA
   converted.
@@ -463,7 +463,31 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   dropped.
 - *Fetch plans* - a fetch group added to a query (`q.unwrap(OpenJPAQuery.class).getFetchPlan().addFetchGroup("g")`) ->
   the JPA load graph hint with the entity graph of the same name (OpenJPA adds the group to the default fetch group -
-  the semantics of a load graph). `@Dependent` on a `@ManyToOne`/`@ManyToMany` -> `cascade = CascadeType.REMOVE`.
+  the semantics of a load graph). Several groups and single fields (`addField(X.class, "a")`) become one
+  `createEntityGraph(X.class)` with all their attributes; on an `EntityManager` every query and `find()` that follows in
+  the block gets the graph, up to `removeFetchGroup`/`popFetchPlan`. `@Dependent` on a `@ManyToOne`/`@ManyToMany` -> `cascade = CascadeType.REMOVE`.
+- *Entity classes* - what OpenJPA's enhancer took care of: a missing no-argument constructor is added; `NULL` in the column
+  of a primitive attribute reads as 0/false (the field becomes the wrapper, the accessors keep the primitive, the row keeps
+  its `NULL`); `java.util.Date` attributes are plain dates after loading, not `java.sql.Timestamp`; setters of
+  `orphanRemoval` collections change the managed collection instead of replacing it; collections copied from one entity to
+  another are copies; an embedded object whose columns are all null is an object without values, also when its class has
+  initial values or a private constructor; collections inside an embeddable get OpenJPA's table name; `char` attributes
+  outside DB2 go through a converter (OpenJPA stored their number).
+- *`merge()` of an object the code built itself* (request body, mapper, `new X()` + `setId`) - OpenJPA kept the columns of
+  attributes that are null, Hibernate writes the nulls: generated `MergeValues.keepUnset(em, x)` keeps them.
+- *Rows with a null reference* - `select k.parent from Kid k`, `order by k.parent.id` and `k.parent.name = 'x' or ...` keep the
+  rows without a parent in OpenJPA (outer join), Hibernate's implicit inner join drops them: written as `left join`. A list
+  of entities has one element per row (Hibernate 6/7 return each entity once): read through `getResultStream()`. Criteria
+  queries likewise (`join("parent", JoinType.LEFT)`, `cb.equal(x, null)` -> `isNull`, `distinct` ordered by another value).
+- *Calculated values* - `k.num * 2`, `case ... then 1 else 0 end`, `mod()`, `size()` are `Long` in OpenJPA, `Integer` in Hibernate;
+  `1.5` is a `BigDecimal`, not a `Double`: the query says so (`cast(.. as long)`, `1.5BD`). `like` on a number, `{d '...'}` and
+  an unused entity in the `from` clause are rewritten too.
+- *Null* - `= :p` matches null where null can arrive (followed through the callers, `orElse(null)`,
+  `@RequestParam(required = false)`), for entities, enums and booleans too; `em.find(X.class, id)` with an id that can be null
+  returns null instead of failing.
+- *Duplicate keys* - `catch (EntityExistsException e)` also catches Hibernate's `ConstraintViolationException`.
+- *Queries are found* in annotations, `orm.xml`, constants, local variables (also built with `+=` or a `StringBuilder`) and in
+  calls of your own methods that run the query passed to them.
 - *Lombok* - `@EqualsAndHashCode(doNotUseGetters = true)` on entities: removed (the fields of a proxy are null).
 - *Tests* that expect OpenJPA's exception texts ("... but expected unique result") get the part Hibernate 5.6 and 6/7
   share ("did not return a unique result" / "found for query"); unclear ones are reported. Assertions that a lazy
@@ -686,10 +710,10 @@ with file:line, the report repeats them, and a leftover reference fails the stag
   `password` and `implicit` grants in the authorization server (removed from OAuth 2.1; the clients are migrated without
   them), JDBC client/token stores, `TokenEnhancer`s, signing keys built by your own `KeyPair` code
 * OpenJPA: a custom `DBDictionary` (port what it changes to a Hibernate `Dialect` or `StatementInspector`), the
-  `InverseManager` (Hibernate does not keep both sides of a relation in sync), fetch plans set on the whole
-  `EntityManager` that also apply to queries, embeddables with primitive or preset attributes that can be all null, null
-  parameters that only show at runtime (a variable that happens to be null), `char` attributes on databases other than DB2
-  (OpenJPA stores them as numbers there), collections inside an embeddable (default table name), `final` entities and sorting through a `TreeSet` with a comparator (reported, see above), early
+  `InverseManager` (Hibernate does not keep both sides of a relation in sync), sorting through a `TreeSet` with a comparator,
+  repository methods that can find the same entity several times where the size of the list matters, `java.util.Date`
+  values selected by a query (Hibernate returns `java.sql.Date`/`Timestamp`), `merge()` of a row that was deleted meanwhile
+  (OpenJPA: `OptimisticLockException`, Hibernate can insert it again), attributes mapped on getters where a fix needs the field, early
   persists the analysis cannot move safely (reported with the reason)
 * code you cannot change: internal or third-party jars without a Jakarta version (detected after the last stage) and
   shared company libraries - the tool picks the version built for each Boot line (see above), it does not edit their code

@@ -37,11 +37,20 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.9.0", "OpenJPA -> Hibernate, the remaining differences found by running the same code on both. Entities: missing "
+              "constructors, NULL in primitive attributes, java.util.Date values, orphanRemoval setters, shared collections, "
+              "embedded objects with initial values, collections in embeddables, final classes, char columns outside DB2, no "
+              "foreign keys in generated schemas. merge() of objects the code built itself keeps unset columns; early persists "
+              "look into the methods called in between. Queries: rows with a null reference and repeated entities stay in the "
+              "result, calculated numbers keep their type, null for entity/enum/boolean parameters, like on numbers, date "
+              "escapes, unused from entries, criteria queries; also for queries in local variables, built from parts or passed "
+              "to your own query methods. find() without an id, several fetch groups and EntityManager fetch plans, timestamp "
+              "versions in bulk updates, catch (EntityExistsException)"),
     ("2.8.0", "OpenJPA -> Hibernate, differences found by running the same code on both: ids allocated in blocks "
               "continue without collisions (hibernate.id.optimizer.pooled.preferred=pooled-lo; Hibernate's default read "
               "OpenJPA's counter as the end of a block and handed out ids that exist); OpenJPA's default table and column "
@@ -13994,15 +14003,34 @@ def _variable_set_parameters(mask: str, var: str, start: int, end: int) -> list[
     return out
 
 
+_BLOCKS: list = [("", [], [])]
+_BRACES = re.compile(r"[{}]")
+
+
 def _block_end(mask: str, i: int) -> int:
-    depth = 0
-    for j in range(i, len(mask)):
-        if mask[j] == "{":
-            depth += 1
-        elif mask[j] == "}":
-            depth -= 1
-            if depth < 0:
-                return j
+    """The closing brace of the block around position i (the end of the source without one). The braces of the last
+    source are kept: one pass instead of a walk per call."""
+    src, at, ends = _BLOCKS[0]
+    if src is not mask:
+        at, ends, stack = [], [], []                  # ends[k]: end of the block around the text after brace k
+        found = [(m.start(), m.group()) for m in re.finditer(r"[{}]", mask)]
+        closes = _bracket_closes(mask, "{}")
+        for pos, ch in found:
+            if ch == "{":
+                stack.append(closes.get(pos, len(mask)))
+            elif stack:
+                stack.pop()
+            at.append(pos)
+            ends.append(stack[-1] if stack else None)
+        _BLOCKS[0] = (mask, at, ends)
+    k = bisect.bisect_left(at, i) - 1
+    if k >= 0 and ends[k] is not None:
+        return ends[k]
+    depth = 0                                         # outside every block: the next brace that closes nothing
+    for m in _BRACES.finditer(mask, max(i, 0)):
+        depth += 1 if m.group() == "{" else -1
+        if depth < 0:
+            return m.start()
     return len(mask)
 
 
@@ -15964,7 +15992,8 @@ def _may_repeat(query: str, model: "EntityModel") -> bool:
 
 def _result_stream_edits(t: str, mask: str, m, c: int, typed: bool, edits: list, imports: set, lines: list):
     """getResultList() of the query created by the call m (closing parenthesis at c), also through the variable the query
-    is assigned to -> getResultStream().collect(Collectors.toList())."""
+    is assigned to -> every element of getResultStream(). flatMap closes the stream: Hibernate 6/7 otherwise keep the
+    statement of each query open until the transaction ends (DB2 runs out of cursors, SQLCODE -805)."""
     start = max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1
     am = re.match(r"\s*(?:([\w$.]+(?:\s*<[^;{}()=]*>)?)\s+)?(\w+)\s*=(?!=)", mask[start:m.start()])
     semi = mask.find(";", c)
@@ -15983,19 +16012,16 @@ def _result_stream_edits(t: str, mask: str, m, c: int, typed: bool, edits: list,
             if not cm or e < o:
                 break
             if cm.group(1) == "getResultList":
-                new = ".getResultStream().collect(Collectors.toList())"
                 ws = re.match(r"\s*", mask[at:]).end()
-                if not typed:
-                    if begin is None:
-                        rm = re.search(r"[\w$.]+(?:\s*\(\s*\))?\s*$", mask[start:m.start()])
-                        begin = start + rm.start() if rm else None
-                    if begin is None:
-                        break
-                    if not re.search(r"\(\s*(?:[\w.]+\.)?(?:List|Collection|Iterable)\s*(?:<[^()]*>)?\s*\)\s*$", mask[start if begin > start else 0:begin]):
-                        chained = re.match(r"\s*\.", mask[e + 1:])
-                        edits.append((begin, begin, "((List) " if chained else "(List) "))
-                        new += ")" if chained else ""
-                        imports.add("java.util.List")
+                if begin is None:
+                    rm = re.search(r"[\w$.]+(?:\s*\(\s*\))?\s*$", mask[start:m.start()])
+                    begin = start + rm.start() if rm and rm.group(0)[0] != "." else None
+                if begin is None:
+                    break
+                chained = not typed and re.match(r"\s*\.", mask[e + 1:])
+                edits.append((begin, begin, "Stream.of(" if typed else ("(" if chained else "") + "(List) Stream.<Stream<?>>of("))
+                new = ".getResultStream()).flatMap(rows -> rows).collect(Collectors.toList())" + (")" if chained else "")
+                imports |= {"java.util.stream.Stream"} | (set() if typed else {"java.util.List"})
                 edits.append((at + ws, e + 1, new))
                 imports.add("java.util.stream.Collectors")
                 lines.append(t.count("\n", 0, at + ws) + 1)
@@ -16054,7 +16080,7 @@ def fix_dropped_duplicates(root: Path) -> tuple[list[str], list[str]]:
             _result_stream_edits(t, mask, m, c, typed, edits, imports, lines)
         if edits:
             write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
-            changes.append(f"{rel(p, root)}: line {', '.join(map(str, sorted(set(lines))))}: getResultList() -> getResultStream().collect(..) - "
+            changes.append(f"{rel(p, root)}: line {', '.join(map(str, sorted(set(lines))))}: getResultList() -> the rows of getResultStream() - "
                            f"Hibernate 6/7 lists return each entity once, OpenJPA one element per row")
     return changes, todo
 
@@ -16695,6 +16721,30 @@ public class CharAsNumber implements AttributeConverter<Character, Integer> {{
 """
 
 
+def _char_literals_as_numbers(root: Path) -> list[str]:
+    """`x.kind = 'A'` -> `x.kind = 65` for the attributes with the converter: Hibernate accepts a literal of the column's
+    type only."""
+    model, changes = EntityModel(root), []
+    for p, t, sites in _all_query_files(root, r"'[^'\\]'"):
+        edits = []
+        for s in sites:
+            q, aliases, qe = s["query"], _jpql_aliases(s["query"], model), []
+            um = re.match(r"\s*(?:update|delete\s+from)\s+([\w.]+)\s+(?:as\s+)?(?!set\b|where\b)(\w+)", q, re.I)
+            if um and um.group(1).rsplit(".", 1)[-1] in model.entity:
+                aliases[um.group(2)] = model.entity[um.group(1).rsplit(".", 1)[-1]]
+            for m in re.finditer(_JPQL_PATH + r"\s*(?:=|<>|!=|<=?|>=?|\b(?:not\s+)?in\s*\()\s*('[^'\\]'(?:\s*,\s*'[^'\\]')*)", q, re.I):
+                owner = model.path_type(aliases, m.group(1).rsplit(".", 1)[0]) if m.group(1).count(".") > 1 else (aliases.get(m.group(1).split(".")[0]),)
+                if owner and owner[0] and "CharAsNumber" in model.annotations(owner[0].rsplit(".", 1)[-1], m.group(1).rsplit(".", 1)[1]):
+                    qe += [(m.start(2) + x.start(), m.start(2) + x.end(), str(ord(x.group(1)))) for x in re.finditer(r"'(.)'", m.group(2))]
+            fe = _site_edits(s, qe) if qe else None
+            if fe:
+                edits += fe
+                changes.append(f"{rel(p, root)}:{s['line']}: JPQL character literal of a CharAsNumber attribute -> its number")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    return changes
+
+
 def fix_char_columns(root: Path) -> tuple[list[str], list[str]]:
     """char attributes: OpenJPA stores their number in an INTEGER column on every database but DB2, Hibernate the character.
     An attribute converter keeps the existing columns."""
@@ -16732,6 +16782,7 @@ def fix_char_columns(root: Path) -> tuple[list[str], list[str]]:
     if changes:
         place[0].mkdir(parents=True, exist_ok=True)
         write_file(place[0] / "CharAsNumber.java", _CHAR_CONVERTER.format(pkg=place[1], jpa=persistence_pkg(hits[0][1])))
+        changes += _char_literals_as_numbers(root)
     write_state(root, char_columns=True)
     return changes, []
 
