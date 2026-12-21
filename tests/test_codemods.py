@@ -1941,8 +1941,8 @@ class STest {
         self.assertIn("Hibernate.getClass(this) != Hibernate.getClass(o)", e)
         self.assertIn("other.getClass() != null", e)                                 # other objects: untouched
         self.assertIn("import org.hibernate.Hibernate;", e)
-        self.assertIn("public final List<Kind> getKinder()", e)                     # final is only reported
-        self.assertTrue(any("has final methods" in x for x in todo))
+        self.assertIn("public List<Kind> getKinder()", e)
+        self.assertFalse(any("has final methods" in x for x in todo))
         self.assertIn("    @OrderBy\n    @OneToMany(mappedBy = \"t\")\n    private List<Kind> kinder;", e)
         self.assertEqual(e.count("@OrderBy"), 2)
         s = pr["src/main/java/a/svc/S.java"]
@@ -4376,7 +4376,7 @@ class FetchJoinTest(unittest.TestCase):
         self.assertIn('query = "select distinct p from Pa p left join fetch p.chs where p.name = :n", hints = ' + hint + ')', pa)
         self.assertIn('<query>select distinct p from Pa p join fetch p.chs</query>\n'
                       '    <hint name="hibernate.query.passDistinctThrough" value="false"/>\n  </named-query>', orm)
-        self.assertEqual(len(changes), 10, changes)
+        self.assertEqual(len(changes), 11, changes)
         self.assertEqual(len(todo), 1, todo)
         self.assertIn("ALL fetches a collection", todo[0])
         before = self.files(pr)
@@ -4384,7 +4384,7 @@ class FetchJoinTest(unittest.TestCase):
         self.assertEqual(before, self.files(pr))
         # Hibernate 6 returns each entity once by itself: distinct and hint go again
         changes, _ = sm.fix_fetch_join_distinct(pr.root)
-        self.assertEqual(len(changes), 10, changes)
+        self.assertEqual(len(changes), 11, changes)
         self.assertEqual(after_a, self.files(pr))
         pr.close()
 
@@ -4916,15 +4916,20 @@ public class Adr {
         self.assertIn("void loaded() {\n        if (adr == null) {\n            adr = new Adr();\n        }\n        name = ", got)
         pr.close()
 
-    def test_embedded_objects_that_would_be_written_back_are_reported(self):
-        for member, why in (("    private int cnt;\n", "primitive"), ("    private String s = \"x\";\n", "initial value"),
-                            ("    private Adr() {\n    }\n", "not accessible"),
-                            ("    public Adr(String s) {\n        street = s;\n    }\n", "not accessible"),
-                            ("    public Adr() {\n        street = \"x\";\n    }\n", "constructor sets")):
+    def test_embedded_objects_without_a_usable_empty_object(self):
+        for member, why in (("    private int cnt;\n", "primitive"),
+                            ("    public Adr(String s) {\n        street = s;\n    }\n", "no usable no-argument constructor")):
             pr, _, todo = self.run_all({"src/main/java/a/Adr.java": self.ADR % member})
             self.assertNotIn("PostLoad", pr["src/main/java/a/P.java"], member)
             self.assertEqual(1, len(todo), member)
             self.assertIn(why, todo[0])
+            pr.close()
+        for member, unset in (("    private String s = \"x\";\n", "value.s = null;"), ("    private Adr() {\n    }\n", "value = new Adr();"),
+                              ("    public Adr() {\n        street = \"x\";\n    }\n", "value.street = null;")):
+            pr, _, todo = self.run_all({"src/main/java/a/Adr.java": self.ADR % member})
+            self.assertEqual([], todo)
+            self.assertIn("adr = Adr.orEmpty(adr);", pr["src/main/java/a/P.java"], member)
+            self.assertIn(unset, pr["src/main/java/a/Adr.java"])
             pr.close()
 
     def test_bulk_updates_increment_the_version(self):
@@ -5002,10 +5007,370 @@ public class Dao {
         self.assertIn('"select p from P p where (p.amt = ?2 or p.amt is null and cast(?2 as long) is null) and p.name = ?1"', repo)
         self.assertIn('(:n is null or p.name = :n)"', repo)
         self.assertIn('where p.name = :n")', repo)
-        self.assertIn("p.flag = :f\"", repo)
-        self.assertEqual(1, len([x for x in todo if "p.flag = :f" in x]))
+        self.assertIn('(p.flag = :f or p.flag is null and cast(:f as integer) is null)"', repo)
+        self.assertEqual([], todo)
         self.assertIn('where (p.amt = :amt or p.amt is null and cast(:amt as long) is null)"', dao)
         self.assertIn("set p.amt = :x, p.ver = 0 where p.id = 1", dao)
+        pr.close()
+
+
+class QueryMeaningTest(unittest.TestCase):
+    """JPQL and Criteria queries that mean something else on Hibernate than on OpenJPA."""
+
+    KID = """package a;
+import javax.persistence.*;
+@Entity
+public class Kid {
+    @Id private Long id;
+    private String name;
+    private Integer num;
+    private boolean flag;
+    @Enumerated(EnumType.STRING)
+    private Art art;
+    @ManyToOne(fetch = FetchType.LAZY)
+    private Par par;
+    @ManyToOne(optional = false)
+    private Par must;
+    public Long getId() { return id; }
+    public Long getParentId() { return null; }
+}
+"""
+    PAR = """package a;
+import javax.persistence.*;
+@Entity
+public class Par {
+    @Id private Long id;
+    private String name;
+    private Long other;
+    @OneToMany(mappedBy = "par") private List<Kid> kids;
+    public Long getOther() { return other; }
+}
+"""
+
+    def project(self, body, **extra):
+        return Project({"pom.xml": pom(), "src/main/java/a/Kid.java": self.KID, "src/main/java/a/Par.java": self.PAR,
+                        "src/main/java/a/Art.java": "package a;\npublic enum Art { X, Y }\n",
+                        "src/main/java/a/Dao.java": "package a;\nimport javax.persistence.*;\nimport java.util.*;\npublic class Dao {\n"
+                                                    "    private EntityManager em;\n" + body + "}\n", **extra})
+
+    def run_twice(self, fixer, pr):
+        changes, todo = fixer(pr.root)
+        once = pr["src/main/java/a/Dao.java"]
+        again, _ = fixer(pr.root)
+        self.assertEqual([], again)
+        self.assertEqual(once, pr["src/main/java/a/Dao.java"])
+        return once, changes, todo
+
+    def test_null_references_stay_in_the_result(self):
+        pr = self.project("""    void a(String x) {
+        em.createQuery("select k.par from Kid k where k.name = :n order by k.id", Par.class);
+        em.createQuery("select k.id, k.par from Kid k");
+        em.createQuery("select new a.Dto(k.id, k.par) from Kid k");
+        em.createQuery("select k from Kid k where k.par.name = 'a' or k.id = 1");
+        em.createQuery("select k from Kid k where k.flag = true and (k.par.name like 'a%' or k.name is null)");
+        String jpql = "select k from Kid k";
+        jpql += " where k.par.name = :n or k.num = 2";
+        em.createQuery(jpql, Kid.class);
+        em.createQuery("select k.id from Kid k order by k.par");
+        query("select k.par from Kid k where k.num > 1");
+    }
+    void keep() {
+        em.createQuery("select k.must from Kid k");
+        em.createQuery("select k from Kid k where k.par.name = 'a' and k.id = 1");
+        em.createQuery("select k.par from Kid k where k.par.name = 'a'");
+        em.createQuery("select k.par, count(k) from Kid k group by k.par");
+        em.createQuery("select k from Kid k where k.par.name = 'a' and (k.par.name = 'b' or k.id = 1)");
+        em.createNativeQuery("select k.par from Kid k");
+    }
+    List query(String q) {
+        return em.createQuery(q).getResultList();
+    }
+""")
+        keep = pr["src/main/java/a/Dao.java"].split("void keep()")[1]
+        dao, changes, todo = self.run_twice(sm.fix_null_navigation, pr)
+        self.assertEqual([], todo)
+        self.assertEqual(keep, dao.split("void keep()")[1])
+        for q in ("select k_par from Kid k left join k.par k_par where k.name = :n order by k.id",
+                  "select k.id, k_par from Kid k left join k.par k_par",
+                  "select new a.Dto(k.id, k_par) from Kid k left join k.par k_par",
+                  "select k from Kid k left join k.par k_par where k_par.name = 'a' or k.id = 1",
+                  "select k from Kid k left join k.par k_par where k.flag = true and (k_par.name like 'a%' or k.name is null)",
+                  "select k from Kid k left join k.par k_par\"", " where k_par.name = :n or k.num = 2",
+                  "select k.id from Kid k left join k.par k_par order by k_par.id",
+                  "select k_par from Kid k left join k.par k_par where k.num > 1"):
+            self.assertIn(q, dao)
+        pr.close()
+
+    def test_unused_range_variable(self):
+        pr = self.project("""    void a() {
+        em.createQuery("select count(k) from Kid k, Par p where k.id > 1");
+        em.createQuery("select k from Kid k, Par p where k.par = p");
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_null_navigation, pr)
+        self.assertIn('"select count(k) from Kid k where k.id > 1"', dao)
+        self.assertIn('"select k from Kid k, Par p where k.par = p"', dao)
+        pr.close()
+
+    def test_every_row_stays_in_the_list(self):
+        pr = self.project("""    List<Par> a() {
+        return em.createQuery("select k.par from Kid k", Par.class).setMaxResults(3).getResultList();
+    }
+    List b() {
+        Query q = em.createQuery("select p from Par p join p.kids k");
+        q.setMaxResults(2);
+        return q.getResultList();
+    }
+    List<Kid> c() {
+        return em.createQuery("select k from Kid k join k.par p", Kid.class).getResultList();
+    }
+    List<Par> d() {
+        return em.createQuery("select distinct p from Par p join p.kids k", Par.class).getResultList();
+    }
+    List<Par> e() {
+        return em.createQuery("select p from Par p join fetch p.kids", Par.class).getResultList();
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_dropped_duplicates, pr)
+        self.assertIn(".setMaxResults(3).getResultStream().collect(Collectors.toList());", dao)
+        self.assertIn("return (List) q.getResultStream().collect(Collectors.toList());", dao)
+        self.assertEqual(3, dao.count(".getResultList()"))
+        self.assertIn("import java.util.stream.Collectors;", dao)
+        pr.close()
+
+    def test_value_types(self):
+        pr = self.project("""    void a() {
+        em.createQuery("select k.id, k.num * 2, k.num + k.num, size(k.par.kids) from Kid k");
+        em.createQuery("select case when k.flag = true then 1 else 0 end as f from Kid k", Long.class);
+        em.createQuery("select mod(k.num, 2) from Kid k", Integer.class);
+        em.createQuery("select k.num * 1.5, avg(k.num * 2) from Kid k");
+        em.createQuery("select sum(k.num * 2), k.name from Kid k group by k.name");
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_jpql_value_types, pr)
+        self.assertIn('"select k.id, cast(k.num * 2 as long), k.num + k.num, cast(size(k.par.kids) as long) from Kid k"', dao)
+        self.assertIn('"select cast(case when k.flag = true then 1 else 0 end as long) as f from Kid k"', dao)
+        self.assertIn('"select mod(k.num, 2) from Kid k", Integer.class', dao)
+        self.assertIn('"select k.num * 1.5BD, cast(avg(k.num * 2) as long) from Kid k"', dao)
+        self.assertIn('"select sum(k.num * 2), k.name from Kid k group by k.name"', dao)
+        pr.close()
+
+    def test_like_and_literals(self):
+        pr = self.project("""    void a() {
+        em.createQuery("select k from Kid k where k.num like '1%' and k.name like 'a%'");
+        em.createQuery("select k from Kid k where k.name > {d '2020-01-31'} or k.name = {ts '2020-01-31 10:00:00'}");
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_like_on_numbers, pr)
+        self.assertIn("where cast(k.num as string) like '1%' and k.name like 'a%'", dao)
+        dao, _, _ = self.run_twice(sm.fix_jdbc_escape_literals, pr)
+        self.assertIn("k.name > cast('2020-01-31' as date) or k.name = cast('2020-01-31 10:00:00' as timestamp)", dao)
+        pr.close()
+
+    def test_null_parameters_of_entities_and_enums(self):
+        pr = self.project("""    void a(Par par, Art art) {
+        em.createQuery("select k from Kid k where k.par = :p").setParameter("p", par);
+        em.createQuery("select k from Kid k where k.art = :a").setParameter("a", art);
+    }
+    void b(Par par) {
+        if (par == null) {
+            return;
+        }
+        em.createQuery("select k from Kid k where k.id = 1 and k.par = :p").setParameter("p", par);
+    }
+    void c() {
+        a(null, null);
+        b(null);
+    }
+""")
+        dao, _, todo = self.run_twice(sm.fix_null_query_parameters, pr)
+        self.assertEqual([], todo)
+        self.assertIn('where (k.par = :p or k.par is null and :pIsNull = 1)").setParameter("p", par).setParameter("pIsNull", par == null ? 1 : 0);', dao)
+        self.assertIn("where (k.art = :a or k.art is null and cast(:a as string) is null)", dao)
+        self.assertIn('where k.id = 1 and k.par = :p"', dao)
+        pr.close()
+
+    def test_find_without_an_id(self):
+        pr = self.project("""    Kid a(Long id, Par p, Kid k) {
+        Kid x = em.find(Kid.class, id);
+        Par y = em.find(Par.class, p.getOther());
+        Kid z = em.find(Kid.class, k.getId());
+        return em.find(Kid.class, id);
+    }
+    Kid b(Long id) {
+        return id == null ? null : em.find(Kid.class, id);
+    }
+    void c() {
+        a(null, null, null);
+        b(null);
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_null_lookups, pr)
+        self.assertIn("Kid x = id == null ? null : em.find(Kid.class, id);", dao)
+        self.assertIn("Par y = p.getOther() == null ? null : em.find(Par.class, p.getOther());", dao)
+        self.assertIn("Kid z = em.find(Kid.class, k.getId());", dao)
+        self.assertEqual(3, dao.count("id == null ? null : em.find(Kid.class, id)"))
+        pr.close()
+
+    def test_criteria(self):
+        pr = self.project("""    List<Kid> a(CriteriaBuilder cb, Par par) {
+        CriteriaQuery<Kid> q = cb.createQuery(Kid.class);
+        Root<Kid> r = q.from(Kid.class);
+        q.where(cb.or(cb.equal(r.get("par").get("name"), "a"), cb.equal(r.get("name"), "b")), cb.equal(r.get("par"), par), cb.like(r.<String>get("num"), "1%"));
+        return em.createQuery(q).getResultList();
+    }
+    List<Object> b(CriteriaBuilder cb) {
+        CriteriaQuery<Object> q = cb.createQuery();
+        Root<Kid> r = q.from(Kid.class);
+        q.select(r.get("par"));
+        return em.createQuery(q).getResultList();
+    }
+    List<String> d(CriteriaBuilder cb) {
+        CriteriaQuery<String> q = cb.createQuery(String.class);
+        Root<Kid> r = q.from(Kid.class);
+        q.select(r.get("name")).distinct(true).orderBy(cb.asc(r.get("num")));
+        return em.createQuery(q).getResultList();
+    }
+    void c() {
+        a(null, null);
+    }
+""")
+        dao, _, _ = self.run_twice(sm.fix_criteria_nulls, pr)
+        self.assertIn('cb.equal(r.join("par", JoinType.LEFT).get("name"), "a")', dao)
+        self.assertIn('par == null ? cb.isNull(r.get("par")) : cb.equal(r.get("par"), par)', dao)
+        self.assertIn('cb.like(r.get("num").as(String.class), "1%")', dao)
+        self.assertIn('q.select(r.join("par", JoinType.LEFT));\n        return em.createQuery(q).getResultStream().collect(Collectors.toList());', dao)
+        self.assertIn('q.select(r.get("name")).groupBy(r.get("name"), r.get("num")).orderBy(cb.asc(r.get("num")));', dao)
+        self.assertIn("import javax.persistence.criteria.JoinType;", dao)
+        pr.close()
+
+    def test_duplicate_key_catches(self):
+        body = """    void a(Kid k) {
+        try {
+            em.flush();
+        } catch (EntityExistsException e) {
+            log(e);
+        }
+        try {
+            em.flush();
+        } catch (EntityExistsException e) {
+            log(e);
+        } catch (RuntimeException e) {
+            log(e);
+        }
+    }
+"""
+        pr = self.project(body)
+        dao, _, _ = self.run_twice(sm.fix_entity_exists_catches, pr)
+        self.assertIn("} catch (PersistenceException e) {\n            if (!(e instanceof EntityExistsException || e instanceof ConstraintViolationException "
+                      "|| e.getCause() instanceof ConstraintViolationException)) {\n                throw e;", dao)
+        self.assertEqual(1, dao.count("catch (EntityExistsException e)"))
+        for f in ("Dao", "Kid", "Par"):
+            path = pr.root / f"src/main/java/a/{f}.java"
+            path.write_text(path.read_text().replace("javax.persistence", "jakarta.persistence"))
+        dao, _, _ = self.run_twice(sm.fix_entity_exists_catches, pr)
+        self.assertEqual(1, dao.count("catch (EntityExistsException | ConstraintViolationException e)"))
+        pr.close()
+
+    def test_char_columns(self):
+        kid = self.KID.replace("    private boolean flag;", "    private char kind;\n    @Column(name = \"C\") private Character other;")
+        for url, n in (("jdbc:oracle:thin:@x", 2), ("jdbc:db2://x", 0)):
+            pr = Project({"pom.xml": pom(), "src/main/java/a/Kid.java": kid,
+                          "src/main/resources/application.properties": f"spring.datasource.url={url}\n"})
+            sm.fix_char_columns(pr.root)
+            t = pr["src/main/java/a/Kid.java"]
+            self.assertEqual(n, t.count("@Convert(converter = CharAsNumber.class)"))
+            self.assertEqual(n > 0, any(p.name == "CharAsNumber.java" for p in pr.root.rglob("*.java")))
+            self.assertEqual([], sm.fix_char_columns(pr.root)[0])
+            pr.close()
+
+    def test_timestamp_versions_in_bulk_updates(self):
+        pr = self.project("""    void a() {
+        em.createQuery("update T t set t.s = 'x' where t.id = 1").executeUpdate();
+    }
+""", **{"src/main/java/a/T.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class T {\n    @Id private Long id;\n    private String s;\n"
+                                  "    @Version private java.sql.Timestamp ver;\n}\n"})
+        dao, _, todo = self.run_twice(sm.fix_bulk_update_versions, pr)
+        self.assertEqual([], todo)
+        self.assertIn("set t.s = 'x', t.ver = current_timestamp where t.id = 1", dao)
+        pr.close()
+
+    def test_embeddables_with_values_of_their_own(self):
+        pr = Project({"pom.xml": pom(), "src/main/java/a/E.java": """package a;
+import javax.persistence.*;
+@Entity
+public class E {
+    @Id private Long id;
+    @Embedded private Adr adr;
+}
+""", "src/main/java/a/Adr.java": """package a;
+import javax.persistence.*;
+@Embeddable
+public class Adr {
+    private String land = "AT";
+    private Integer count = 0;
+    @Embedded private Ort ort;
+
+    protected Adr() {
+    }
+}
+""", "src/main/java/a/Ort.java": """package a;
+import javax.persistence.*;
+@Embeddable
+public class Ort {
+    private String plz;
+}
+"""})
+        _, todo = sm.fix_null_embeddeds(pr.root)
+        self.assertEqual([], todo)
+        self.assertIn("    private void initEmbeddedOfE() {\n        adr = Adr.orEmpty(adr);\n    }", pr["src/main/java/a/E.java"])
+        self.assertIn("""    public static Adr orEmpty(Adr value) {
+        if (value == null) {
+            value = new Adr();
+            value.land = null;
+            value.count = null;
+        }
+        value.ort = Ort.orEmpty(value.ort);
+        return value;
+    }
+""", pr["src/main/java/a/Adr.java"])
+        self.assertIn("value = new Ort();\n        }\n        return value;", pr["src/main/java/a/Ort.java"])
+        self.assertEqual(([], []), sm.fix_null_embeddeds(pr.root))
+        pr.close()
+
+    def test_fetch_plans(self):
+        pr = self.project("""    void a() {
+        OpenJPAEntityManager oem = OpenJPAPersistence.cast(em);
+        oem.getFetchPlan().addFetchGroup("full");
+        Par p = oem.find(Par.class, 1L);
+        List<Par> l = oem.createQuery("select p from Par p", Par.class).getResultList();
+        oem.getFetchPlan().removeFetchGroup("full");
+    }
+    void b() {
+        TypedQuery<Par> q = em.createQuery("select p from Par p", Par.class);
+        FetchPlan plan = OpenJPAPersistence.cast(q).getFetchPlan();
+        plan.addFetchGroup("full");
+        plan.addField(Par.class, "name");
+        q.getResultList();
+    }
+""")
+        par = pr.root / "src/main/java/a/Par.java"
+        par.write_text(par.read_text().replace("@Entity\n", '@Entity\n@FetchGroup(name = "full", attributes = { @FetchAttribute(name = "kids") })\n')
+                       .replace("import javax.persistence.*;", "import javax.persistence.*;\nimport org.apache.openjpa.persistence.FetchGroup;\n"
+                                                               "import org.apache.openjpa.persistence.FetchAttribute;"))
+        dao = pr.root / "src/main/java/a/Dao.java"
+        dao.write_text(dao.read_text().replace("import java.util.*;", "import java.util.*;\nimport org.apache.openjpa.persistence.*;"))
+        _, todo = sm.cm_openjpa_api(pr.root)
+        d = pr["src/main/java/a/Dao.java"]
+        self.assertNotIn("FetchPlan", d)
+        self.assertEqual([], todo)
+        self.assertIn('oem.find(Par.class, 1L, Collections.singletonMap("javax.persistence.loadgraph", oem.getEntityGraph("full")));', d)
+        self.assertIn('Par.class).setHint("javax.persistence.loadgraph", oem.getEntityGraph("full")).getResultList();', d)
+        self.assertIn("""        EntityGraph<Par> parGraph = em.createEntityGraph(Par.class);
+        parGraph.addAttributeNodes("kids", "name");
+        q.setHint("javax.persistence.loadgraph", parGraph);
+        q.getResultList();
+""", d)
         pr.close()
 
 

@@ -1193,6 +1193,8 @@ def openjpa_persistence_xml(root: Path) -> tuple[list[str], list[str]]:
                 todo.append(f"{rel(f, root)}: {name}={val}: {note}")
             (mapped if out else dropped).append(name)
             return "\n".join(out) if out else "\x00"
+        new = re.sub(r"(<properties\s*>|/>|</property\s*>)[ \t]*(?=<property\b[^>]*[\"']openjpa\.)", r"\1\n", new)
+        new = re.sub(r"(<property\b[^>]*[\"']openjpa\.[^>]*?(?:/>|>\s*</property\s*>))[ \t]*(?=<)", r"\1\n", new)
         new = _PROP_RX.sub(sub, new)
         new = re.sub(r"[ \t]*\x00[ \t]*\r?\n?", "", new)
         if new != text:
@@ -1638,7 +1640,7 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
         c, t = fixer(root)
         changes += c
         todo += t
-    for fixer in _OPENJPA_CODE_FIXERS:
+    for fixer in _OPENJPA_CODE_FIXERS + (fix_jdbc_escape_literals,):
         c, t = fixer(root)
         changes += c
         todo += t
@@ -4138,6 +4140,10 @@ def _classify_named(mask: str, s: int, e: int, vs: dict[str, int], flushing: boo
 _FILLS_ARGUMENT = {"copyProperties", "map", "updateValue", "populate", "readerForUpdating"}      # of libraries
 
 
+_HARMLESS_CALL = re.compile(r"(?:log|debug|info|warn|error|trace|println|print|printf|format|assert\w*|requireNonNull|add|put|"
+                            r"contains|remove|equals|hash\w*|validate\w*|check\w*)$")
+
+
 class _MethodEffects:
     """What the project's own methods do with an entity passed to them - so that a save followed by fill(x) or show(x) can
     be judged by the method's body."""
@@ -4215,6 +4221,21 @@ class _MethodEffects:
         if not c or not self.methods(c[0], len(c[1])) and not re.search(rf"\. ?{re.escape(c[0])} ?\(", norm.split("(")[0] + "("):
             return True                               # an inherited method whose code is not in the project
         return self._may_fill(c[0], len(c[1]), c[2], 0)
+
+    def fills_inside(self, norm: str, names: list[str]) -> str | None:
+        """The method called inside a for / if / try / while statement with the entity that can set its attributes."""
+        for v in names:
+            for m in re.finditer(rf"[(,]\s*{re.escape(v)}\s*(?=[,)])", norm):
+                o = _open_paren_around(norm, m.start() if norm[m.start()] != "(" else m.start() + 1, annotation=False)
+                nm = re.search(r"(\.\s*)?([\w$]+)\s*$", norm[max(0, o - 100):o]) if o is not None else None
+                if not nm or nm.group(2) in _STMT_KEYWORDS or _HARMLESS_CALL.match(nm.group(2)):
+                    continue
+                args = split_top_level(norm[o + 1:_match_close(norm, o)])
+                n, i = len(args), next((k for k, a in enumerate(args) if a.strip() == v), None)
+                if i is not None and (self._may_fill(nm.group(2), n, i, 0) or not nm.group(1) and not self.methods(nm.group(2), n)
+                                      and not re.search(r"\bnew\s+$", norm[:o - len(nm.group(0))])):
+                    return nm.group(2)
+        return None
 
     def _may_fill(self, name: str, n: int, i: int, depth: int) -> bool:
         key = (name, n, i)
@@ -4358,11 +4379,14 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
             if stop and last_mut is None and not later_mut:
                 call = re.match(r"^(?:[\w$.]+ ?\. ?)?([\w$]+) ?\(", st.facts(*stmts[stop[0]])[1])
                 passed = re.match(r"([\w$]+) passed on", stop[1])
-                if call and passed and vs.get(passed.group(1), -1) >= vi and not re.match(
-                        r"(?:log|debug|info|warn|error|trace|println|print|printf|format|assert\w*|requireNonNull|add|put|"
-                        r"contains|remove|equals|hash\w*|validate\w*|check\w*)$", call.group(1)) \
-                        and (effects is None or effects.may_fill(st.facts(*stmts[stop[0]])[1], list(vs))):
-                    found.append(("report", s, e, v, op, f"{v} is passed to {call.group(1)}() right after {op}() - if that "
+                norm = st.facts(*stmts[stop[0]])[1]
+                name = call.group(1) if call else None
+                if name in _STMT_KEYWORDS or name == "catch" or not call and re.match(r"(?:do|else|try)\b", norm):
+                    name = effects.fills_inside(norm, list(vs)) if effects else None
+                elif name and (_HARMLESS_CALL.match(name) or effects and not effects.may_fill(norm, list(vs))):
+                    name = None
+                if name and passed and vs.get(passed.group(1), -1) >= vi:
+                    found.append(("report", s, e, v, op, f"{v} is passed to {name}() right after {op}() - if that "
                                   f"fills {v}, Hibernate writes it unfilled", None, None))
                 continue
             if last_mut is None and not later_mut:
@@ -4927,8 +4951,8 @@ def _entity_classes(root: Path) -> dict[str, tuple[Path, str]]:
 def fix_entity_proxy_safety(root: Path) -> tuple[list[str], list[str]]:
     """getClass() of a Hibernate proxy is the proxy class (OpenJPA had no proxies): a hand-written equals() comparing
     getClass() is false between an entity and its proxy - Hibernate.getClass() gives the entity class for both.
-    final entity classes/methods are reported: Hibernate creates no proxy for them and loads such references at once
-    (verified on 5.6) - removing final would enable lazy proxies, a behaviour change to decide on purpose."""
+    final is removed from entity classes and their methods: Hibernate creates no proxies for them and loads every lazy
+    reference to them at once (verified on 5.6); OpenJPA's enhancer loaded them lazily."""
     changes, todo = [], []
     for name, (p, t) in _entity_classes(root).items():
         mask = java_code_mask(t)
@@ -4945,12 +4969,7 @@ def fix_entity_proxy_safety(root: Path) -> tuple[list[str], list[str]]:
                 continue
             f = re.search(r"\bfinal\s+", mask[mm.start():mm.end()])
             edits.append((mm.start() + f.start(), mm.start() + f.end(), ""))
-        if edits:
-            todo.append(f"{rel(p, root)}: {name} has final methods or is final - Hibernate creates no proxies for it and loads "
-                        f"references to it at once (no lazy loading); removing final enables proxies (then getClass()/instanceof "
-                        f"see the proxy class)")
-        edits = []
-        n_final = 0
+        n_final = len(edits)
         for em_ in re.finditer(r"\bpublic\s+boolean\s+equals\s*\(\s*(?:final\s+)?Object\s+(\w+)\s*\)\s*\{", mask):
             o = em_.group(1)
             b0 = em_.end() - 1
@@ -4968,8 +4987,8 @@ def fix_entity_proxy_safety(root: Path) -> tuple[list[str], list[str]]:
             new = add_import(new, "org.hibernate.Hibernate")
         if write_if_changed(p, t, new):
             if n_final:
-                changes.append(f"{rel(p, root)}: final removed ({n_final}x) - Hibernate proxies subclass the entity; a final "
-                               f"getter is not intercepted and returns the proxy's empty field (e.g. getId() == null)")
+                changes.append(f"{rel(p, root)}: final removed ({n_final}x) - Hibernate's lazy references are subclasses of the "
+                               f"entity; with final it loads every reference to {name} at once (OpenJPA: lazily)")
             if len(edits) > n_final:
                 changes.append(f"{rel(p, root)}: equals(): getClass() -> Hibernate.getClass(..) - a proxy's getClass() is the "
                                f"proxy class, so an entity was not equal to its own proxy")
@@ -8537,6 +8556,8 @@ def _fetch_plan_to_load_graph(text: str) -> tuple[str, int]:
         recv = m.group(2)
         if not re.fullmatch(r'\s*"[^"\\]+"\s*', text[m.start(3):m.end(3)]):
             continue                                   # several groups / a variable: no single named graph
+        if len(re.findall(rf"(?<![\w$.]){re.escape(m.group(2))}(?:\s*\.\s*unwrap\s*\([^;()]*\))?\s*\.\s*getFetchPlan\s*\(\s*\)\s*\.\s*add", mask)) > 1:
+            continue                                   # one graph per query: the last hint would win
         before = mask[:m.start()]
         decl = _declared_type(before, recv) or ""
         init = re.search(rf"\b{re.escape(recv)}\s*=\s*(?:\([^)]*\)\s*)?([\w$]+)\s*\.\s*create(?:Named|Native)?Query\s*\(", before)
@@ -8621,9 +8642,196 @@ def _fetch_plan_settings(text: str, groups: dict[str, set]) -> tuple[str, int]:
     return text, n
 
 
+def _fetch_group_attributes(root: Path) -> dict[str, dict]:
+    """entity simple name -> {fetch group: its attributes, None when it nests other groups}, with those of superclasses."""
+    own: dict[str, dict] = {}
+    parent = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
+            continue
+        mask = java_code_mask(t)
+        parent.update(re.findall(r"\bclass\s+(\w+)(?:\s*<[^{]*?>)?\s+extends\s+(?:[\w]+\.)*(\w+)", mask))
+        for a, name, start in _annotated_classes(mask):
+            head, groups = t[start:start + len(a)], {}
+            for ann, attr in (("FetchGroup", "FetchAttribute"), ("NamedEntityGraph", "NamedAttributeNode")):
+                for _, _, args in annotation_spans(head, ann):
+                    names = re.findall(rf"@(?:[\w.]+\.)?{attr}\s*\(\s*(?:(?:name|value)\s*=\s*)?\"([^\"]+)\"", args or "")
+                    nested = re.search(r"\bfetchGroups\s*=|\brecursionDepth\s*=|\bsub(?:graphs?|classSubgraphs)\s*=", args or "")
+                    groups[unquote_java(ann_attr(args, "name"))] = None if nested else names
+            own[name] = groups
+    out = {}
+    for c in own:
+        groups, k, seen = {}, c, set()
+        while k in own and k not in seen:
+            seen.add(k)
+            groups = {**own[k], **groups}
+            k = parent.get(k)
+        out[c] = groups
+    return out
+
+
+def _fetch_plan_graphs(text: str, groups: dict[str, dict]) -> tuple[str, int]:
+    """Fetch plans that add fetch groups or fields: a load graph for the query, or for every query and find() that follows
+    on the EntityManager in the same block. One declared group is its named graph, several groups and single fields become
+    one graph with all their attributes (a query takes one graph only)."""
+    mask, pkg = java_code_mask(text), persistence_pkg(text)
+    # FetchPlan plan = em.getFetchPlan(); plan.addField(..)  ->  em.getFetchPlan().addField(..)
+    edits = []
+    for m in re.finditer(r"(?m)^[ \t]*(?:[\w.]+\.)?(?:JDBC)?FetchPlan\s+(\w+)\s*=\s*([^;]*?\.\s*getFetchPlan\s*\(\s*\))\s*;[ \t]*\n?", mask):
+        end = _block_end(mask, m.end())
+        uses = [m.end() + u.start() for u in re.finditer(rf"(?<![\w$.]){m.group(1)}(?![\w$])", mask[m.end():end])]
+        if uses and all(re.match(r"\s*\.", mask[u + len(m.group(1)):]) and re.search(r"[;{}]\s*$", mask[:u]) for u in uses):
+            edits += [(m.start(), m.end(), "")] + [(u, u + len(m.group(1)), text[m.start(2):m.end(2)]) for u in uses]
+    if edits:
+        text = _apply_edits(text, edits)
+        mask = java_code_mask(text)
+    stmts = []
+    for m in re.finditer(r"(?m)^([ \t]*)([\w$]+)(?:\s*\.\s*unwrap\s*\([^;()]*\))?\s*\.\s*(getFetchPlan|pushFetchPlan|popFetchPlan)\s*\(\s*\)", mask):
+        ops, at = [], m.end()
+        while (cm := re.match(r"\s*\.\s*(\w+)\s*\(", mask[at:])):
+            c = _match_close(mask, at + cm.end() - 1)
+            ops.append((cm.group(1), [x.strip() for x in split_top_level(text[at + cm.end():c])]))
+            at = c + 1
+        em = re.match(r"\s*;[ \t]*\n?", mask[at:])
+        if em:
+            stmts.append({"start": m.start(), "end": at + em.end(), "ind": m.group(1), "recv": m.group(2), "ops": ops,
+                          "scope": m.group(3) if m.group(3) != "getFetchPlan" else None, "block": _block_end(mask, at)})
+
+    def wanted(ops):
+        """([groups], {class: [fields]}) of the add calls; None for anything else."""
+        names, fields = [], {}
+        for op, args in ops:
+            if op in ("addFetchGroup", "addFetchGroups") and args and all(re.fullmatch(r'"[^"\\]+"', a) for a in args):
+                names += [a[1:-1] for a in args if a != '"default"']
+            elif op in ("addField", "addFields") and args:
+                cm = re.fullmatch(r"([\w.]+)\s*\.\s*class", args[0])
+                for a in args[1:] if cm else args:
+                    lit = re.fullmatch(r'"((?:[\w$]+\.)*)(\w+)"', a)
+                    cls = cm.group(1) if cm else lit.group(1).rstrip(".") if lit else ""
+                    if not lit or not cls or cm and lit.group(1):
+                        return None
+                    fields.setdefault(re.split(r"[.$]", cls)[-1], []).append(lit.group(2))
+            else:
+                return None
+        return (names, fields) if names or fields else None
+
+    def root_class(o, c):
+        """The entity a createQuery(...) call at the parentheses o, c returns."""
+        args = text[o + 1:c]
+        cm = re.search(r",\s*([\w.]+)\s*\.\s*class\s*$", args)
+        if cm:
+            return cm.group(1).rsplit(".", 1)[-1]
+        qm = re.match(r'\s*"\s*(?:select\s+(?:distinct\s+)?(\w+)\s+)?from\s+([\w.]+)\s+(?:as\s+)?(\w+)', args, re.I)
+        return qm.group(2).rsplit(".", 1)[-1] if qm and qm.group(1) in (None, qm.group(3)) else None
+
+    def graph(cls, names, fields, em, ind):
+        """(declaration or '', expression) of the load graph for an entity class; None when a group cannot be expressed."""
+        known = groups.get(cls, {})
+        mine = [n for n in dict.fromkeys(names) if n in known]
+        own = fields.get(cls, [])
+        if not mine and not own:
+            return "", None
+        if len(mine) == 1 and not own:
+            return "", f'{em}.getEntityGraph("{mine[0]}")'
+        if any(known[n] is None for n in mine):
+            return None
+        attrs = list(dict.fromkeys([a for n in mine for a in known[n]] + own))
+        var = cls[0].lower() + cls[1:] + "Graph"
+        while re.search(rf"\b{var}\b", mask) or var in used:
+            var += "_"
+        used.add(var)
+        return (f"{ind}EntityGraph<{cls}> {var} = {em}.createEntityGraph({cls}.class);\n"
+                f"{ind}{var}.addAttributeNodes({', '.join(chr(34) + a + chr(34) for a in attrs)});\n", var)
+
+    edits, used, done, n = [], set(), set(), 0
+    hint = f'"{pkg}.loadgraph"'
+    for i, st in enumerate(stmts):
+        if i in done or st["scope"]:
+            continue
+        recv, before = st["recv"], mask[:st["start"]]
+        group = [k for k in range(i, len(stmts)) if stmts[k]["recv"] == recv and stmts[k]["block"] == st["block"]]
+        adds = [k for k in group if not stmts[k]["scope"] and wanted(stmts[k]["ops"])]
+        if i not in adds:
+            continue
+        create = None
+        for create in re.finditer(rf"(?<![\w$.]){re.escape(recv)}\s*=\s*(?:\([^)]*\)\s*)?([\w$]+)\s*\.\s*create(?:Named)?Query\s*\(", before):
+            pass
+        names, fields = [], {}
+        if create:
+            for k in adds:
+                a, b = wanted(stmts[k]["ops"])
+                names += a
+                for c, x in b.items():
+                    fields.setdefault(c, []).extend(x)
+            cls = root_class(create.end() - 1, _match_close(mask, create.end() - 1))
+            tm = re.search(rf"\bTypedQuery\s*<\s*([\w.]+)\s*>\s+{re.escape(recv)}\b", before)
+            cls = cls or (tm.group(1).rsplit(".", 1)[-1] if tm else None)
+            if not cls or set(fields) - {cls} or any(x not in groups.get(cls, {}) for x in names):
+                continue
+            g = graph(cls, names, fields, create.group(1), st["ind"])
+            if not g or not g[1]:
+                continue
+            edits.append((st["start"], st["end"], f"{g[0]}{st['ind']}{recv}.setHint({hint}, {g[1]});\n"))
+            edits += [(stmts[k]["start"], stmts[k]["end"], "") for k in adds[1:]]
+            done.update(adds)
+            n += len(adds)
+            continue
+        if not re.search(r"EntityManager\b|^Session\b", _declared_type(before, recv) or ""):
+            continue
+        # an EntityManager: everything it loads up to the end of the block or until the fetch plan is reset
+        ends = [k for k in group if k > i and (stmts[k]["scope"] == "popFetchPlan" or stmts[k]["ops"] and all(
+            o in ("removeFetchGroup", "removeFetchGroups", "clearFetchGroups", "resetFetchGroups", "removeField", "removeFields", "clearFields")
+            for o, _ in stmts[k]["ops"]))]
+        stop = stmts[ends[0]]["start"] if ends else st["block"]
+        adds = [k for k in adds if stmts[k]["start"] < stop]
+        last = stmts[adds[-1]]
+        for k in adds:
+            a, b = wanted(stmts[k]["ops"])
+            names += a
+            for c, x in b.items():
+                fields.setdefault(c, []).extend(x)
+        loads, bad = [], bool([k for k in group if stmts[k]["start"] < stop and k not in adds and not stmts[k]["scope"]])
+        for lm in re.finditer(rf"(?<![\w$.]){re.escape(recv)}\s*\.\s*(find|createQuery|createNamedQuery)\s*\(", mask[st["start"]:stop]):
+            o = st["start"] + lm.end() - 1
+            c = _match_close(mask, o)
+            args = split_top_level(text[o + 1:c])
+            if lm.group(1) == "find":
+                cm = re.fullmatch(r"\s*([\w.]+)\s*\.\s*class\s*", args[0]) if args else None
+                cls = cm.group(1).rsplit(".", 1)[-1] if cm and len(args) == 2 else None
+            else:
+                cls = root_class(o, c)
+            if o < last["end"] or not cls:
+                bad = True
+                break
+            loads.append((lm.group(1), cls, c))
+        if bad or not loads or set(fields) - {x[1] for x in loads}:
+            continue
+        graphs = {c: graph(c, names, fields, recv, st["ind"]) for c in dict.fromkeys(x[1] for x in loads)}
+        if None in graphs.values() or not any(g[1] for g in graphs.values()):
+            continue
+        edits += [(stmts[k]["start"], stmts[k]["end"], "") for k in adds[:-1]]
+        edits.append((last["start"], last["end"], "".join(g[0] for g in graphs.values())))
+        edits += [(stmts[k]["start"], stmts[k]["end"], "") for k in ends[:1] + [k for k in group if stmts[k]["scope"] == "pushFetchPlan"]]
+        for kind, c, close in loads:
+            if graphs[c][1]:
+                edits.append((close, close, f", Collections.singletonMap({hint}, {graphs[c][1]})") if kind == "find"
+                             else (close + 1, close + 1, f".setHint({hint}, {graphs[c][1]})"))
+        done.update(adds)
+        n += len(adds)
+    if edits:
+        text = _apply_edits(text, sorted(set(edits)))
+        if any("EntityGraph<" in e[2] for e in edits):
+            text = add_import(text, f"{pkg}.EntityGraph")
+        if any("Collections.singletonMap" in e[2] for e in edits):
+            text = add_import(text, "java.util.Collections")
+    return text, n
+
+
 def cm_openjpa_api(root: Path) -> tuple[list[str], list[str]]:
     changes, todo = [], []
     groups: dict[str, set] | None = None
+    attributes: dict[str, dict] | None = None
     for p in java_sources(root):
         t = read(p) or ""
         if "org.apache.openjpa" not in t:
@@ -8694,7 +8902,12 @@ def cm_openjpa_api(root: Path) -> tuple[list[str], list[str]]:
                 and not re.search(r"import\s+(?:javax|jakarta)\.persistence\.Query\s*;", new):
             new = add_import(new, "org.hibernate.query.Query")
         new = remove_import(new, r"org\.apache\.openjpa\.persistence\.OpenJPAPersistence")
+        n_fg = 0
+        if re.search(r"\bgetFetchPlan\s*\(", new):
+            attributes = attributes if attributes is not None else _fetch_group_attributes(root)
+            new, n_fg = _fetch_plan_graphs(new, attributes)
         new, n_fp = _fetch_plan_to_load_graph(new)
+        n_fp += n_fg
         n_fs = 0
         if "getFetchPlan" in new:
             groups = groups if groups is not None else _fetch_groups(root)
@@ -8705,7 +8918,7 @@ def cm_openjpa_api(root: Path) -> tuple[list[str], list[str]]:
                                         if i.startswith("org.apache.openjpa.") or (i in added and i.startswith("org.hibernate."))])
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: OpenJPA EntityManager/Query/Factory API -> Hibernate Session/Query/SessionFactory (unwrap)"
-                           + (f"; {n_fp} query fetch group(s) -> load graph hint (the @FetchGroup is a @NamedEntityGraph now)" if n_fp else "")
+                           + (f"; {n_fp} fetch group(s) / field(s) of fetch plans -> load graph hint (the @FetchGroup is a @NamedEntityGraph now)" if n_fp else "")
                            + (f"; {n_fs} fetch plan setting(s) -> query hint, lock mode or load graph of find()" if n_fs else ""))
         rest = re.findall(r"\b(OpenJPA\w+|FetchPlan|JDBCFetchPlan|FetchConfiguration)\b|\b(getFetchPlan)\s*\(",
                           re.sub(r"^\s*import.*$", "", java_code_mask(new), flags=re.M))
@@ -9108,8 +9321,15 @@ def cm_openjpa_default_names(root: Path) -> tuple[list[str], list[str]]:
                 owner = _enclosing_class(new, s)
                 if kinds.get(owner) == "embeddable" and ann_attr(args, "mappedBy") is None \
                         and not re.search(r"@(?:[\w.]+\.)?(?:CollectionTable|JoinTable|JoinColumns?)\b", blk):
-                    todo.append(f"{rel(p, root)}: {prop} in the embeddable {owner}: OpenJPA's table is {owner}_{prop} (join column "
-                                f"{owner}_<id>), Hibernate's is named after the entity that embeds it - name it with @CollectionTable/@JoinTable")
+                    ids = {_id_column(root, model, c) for c, fs_ in model.fields.items() if kinds.get(c) == "entity"
+                           for x in _all_attribute_types(model, c) if x == owner}
+                    if len(ids) == 1 and None not in ids and not is_map:
+                        kind_ = "CollectionTable" if ann == "ElementCollection" else "JoinTable"
+                        add.append(f'@{kind_}(name = "{owner}_{prop}", joinColumns = @JoinColumn(name = "{owner}_{next(iter(ids))}"))')
+                        imports += [kind_, "JoinColumn"]
+                    else:
+                        todo.append(f"{rel(p, root)}: {prop} in the embeddable {owner}: OpenJPA's table is {owner}_{prop} (join column "
+                                    f"{owner}_<id>), Hibernate's is named after the entity that embeds it - name it with @CollectionTable/@JoinTable")
                 if ann != "ElementCollection" and not is_map and ann_attr(args, "mappedBy") is None and kinds.get(elem) == "entity" \
                         and not re.search(r"@(?:[\w.]+\.)?(?:JoinTable|JoinColumns?)\b", blk):
                     shared.setdefault((owner, elem), []).append(prop)
@@ -9193,6 +9413,24 @@ def _table_name(text: str, cls: str) -> str:
             tab, en = next(annotation_spans(head, "Table"), None), next(annotation_spans(head, "Entity"), None)
             return unquote_java(ann_attr(tab[2], "name") if tab else None) or unquote_java(ann_attr(en[2], "name") if en else None) or cls
     return cls
+
+
+def _all_attribute_types(model: "EntityModel", cls: str) -> set[str]:
+    """Simple names of the attribute types of a class, its superclasses and the classes of these attributes that are no entities."""
+    out, stack, entities = set(), [cls], set(model.entity.values())
+    seen = set()
+    while stack:
+        c = stack.pop()
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        stack.append(model.parent.get(c))
+        for ft in model.fields.get(c, {}).values():
+            n = ft[0].rsplit(".", 1)[-1]
+            out.add(n)
+            if n in model.fields and n not in entities:
+                stack.append(n)
+    return out
 
 
 def _id_column(root: Path, model: "EntityModel", cls: str | None) -> str | None:
@@ -11922,6 +12160,7 @@ class EntityModel:
     """Fields of the project's classes (entities, embeddables, mapped superclasses) from the sources."""
     def __init__(self, root: Path):
         self.fields: dict[str, dict] = {}      # class simple name -> {field: (type, temporal annotation or None)}
+        self.anns: dict[str, dict] = {}        # class simple name -> {field: its annotations}
         self.parent: dict[str, str] = {}
         self.entity: dict[str, str] = {}       # entity name -> class simple name
         self.ids: dict[str, str | None] = {}   # class simple name -> its @Id attribute (None: composite / @EmbeddedId)
@@ -11932,6 +12171,7 @@ class EntityModel:
             body = re.sub(r"//[^\n]*|/\*.*?\*/", "", t, flags=re.S)
             fields: dict | None = None
             ids: list = []
+            anns: dict = {}
             for cm in re.finditer(r"((?:@[\w.]+(?:\s*\([^)]*\))?\s*)*)(?:public\s+|abstract\s+|final\s+)*class\s+(\w+)(?:<[^>]*>)?"
                                   r"(?:\s+extends\s+([\w.]+))?", body):
                 name = cm.group(2)
@@ -11945,6 +12185,7 @@ class EntityModel:
                     for fm in re.finditer(r"((?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)(?:private|protected|public)\s+(?!static\b)"
                                           r"(?:final\s+|transient\s+)*([\w.]+(?:\s*<[\w.<>, ?]+>)?(?:\[\])?)\s+(\w+)\s*[;=]", body):
                         temporal = re.search(r"@Temporal\s*\(\s*(?:TemporalType\.)?(\w+)", fm.group(1))
+                        anns[fm.group(3)] = fm.group(1)
                         fields[fm.group(3)] = (fm.group(2).replace(" ", ""), temporal.group(1) if temporal else None)
                         if re.search(r"@(?:[\w.]+\.)?EmbeddedId\b", fm.group(1)):
                             ids.append(None)
@@ -11952,6 +12193,7 @@ class EntityModel:
                             ids.append(fm.group(3))
                 # the classes of a file share one dict (only read later); a name declared in two files gets both
                 self.fields[name] = {**self.fields[name], **fields} if name in self.fields else fields
+                self.anns[name] = {**self.anns[name], **anns} if name in self.anns else anns
                 if ids:                              # a second @Id or an @EmbeddedId: composite
                     self.ids[name] = ids[0] if len(ids) == 1 and ids[0] is not None and name not in self.ids else None
 
@@ -11963,6 +12205,15 @@ class EntityModel:
                 return self.fields[cls][name]
             cls = self.parent.get(cls)
         return None
+
+    def annotations(self, cls: str, name: str) -> str:
+        seen = set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            if name in self.anns.get(cls, {}):
+                return self.anns[cls][name]
+            cls = self.parent.get(cls)
+        return ""
 
     def id_of(self, cls: str) -> str | None:
         """The simple @Id attribute of a class or its superclasses (None: unknown or composite)."""
@@ -12710,13 +12961,146 @@ def _annotated_method(t: str, mask: str, ann_start: int, e: int) -> dict:
 _CONSTANT_RX = re.compile(r"\bstatic\s+final\s+String\s+(\w+)\s*=\s*((?:\"(?:\\.|[^\"\\])*\"|\"\"\".*?\"\"\"|\s|\+)+);", re.S)
 
 
-def _jpql_sites(t: str, uses: dict | None = None) -> list[dict]:
+def _concat_literals(t: str, mask: str, a: int, b: int) -> tuple[list[tuple[int, int, str]], bool]:
+    """The string literals of the concatenation t[a:b] (those outside parentheses) and whether it is nothing else."""
+    lits, depth, i, pure = [], 0, a, True
+    while i < b:
+        ch = t[i]
+        if ch == '"':
+            text = t.startswith('"""', i)
+            j = t.find('"""', i + 3) + 3 if text else skip_java_literal(t, i)
+            if j <= i or j > b:
+                return lits, False
+            if depth == 0:
+                k = 3 if text else 1
+                lits.append((i + k, j - k, t[i + k:j - k]))
+            i = j
+            continue
+        depth += (mask[i] == "(") - (mask[i] == ")")
+        pure = pure and (mask[i].isspace() or mask[i] == "+")
+        i += 1
+    return lits, pure
+
+
+def _query_variable(t: str, mask: str, name: str, at: int) -> tuple[list[tuple[int, int, str]], bool] | None:
+    """(literals, built) of the local variable a query was put into before position at: `String q = "..." + "..."`; built
+    when parts are added later or come from somewhere else (`q += ".."`, StringBuilder.append, `+ x`) - then the
+    literals are all that can occur, in source order. None when the variable is assigned anew."""
+    v, decl = re.escape(name), None
+    for m in re.finditer(rf"\b(?:String|var|StringBuilder|StringBuffer)\s+{v}\s*=", mask[max(0, at - 20000):at]):
+        decl = m
+    if not decl:
+        return None
+    base = max(0, at - 20000)
+    a, end = base + decl.end(), mask.find(";", base + decl.end())
+    if end == -1 or end > at or _block_end(mask, end + 1) < at:
+        return None
+    nm = re.match(r"\s*new\s+String(?:Builder|Buffer)\s*\(", mask[a:end])
+    if nm:
+        c = _match_close(mask, a + nm.end() - 1)
+        lits, pure = _concat_literals(t, mask, a + nm.end(), c)
+        spans = [(c + 1, end)]
+    else:
+        lits, pure = _concat_literals(t, mask, a, end)
+        spans = []
+    built = not pure
+    for m in re.finditer(rf"(?<![\w$.]){v}\s*(\+=|=(?!=)\s*{v}\s*\+|=(?!=)|\.\s*append\s*\()", mask[end:at]):
+        if m.group(1) == "=":
+            return None
+        built, x = True, end + m.end()
+        stop = mask.find(";", x)
+        if m.group(1).startswith("."):
+            spans.append((end + m.start(1), stop))
+        else:
+            lits += _concat_literals(t, mask, x, stop)[0]
+    for x, y in spans:
+        for m in re.finditer(r"\.\s*append\s*\(", mask[x:y]):
+            built = True
+            lits += _concat_literals(t, mask, x + m.end(), _match_close(mask, x + m.end() - 1))[0]
+    return (sorted(lits), built) if lits else None
+
+
+def _query_at(t: str, mask: str, m, close: int, consts: dict, named: dict) -> str | None:
+    """The JPQL run by the createQuery / createNamedQuery call m (group 1: Named): literal, constant or local variable."""
+    lits = _query_argument_literals(t[m.end():close])
+    if m.group(1):
+        return named.get(lits[0][2]) if len(lits) == 1 else None
+    if lits:
+        return " ".join(x for _, _, x in lits)
+    first = re.match(r"\s*(?:\w+\s*\.\s*)?(\w+)\s*(?:\.\s*toString\s*\(\s*\)\s*)?(?:,|$)", mask[m.end():close])
+    if not first:
+        return None
+    found = _query_variable(t, mask, first.group(1), m.start())
+    return " ".join(x for _, _, x in found[0]) if found else consts.get(first.group(1))
+
+
+def _query_helpers(root: Path) -> dict[str, set]:
+    """Project methods that run the JPQL passed to them: {method name: {(number of parameters, index of the query)}}."""
+    out: dict[str, set] = {}
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*createQuery\s*\(\s*\w+\s*[,)]", t):
+            continue
+        mask = java_code_mask(t)
+        closes = _bracket_closes(mask, "{}")
+        for h in _method_heads(mask):
+            b0, params = h.end() - 1, split_top_level(h.group("params"))
+            if b0 not in closes:
+                continue
+            for v in re.findall(r"\.\s*createQuery\s*\(\s*(\w+)\s*[,)]", mask[b0:closes[b0]]):
+                for i, x in enumerate(params):
+                    if re.fullmatch(rf"(?:.*\s)?String\s+{re.escape(v)}\s*", x, re.S):
+                        out.setdefault(h.group("name"), set()).add((-len(params) if "..." in params[-1] else len(params), i))
+    return out
+
+
+def _helper_sites(t: str, helpers: dict[str, set]) -> list[dict]:
+    """The queries passed to _query_helpers methods, as sites of kind 'helper'."""
+    if not helpers or not re.search(r"(?<![\w$])(?:" + "|".join(map(re.escape, helpers)) + r")\s*\(", t):
+        return []
+    mask, out = java_code_mask(t), []
+    for m in re.finditer(r"(?<![\w$])(" + "|".join(map(re.escape, helpers)) + r")\s*\(", mask):
+        c, a, args, depth = _match_close(mask, m.end() - 1), m.end(), [], 0
+        for i in range(m.end(), c + 1):
+            depth += (mask[i] in "([{") - (mask[i] in ")]}" and i < c)
+            if i == c or mask[i] == "," and depth == 0:
+                args.append((a, i))
+                a = i + 1
+        for n, k in helpers[m.group(1)]:
+            if k >= len(args) or (len(args) != n if n > 0 else len(args) < -n - 1):
+                continue
+            x, y = args[k]
+            lits, pure = _concat_literals(t, mask, x, y)
+            if not lits and re.fullmatch(r"\s*\w+\s*", mask[x:y]):
+                lits, built = _query_variable(t, mask, mask[x:y].strip(), m.start()) or ([], False)
+            else:
+                built = not pure
+            if not lits or not re.match(r"\s*(?:select|update|delete|from)\b", lits[0][2], re.I):
+                continue
+            cls = next((cm.group(1) for q, r in args for cm in [re.fullmatch(r"\s*([\w.]+)\s*\.\s*class\s*", mask[q:r])] if cm), None)
+            out.append({"kind": "helper", "cls": cls, "lits": lits, "built": built, "line": t.count("\n", 0, lits[0][0]) + 1,
+                        "ann": (m.start(), c + 1)})
+            break
+    return _with_query_text(out)
+
+
+def _with_query_text(sites: list[dict]) -> list[dict]:
+    for site in sites:
+        site["query"], site["offs"] = "", []
+        for a, b, txt in site["lits"]:
+            site["offs"].append(len(site["query"]))
+            site["query"] += txt + " "
+    return sites
+
+
+def _jpql_sites(t: str, uses: dict | None = None, built: bool = False) -> list[dict]:
     """The JPQL queries of a Java source in source order: @Query value ('repository') and countQuery ('count'),
     @NamedQuery ('named'), createQuery(...) literals ('query') and, with uses (_typed_query_uses), static final String
-    constants ('constant'). Each: lits [(start, end, text)] in t, query (the literals joined by spaces), offs, line,
+    constants ('constant'). A query in a local variable counts like a literal; one put together from parts (built = True in
+    the site, see _query_variable) only with built. Each: lits [(start, end, text)] in t, query (the literals joined by spaces), offs, line,
     ann (start, end) of the annotation / of `.createQuery(...)`; 'repository'/'count' also ret, name, params, region,
     sig (_annotated_method); 'query' cls (result class or None); 'named'/'constant' name."""
-    sites, mask, pos = [], None, 0
+    sites, mask, pos, seen = [], None, 0, set()
     while True:
         qm = _QUERY_START_RX.search(t, pos)
         if not qm:
@@ -12745,6 +13129,14 @@ def _jpql_sites(t: str, uses: dict | None = None) -> list[dict]:
         else:
             cm = re.search(r",\s*([\w.]+)\s*\.\s*class\s*$", span)
             site.update(kind="query", cls=cm.group(1) if cm else None)
+            vm = None if site["lits"] else re.match(r"\s*(\w+)\s*(?:\.\s*toString\s*\(\s*\)\s*)?(?:,|$)", span)
+            if vm:
+                mask = mask if mask is not None else java_code_mask(t)
+                found = _query_variable(t, mask, vm.group(1), qm.start())
+                if not found or found[1] and not built or (found[0][0][0], qm.group(0)) in seen:
+                    continue
+                seen.add((found[0][0][0], qm.group(0)))
+                site.update(lits=found[0], built=found[1], line=t.count("\n", 0, found[0][0][0]) + 1)
         sites.append(site)
     if uses is not None:
         for m in _CONSTANT_RX.finditer(t):
@@ -12753,12 +13145,7 @@ def _jpql_sites(t: str, uses: dict | None = None) -> list[dict]:
                     for g in [1 if lm.group(1) is not None else 2]]
             sites.append({"kind": "constant", "name": m.group(1), "lits": lits, "line": t.count("\n", 0, m.start()) + 1,
                           "ann": (m.start(), m.end())})
-    for site in sites:
-        site["query"], site["offs"] = "", []
-        for a, b, txt in site["lits"]:
-            site["offs"].append(len(site["query"]))
-            site["query"] += txt + " "
-    return sorted(sites, key=lambda x: x["ann"][0])
+    return sorted(_with_query_text(sites), key=lambda x: x["ann"][0])
 
 
 def _site_pos(site: dict, q: int):
@@ -13628,15 +14015,7 @@ def _fix_set_parameter_types(t: str, rel_path: str, model, consts: dict, named: 
         c = _match_close(mask, o)
         if c == -1:
             continue
-        span = t[o + 1:c]
-        lits = _query_argument_literals(span)
-        first = re.match(r"\s*(\w+)\s*(?:,|$)", mask[o + 1:c])
-        if qm.group(1):
-            query = named.get(lits[0][2]) if len(lits) == 1 else None
-        elif lits:
-            query = " ".join(x for _, _, x in lits)
-        else:
-            query = consts.get(first.group(1)) if first else None
+        query = _query_at(t, mask, qm, c, consts, named)
         if not query:
             continue
         if query not in cache:
@@ -14062,7 +14441,7 @@ def _embeddable_facts(root: Path) -> dict[str, dict]:
             body = _class_members(mask, name)
             if not body:
                 continue
-            fields, problem, ctors, methods = {}, None, [], set()
+            fields, problem, ctors, methods, blocked = {}, None, [], set(), None
             for a, b in body[2]:
                 ann, decl = _member_head(mask[a:b])
                 cm = re.match(rf"((?:public|protected|private)\s+)?{re.escape(name)}\s*\(\s*(\)?)", decl)
@@ -14080,6 +14459,8 @@ def _embeddable_facts(root: Path) -> dict[str, dict]:
                 if not fm or re.search(r"\b(?:static|transient)\b", fm.group(1)) or re.search(r"@(?:[\w.]+\.)?Transient\b", ann):
                     continue
                 fields[fm.group(3)] = fm.group(2)
+                if fm.group(2) in _PRIMITIVE_BOX or re.search(r"\bfinal\b", fm.group(1)):
+                    blocked = f"its attribute {fm.group(3)} is {'a primitive' if fm.group(2) in _PRIMITIVE_BOX else 'final'}"
                 if fm.group(2) in _PRIMITIVE_BOX:
                     problem = problem or f"its attribute {fm.group(3)} is a primitive ({fm.group(2)})"
                 elif fm.group(4) and re.sub(r"\s", "", fm.group(4)) != "=null":
@@ -14097,10 +14478,48 @@ def _embeddable_facts(root: Path) -> dict[str, dict]:
                           or re.search(r"@(?:lombok\.)?Getter\b", head) and re.search(r"@(?:lombok\.)?Setter\b", head))
             pm = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask)
             ext = re.search(rf"\bclass\s+{re.escape(name)}\s+extends\s+([\w.]+)", mask)
-            out[name] = {"fields": fields, "problem": problem, "ctor": ctor, "package": pm.group(1) if pm else "",
+            has_ctor = not ctors or any(x for x, _ in ctors) or bool(lm)
+            if not has_ctor or "abstract" in head or ctor is None and not ctors:
+                blocked = blocked or "it has no usable no-argument constructor"
+            out[name] = {"fields": fields, "problem": problem, "ctor": ctor, "blocked": blocked, "path": p, "package": pm.group(1) if pm else "",
                          "parent": ext.group(1).rsplit(".", 1)[-1] if ext else None,
                          "access": {f for f in fields if lombok or {"get" + f[0].upper() + f[1:], "set" + f[0].upper() + f[1:]} <= methods}}
     return out
+
+
+def _embeddable_tree(cls: str, facts: dict[str, dict]) -> tuple[set, str | None]:
+    """(cls and the embeddables inside it, why no object of nothing but nulls can be made of them or None)."""
+    seen, stack = set(), [cls]
+    while stack:
+        c = stack.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        fact = facts[c]
+        if fact["blocked"]:
+            return seen, f"{c} cannot be empty, {fact['blocked']}"
+        if fact["parent"] and (facts.get(fact["parent"]) or {"problem": "is not known"})["problem"]:
+            return seen, f"{c} inherits attributes with initial values"
+        stack += [x.rsplit(".", 1)[-1] for x in fact["fields"].values() if x.rsplit(".", 1)[-1] in facts]
+    return seen, None
+
+
+def _add_embeddable_factory(p: Path, cls: str, facts: dict[str, dict]):
+    """static X orEmpty(X x): an object also when every column was null, without the values a new object starts with."""
+    t = read(p) or ""
+    mask = java_code_mask(t)
+    parts = _class_parts(t, mask, cls)
+    if not parts or re.search(rf"\b{re.escape(cls)}\s+orEmpty\s*\(", mask):
+        return
+    fields = facts[cls]["fields"]
+    inner = [(f, ft) for f, ft in fields.items() if ft.rsplit(".", 1)[-1] in facts]
+    unset = [f for f, ft in fields.items() if ft.rsplit(".", 1)[-1] not in facts] if facts[cls]["problem"] else []
+    body = [f"if (value == null) {{", f"    value = new {cls}();"] + [f"    value.{f} = null;" for f in unset] + ["}"] \
+        + [f"value.{f} = {ft}.orEmpty(value.{f});" for f, ft in inner] + ["return value;"]
+    code = [f"/** Never null: what was loaded, or an object without values when all columns are null. */",
+            f"public static {cls} orEmpty({cls} value) {{"] + ["    " + x for x in body] + ["}"]
+    ind, _ = _indent_of(t, parts["start"], parts["end"])
+    write_file(p, _apply_edits(t, [_member_at_end(t, parts["end"], "\n".join(ind + x for x in code))]))
 
 
 def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
@@ -14109,7 +14528,7 @@ def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
     an empty embeddable as the same value, so nothing is written and the version stays. (Hibernate 5/6 had a setting for it,
     Hibernate 7 has none.)"""
     changes, todo = [], []
-    embeddables = None
+    embeddables, factories = None, set()
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
         if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
@@ -14144,32 +14563,35 @@ def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
                 if not problem and not (fact["ctor"] == "public" or fact["ctor"] in ("package", "protected") and fact["package"] == pkg):
                     problem = "its no-argument constructor is not accessible from the entity"
                 where = f"{rel(p, root)}:{t.count(chr(10), 0, a + len(mask[a:b]) - len(mask[a:b].lstrip())) + 1}"
-                if problem:
-                    todo.append(f"{where}: {name}.{var} is null after loading when all columns of {typ} are null (OpenJPA: an empty "
-                                f"object) - {problem}, so an empty object would be written back: handle null where {var} is used"
-                                + (" (Hibernate 5.6 does not even save the entity while it is null)" if "primitive" in problem else ""))
+                nested = [f for f, ft in fact["fields"].items() if ft.rsplit(".", 1)[-1] in embeddables]
+                simple = not problem and all(
+                    not (inner["problem"] or f not in fact["access"] or inner["package"] != pkg or fact["package"] != pkg
+                         or inner["ctor"] in (None, "private") or any(x.rsplit(".", 1)[-1] in embeddables for x in inner["fields"].values()))
+                    for f in nested for inner in [embeddables[fact["fields"][f].rsplit(".", 1)[-1]]])
+                if not simple:                        # the embeddable itself knows how an object of nothing but nulls is made
+                    need, why = _embeddable_tree(typ.rsplit(".", 1)[-1], embeddables)
+                    if why:
+                        todo.append(f"{where}: {name}.{var} is null after loading when all columns of {typ} are null (OpenJPA: an empty "
+                                    f"object) - {why}: handle null where {var} is used"
+                                    + (" (Hibernate 5.6 does not even save the entity while it is null)" if "primitive" in why else ""))
+                        continue
+                    factories.update(need)
+                    lines.append((var, "", f"{var} = {typ}.orEmpty({var});"))
                     continue
                 lines.append((var, f"if ({var} == null) {{", f"{var} = new {typ}();"))
-                for f, ft in fact["fields"].items():
-                    inner = embeddables.get(ft.rsplit(".", 1)[-1])
-                    if not inner:
-                        continue
-                    cap = f[0].upper() + f[1:]
-                    if (inner["problem"] or f not in fact["access"] or inner["package"] != pkg or fact["package"] != pkg
-                            or inner["ctor"] in (None, "private") or any(x.rsplit(".", 1)[-1] in embeddables for x in inner["fields"].values())):
-                        todo.append(f"{where}: {name}.{var}.{f} is null after loading when all its columns are null (OpenJPA: an "
-                                    f"empty object) - handle null where it is used")
-                        continue
+                for f in nested:
+                    cap, ft = f[0].upper() + f[1:], fact["fields"][f]
                     lines.append((f"{var}.{f}", f"if ({var}.get{cap}() == null) {{", f"{var}.set{cap}(new {ft}());"))
             if post:                                  # an earlier run already put them into the class's own @PostLoad method
                 own = t[post:_block_end(mask, post)]
-                lines = [x for x in lines if x[1] not in own]
+                lines = [x for x in lines if (x[1] or x[2]) not in own]
             if not lines:
                 continue
             first = next((re.match(r"[ \t]*", ln).group(0) for ln in t[body[0]:body[1]].split("\n")[1:] if ln.strip()), "    ")
             unit = "\t" if "\t" in first else "    "
             ind = first or unit
-            code = "".join(f"{ind}{unit}{cond}\n{ind}{unit}{unit}{stmt}\n{ind}{unit}}}\n" for _, cond, stmt in lines)
+            code = "".join(f"{ind}{unit}{cond}\n{ind}{unit}{unit}{stmt}\n{ind}{unit}}}\n" if cond else f"{ind}{unit}{stmt}\n"
+                           for _, cond, stmt in lines)
             if post:
                 edits.append((post, post, "\n" + code.rstrip("\n")))
             else:
@@ -14187,6 +14609,8 @@ def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
             if "@PostLoad" in new:
                 new = add_import(new, persistence_pkg(new) + ".PostLoad")
             write_file(p, new)
+    for cls in sorted(factories):
+        _add_embeddable_factory(embeddables[cls]["path"], cls, embeddables)
     return changes, todo
 
 
@@ -15154,6 +15578,8 @@ def fix_bulk_update_versions(root: Path) -> tuple[list[str], list[str]]:
         if model is None:
             model = EntityModel(root)
             versions = _version_attributes(root, model)
+            hib5 = persistence_pkg(t) == "javax.persistence" and not any("jakarta.persistence" in (read(x) or "")
+                                                                         for x in java_sources(root, main_only=True))
         if not versions:
             return changes, todo
         edits = []
@@ -15178,18 +15604,22 @@ def fix_bulk_update_versions(root: Path) -> tuple[list[str], list[str]]:
             if re.search(rf"(?<!\w){re.escape(attr)}\s*=", q[m.end():end]):
                 continue
             where = f"{rel(p, root)}:{s['line']}"
-            if typ.rsplit(".", 1)[-1] not in ("int", "long", "short", "Integer", "Long", "Short"):
+            now = {"Timestamp": "current_timestamp", "Date": "current_timestamp", "LocalDateTime": "local datetime",
+                   "Instant": "instant"}.get(typ.rsplit(".", 1)[-1])
+            if now in ("local datetime", "instant"):
+                now = None if hib5 else now
+            if not now and typ.rsplit(".", 1)[-1] not in ("int", "long", "short", "Integer", "Long", "Short"):
                 todo.append(f"{where}: this bulk update leaves the @Version {attr} ({typ}) unchanged on Hibernate, OpenJPA updated it - "
                             f"set it in the query")
                 continue
             at = len(q[:end].rstrip())
             path = f"{m.group(2)}.{attr}" if m.group(2) else attr
-            fe = _site_edits(s, [(at, at, f", {path} = {path} + 1")])
+            fe = _site_edits(s, [(at, at, f", {path} = {now or path + ' + 1'}")])
             if fe is None:
-                todo.append(f"{where}: bulk update without a version increment - add `{path} = {path} + 1` to its set clause")
+                todo.append(f"{where}: bulk update without a version increment - add `{path} = {now or path + ' + 1'}` to its set clause")
                 continue
             edits += fe
-            changes.append(f"{where}: bulk update also sets {path} = {path} + 1 - OpenJPA increments the @Version in bulk updates, "
+            changes.append(f"{where}: bulk update also sets {path} = {now or path + ' + 1'} - OpenJPA increments the @Version in bulk updates, "
                            f"Hibernate does not")
         if edits:
             write_file(p, _apply_edits(t, sorted(set(edits))))
@@ -15231,6 +15661,840 @@ def _java_params(t: str, a: int, b: int) -> list[tuple[str, str]]:
     return out
 
 
+# ---- queries: null references, duplicates and value types ----------------------------------------------------------------
+def _all_query_files(root: Path, needle: str):
+    """_query_files with the query constants (static final String) that are not run as native SQL, queries put together
+    in local variables and queries passed to the project's own query methods."""
+    rx, uses, helpers = re.compile(needle, re.I), None, _query_helpers(root)
+    for p in java_sources(root):
+        t = read(p) or ""
+        if rx.search(t):
+            uses = uses if uses is not None else _typed_query_uses(root)
+            sites = [s for s in _jpql_sites(t, {}, built=True) if s["kind"] != "constant" or uses.get(s["name"], set()) - {"native"}]
+            have = {s["lits"][0][0] for s in sites if s["lits"]}
+            yield p, t, sites + [s for s in _helper_sites(t, helpers) if s["lits"][0][0] not in have]
+    for p in walk(root):
+        if p.suffix == ".xml" and "/target/" not in p.as_posix():
+            t = read(p) or ""
+            if "<named-query" in t and rx.search(t):
+                yield p, t, _xml_query_sites(t)
+
+
+def _site_route(s: dict, uses: dict) -> tuple:
+    return {"repository": ("repository", s.get("ret")), "count": ("count", None), "query": ("query", s.get("cls")), "helper": ("query", s.get("cls"))}.get(
+        s["kind"]) or (s["kind"], uses.get(s.get("name"), set()))
+
+
+_NOT_A_PATH = r"(?![\w.]|\s*\()"
+_CLAUSE_RX = re.compile(r"\b(?:where|group\s+by|order\s+by|having|(?:left|right|inner|cross)(?:\s+outer)?\s+join|join)\b|,", re.I)
+
+
+class _QueryPaths:
+    """The to-one navigation of one JPQL select: which paths are used where, and left joins for them."""
+
+    def __init__(self, query: str, model: "EntityModel", refs_null: bool):
+        self.model, self.refs_null = model, refs_null
+        self.q = q = _mask_jpql_strings(query)
+        self.sel = _jpql_select_list(q)
+        self.aliases = _jpql_aliases(query, model)
+        self.depth, self.sub, d, stack = [], [], 0, []
+        for i, ch in enumerate(q):                    # nesting depth, and whether a position is inside a subquery
+            if ch == "(":
+                stack.append(bool(re.match(r"\(\s*select\b", q[i:i + 40], re.I)))
+            self.depth.append(len(stack) - (ch == "("))
+            self.sub.append(any(stack))
+            if ch == ")" and stack:
+                stack.pop()
+                self.depth[-1] = len(stack)
+        self.joins: dict[tuple[str, str], str] = {}   # (owner alias, path) -> alias of a left join
+        self.inner: set[tuple[str, str]] = set()
+        self.ends: dict[str, int] = {}                # alias -> where further joins can be added
+        self.new: dict[str, str] = {}
+        if not self.sel:
+            return
+        for m in re.finditer(r"\bfrom\s+[\w.]+\s+(?:as\s+)?(\w+)", q[self.sel[1]:], re.I):
+            if self.depth[self.sel[1] + m.start()] == 0 and m.group(1) in self.aliases:
+                self.ends[m.group(1)] = self._next_clause(self.sel[1] + m.end())
+        for jm in _JPQL_JOIN_RX.finditer(q, self.sel[1]):
+            if self.depth[jm.start()] == 0 and jm.group(3):
+                owner, path = jm.group(2).split(".", 1)
+                if re.match(r"left", jm.group(0), re.I):
+                    self.joins[(owner, path)] = jm.group(3)
+                else:
+                    self.inner.add((owner, path))
+                self.ends[jm.group(3)] = self._next_clause(jm.end())
+        self.used = {x.lower() for x in re.findall(r"\w+", q)}
+
+    def _next_clause(self, i: int) -> int:
+        end = next((i + m.start() for m in _CLAUSE_RX.finditer(self.q[i:]) if self.depth[i + m.start()] == 0), len(self.q))
+        while end > i and self.q[end - 1].isspace():
+            end -= 1
+        return end
+
+    def steps(self, path: str, whole: bool = False) -> tuple[list[tuple[str, str]], str] | None:
+        """alias.a.b.c -> ([(path of a to-one reference, its class), ...], rest); whole: the path itself is a reference."""
+        parts = path.split(".")
+        cls, out, seg = self.aliases.get(parts[0]), [], []
+        entities = set(self.model.entity.values())
+        for k, part in enumerate(parts[1:], 1):
+            ft = self.model.field(cls, part) if cls else None
+            if not ft or _COLLECTION_RX.match(ft[0]):
+                return None
+            seg.append(part)
+            cls = ft[0].rsplit(".", 1)[-1]
+            if cls in entities and (whole or k < len(parts) - 1):
+                out.append((".".join(seg), cls))
+                seg = []
+        return out, ".".join(seg)
+
+    def required(self, path: str, steps) -> bool:
+        """Every reference of the path is mandatory (optional = false / nullable = false)."""
+        cls = self.aliases.get(path.split(".")[0])
+        for seg, target in steps:
+            c, ann, seen = cls, "", set()
+            while c and c not in seen and "." not in seg:
+                seen.add(c)
+                if seg in self.model.anns.get(c, {}):
+                    ann = self.model.anns[c][seg]
+                    break
+                c = self.model.parent.get(c)
+            if not re.search(r"\b(?:optional|nullable)\s*=\s*false\b", ann):
+                return False
+            cls = target
+        return True
+
+    def left_join(self, path: str, steps, rest: str) -> str | None:
+        """The path through left joins (added where the query has none yet)."""
+        owner = root = path.split(".")[0]
+        if root not in self.ends:
+            return None
+        for seg, _ in steps:
+            if (owner, seg) in self.inner:
+                return None
+            if (owner, seg) not in self.joins:
+                alias = f"{owner}_{seg.replace('.', '_')}"
+                while alias.lower() in self.used:
+                    alias += "_"
+                self.used.add(alias.lower())
+                self.joins[(owner, seg)] = alias
+                self.new[root] = self.new.get(root, "") + f" left join {owner}.{seg} {alias}"
+            owner = self.joins[(owner, seg)]
+        return owner + ("." + rest if rest else "")
+
+    def under_or(self, i: int, lo: int, hi: int) -> bool:
+        """Position i of the condition q[lo:hi] is in an operand of an OR."""
+        q, d = self.q, self.depth[i]
+        a = b = i
+        while True:
+            while a > lo and self.depth[a - 1] >= d and not (q[a - 1] == "(" and self.depth[a - 1] < d):
+                a -= 1
+            while b < hi and not (q[b] == ")" and self.depth[b] < d):
+                b += 1
+            level = "".join(ch if self.depth[a + k] == d else " " for k, ch in enumerate(q[a:b]))
+            if re.search(r"\bor\b", level, re.I):
+                return True
+            if d == 0 or a <= lo:
+                return False
+            a, d = a - 1, d - 1
+            b = min(b + 1, hi)
+
+
+_PATH_RX = re.compile(r"(?<![\w.:#])([A-Za-z_]\w*(?:\.\w+)+)" + _NOT_A_PATH)
+
+
+def _null_navigation_edits(query: str, model: "EntityModel", refs_null: bool) -> tuple[list, list[str]] | None:
+    """Edits of one JPQL select so that rows whose reference is null stay in the result where OpenJPA keeps them."""
+    qp = _QueryPaths(query, model, refs_null)
+    q = qp.q
+    if not qp.sel:
+        return None
+    top = [(m.group(1).lower().split()[0], m.start(1)) for m in re.finditer(r"\b(where|group\s+by|having|order\s+by)\b", q, re.I)
+           if qp.depth[m.start(1)] == 0 and m.start(1) > qp.sel[1]]
+    where = next((x for k, x in top if k == "where"), None)
+    wend = next((x for k, x in top if where is not None and x > where), len(q))
+    grouped = any(k in ("group", "having") for k, _ in top)
+    edits, what = [], []
+    cond = q[where + 5:wend] if where is not None else ""
+    # paths in the condition
+    outside, inside = set(), []
+    for m in _PATH_RX.finditer(q):
+        i = m.start()
+        if qp.sub[i] or m.group(1).split(".")[0] not in qp.aliases or re.search(r"\bjoin\s+(?:fetch\s+)?$", q[max(0, i - 30):i], re.I):
+            continue
+        whole = qp.steps(m.group(1), whole=True)
+        if whole is None:
+            continue
+        in_cond = where is not None and where < i < wend
+        entity = whole[0] and not whole[1]
+        st = whole if entity else qp.steps(m.group(1))
+        if not st or not st[0]:
+            continue
+        by_id = entity or st[1] == model.id_of(st[0][-1][1])
+        after = q[m.end():]
+        if in_cond and by_id and not entity and refs_null and re.match(r"\s+is\s+(?:not\s+)?null\b", after, re.I) and not qp.under_or(i, where + 5, wend):
+            edits.append((m.end() - len(st[1]) - 1, m.end(), ""))       # x.ref.id is null -> x.ref is null
+            what.append(f"`{m.group(1)} is null` -> `{m.group(1).rsplit('.', 1)[0]} is null`")
+            continue
+        if in_cond and qp.under_or(i, where + 5, wend):
+            if entity and re.match(r"\s+is\s+(?:not\s+)?null\b", after, re.I) and len(st[0]) == 1:
+                continue
+            if by_id and not refs_null and len(st[0]) == 1:
+                continue                              # the foreign key column: no join
+            inside.append((m, st))
+        elif not (by_id and len(st[0]) == 1) and not re.match(r"\s+is\s+null\b", after, re.I):
+            outside.add((m.group(1).split(".")[0], st[0][0][0]))
+    keep = {(m.group(1).split(".")[0], st[0][0][0]) for m, st in inside} - outside
+    for m, st in inside:
+        if (m.group(1).split(".")[0], st[0][0][0]) not in keep or qp.required(m.group(1), st[0]):
+            continue
+        new = qp.left_join(m.group(1), *st)
+        if new:
+            edits.append((m.start(), m.end(), new))
+            what.append(f"`{m.group(1)}` inside `or` through a left join")
+    # references in the select list
+    if not grouped:
+        for a, b in _item_spans(q[qp.sel[0]:qp.sel[1]], qp.sel[0]):
+            cm = re.match(r"new\s+[\w.]+\s*\(", q[a:b], re.I)
+            for x, y in _item_spans(q[a + cm.end():b - 1], a + cm.end()) if cm and q[b - 1] == ")" else [(a, b)]:
+                pm = re.match(r"([A-Za-z_]\w*(?:\.\w+)+)(?=\s+(?:as\s+)?\w+$|$)", q[x:y])
+                st = qp.steps(pm.group(1), whole=True) if pm else None
+                if not st or not st[0] or st[1] or qp.required(pm.group(1), st[0]):
+                    continue
+                ref = re.escape(pm.group(1))
+                if re.search(rf"(?<![\w.]){ref}(?:\.\w|\s*(?:=|<>|!=|in\b|is\s+not\s+null))|(?:=|<>|!=)\s*{ref}(?![\w])", cond, re.I) \
+                        and not re.search(r"\bor\b", cond, re.I):
+                    continue                          # the condition drops the rows without the reference anyway
+                if any((pm.group(1).split(".")[0], st[0][0][0]) == o for o in outside):
+                    continue
+                new = qp.left_join(pm.group(1), *st)
+                if new:
+                    edits.append((x, x + pm.end(), new))
+                    what.append(f"`select {pm.group(1)}` through a left join")
+    # order by a reference (or its id): the rows without it stay in the result
+    order = next((x for k, x in top if k == "order"), None)
+    if order is not None and not grouped and not re.match(r"\s*select\s+distinct\b", q, re.I):
+        for a, b in _item_spans(q[order:], order):
+            om = re.match(r"(?:order\s+by\s+)?([A-Za-z_]\w*(?:\.\w+)+)(?=\s+(?:asc|desc|nulls)\b|\s*$)", q[a:b], re.I)
+            st = qp.steps(om.group(1), whole=True) if om else None
+            if not st or not st[0] or st[1] not in ("", model.id_of(st[0][-1][1])) or qp.required(om.group(1), st[0]) \
+                    or st[1] and len(st[0]) == 1 and not refs_null or (om.group(1).split(".")[0], st[0][0][0]) in outside:
+                continue
+            key = model.id_of(st[0][-1][1])
+            new = qp.left_join(om.group(1), st[0], key) if key else None
+            if new:
+                edits.append((a + om.start(1), a + om.end(1), new))
+                what.append(f"`order by {om.group(1)}` through a left join")
+    if not edits:
+        return None
+    for alias, text in qp.new.items():
+        edits.append((qp.ends[alias], qp.ends[alias], text))
+    return edits, list(dict.fromkeys(what))
+
+
+def _unused_range(query: str, model: "EntityModel") -> tuple[int, int, str] | None:
+    """(start, end, text) of a `, Entity x` in the from clause of a select whose x occurs nowhere else."""
+    q = _mask_jpql_strings(query)
+    fm = re.search(r"\bfrom\s+[\w.]+\s+(?:as\s+)?\w+((?:\s*,\s*[\w.]+\s+(?:as\s+)?\w+)+)\s*(?=$|\bwhere\b|\border\b)", q, re.I)
+    if not re.match(r"\s*select\b", q, re.I) or len(re.findall(r"\bselect\b", q, re.I)) != 1 or not fm:
+        return None
+    for m in re.finditer(r"\s*,\s*([\w.]+)\s+(?:as\s+)?(\w+)", fm.group(1)):
+        if m.group(1).rsplit(".", 1)[-1] in model.entity and len(re.findall(rf"(?<![\w.]){re.escape(m.group(2))}\b", q)) == 1:
+            return fm.start(1) + m.start(), fm.start(1) + m.end(), " ".join(m.group(0).split())
+    return None
+
+
+def _missing_refs_null(root: Path) -> bool:
+    return any(p.name == "OpenJpaSemanticsIntegrator.java" and re.search(r"setIgnoreNotFound\(\s*true", read(p) or "")
+               for p in java_sources(root, main_only=True))
+
+
+def fix_null_navigation(root: Path) -> tuple[list[str], list[str]]:
+    """`select k.parent from Kid k` and `where k.parent.name = 'x' or ...`: OpenJPA keeps the rows without a parent (outer
+    join), Hibernate joins the parent with an inner join and drops them. Written as an explicit left join, which means the
+    same on every provider (verified against OpenJPA 3.2 on 5.6/6.6/7.4)."""
+    changes, todo = [], []
+    model = refs_null = None
+    for p, t, sites in _all_query_files(root, r"\bselect\b"):
+        if model is None:
+            model, refs_null = EntityModel(root), _missing_refs_null(root)
+        edits = []
+        for s in sites:
+            um = None if s.get("built") else _unused_range(s["query"], model)
+            fe = _site_edits(s, [(um[0], um[1], "")]) if um else None
+            if fe:
+                edits += fe
+                changes.append(f"{rel(p, root)}:{s['line']}: JPQL `{um[2]}` removed from the from clause - it is used nowhere: OpenJPA left it "
+                               f"out of the SQL, Hibernate multiplies the rows by it")
+                continue
+            r = _null_navigation_edits(s["query"], model, refs_null)
+            if not r:
+                continue
+            fe, where = _site_edits(s, r[0]), f"{rel(p, root)}:{s['line']}"
+            if fe is None:
+                todo.append(f"{where}: JPQL {'; '.join(r[1])} needed - OpenJPA keeps the rows whose reference is null, Hibernate's implicit "
+                            f"inner join drops them")
+                continue
+            edits += fe
+            changes.append(f"{where}: JPQL {'; '.join(r[1])} - OpenJPA keeps the rows whose reference is null, Hibernate's implicit inner "
+                           f"join drops them")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    return changes, todo
+
+
+def _may_repeat(query: str, model: "EntityModel") -> bool:
+    """A select of one entity that can return the same entity several times."""
+    sh = _jpql_shape(query, model)
+    if not sh or sh["distinct"] or sh["grouped"] or len(sh["items"]) != 1:
+        return False
+    q, aliases = sh["q"], _jpql_aliases(query, model)
+    a, b = sh["items"][0]
+    item = re.sub(r"\s+(?:as\s+)?\w+$", "", q[a:b])
+    if "." in item and re.fullmatch(r"\w+(?:\.\w+)+", item):
+        ft = model.path_type(aliases, item)
+        return bool(ft and ft[0].rsplit(".", 1)[-1] in model.entity.values())
+    if item not in aliases:
+        return False
+    joins = [j for j in sh["joins"] if not j["fetch"]]
+    if any(j["alias"] == item for j in sh["joins"]):
+        return True
+    fm = re.search(r"\bfrom\b(.*?)(?=\bwhere\b|\bgroup\s+by\b|\border\s+by\b|$)", q[sh["from"]:], re.I | re.S)
+    return any(j["collection"] for j in joins) or bool(fm and "," in re.sub(r"\([^()]*\)", "", fm.group(1)))
+
+
+def _result_stream_edits(t: str, mask: str, m, c: int, typed: bool, edits: list, imports: set, lines: list):
+    """getResultList() of the query created by the call m (closing parenthesis at c), also through the variable the query
+    is assigned to -> getResultStream().collect(Collectors.toList())."""
+    start = max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1
+    am = re.match(r"\s*(?:([\w$.]+(?:\s*<[^;{}()=]*>)?)\s+)?(\w+)\s*=(?!=)", mask[start:m.start()])
+    semi = mask.find(";", c)
+    spots = [(c + 1, None)]
+    if am and semi != -1:
+        for vm in re.finditer(rf"(?<![\w$.]){re.escape(am.group(2))}(?![\w$])", mask[semi + 1:_block_end(mask, semi + 1)]):
+            at = semi + 1 + vm.end()
+            if re.match(r"\s*=(?!=)", mask[at:]):
+                break
+            spots.append((at, semi + 1 + vm.start()))
+    for at, begin in spots:
+        while True:
+            cm = re.match(r"\s*\.\s*(\w+)\s*\(", mask[at:])
+            o = at + cm.end() - 1 if cm else -1
+            e = _match_close(mask, o) if cm else -1
+            if not cm or e < o:
+                break
+            if cm.group(1) == "getResultList":
+                new = ".getResultStream().collect(Collectors.toList())"
+                ws = re.match(r"\s*", mask[at:]).end()
+                if not typed:
+                    if begin is None:
+                        rm = re.search(r"[\w$.]+(?:\s*\(\s*\))?\s*$", mask[start:m.start()])
+                        begin = start + rm.start() if rm else None
+                    if begin is None:
+                        break
+                    if not re.search(r"\(\s*(?:[\w.]+\.)?(?:List|Collection|Iterable)\s*(?:<[^()]*>)?\s*\)\s*$", mask[start if begin > start else 0:begin]):
+                        chained = re.match(r"\s*\.", mask[e + 1:])
+                        edits.append((begin, begin, "((List) " if chained else "(List) "))
+                        new += ")" if chained else ""
+                        imports.add("java.util.List")
+                edits.append((at + ws, e + 1, new))
+                imports.add("java.util.stream.Collectors")
+                lines.append(t.count("\n", 0, at + ws) + 1)
+                break
+            if cm.group(1) not in _QUERY_CHAIN:
+                break
+            at = e + 1
+
+
+def _repeating_helpers(root: Path, model: "EntityModel") -> dict[Path, set]:
+    """{source: query parameters of its _query_helpers methods that get a query with repeated entities}."""
+    helpers, names, out = _query_helpers(root), set(), {}
+    for p in java_sources(root) if helpers else ():
+        names |= {re.match(r"\w+", (read(p) or "")[s["ann"][0]:]).group(0) for s in _helper_sites(read(p) or "", helpers)
+                  if _may_repeat(s["query"], model)}
+    for p in java_sources(root) if names else ():
+        mask = java_code_mask(read(p) or "")
+        for h in _method_heads(mask):
+            if h.group("name") in names:
+                params = split_top_level(h.group("params"))
+                out.setdefault(p, set()).update(params[i].split()[-1] for n, i in helpers[h.group("name")] if abs(n) == len(params))
+    return out
+
+
+def fix_dropped_duplicates(root: Path) -> tuple[list[str], list[str]]:
+    """getResultList() of a query for one entity: Hibernate 6/7 return every entity once (`select k.parent from Kid k`,
+    `select p from Parent p join p.kids k`), OpenJPA and Hibernate 5 one element per row - list sizes and counts change.
+    getResultStream() returns every row on all versions."""
+    changes, todo = [], []
+    if not any(_ENTITY_ANN_RX.search(read(p) or "") for p in java_sources(root, main_only=True)):
+        return changes, todo
+    model = named = None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*create(?:Named)?Query\s*\(|@(?:[\w.]+\.)?Query\b", t):
+            continue
+        if model is None:
+            model, named = EntityModel(root), _named_queries(root)
+            repeating = _repeating_helpers(root, model)
+        mask, consts, edits, imports, lines = java_code_mask(t), None, [], set(), []
+        for s in _jpql_sites(t):
+            if s["kind"] == "repository" and re.match(r"(?:[\w.]+\.)?(?:List|Collection|Iterable|Page|Slice)\s*<", s.get("ret") or "") \
+                    and _may_repeat(s["query"], model):
+                todo.append(f"{rel(p, root)}:{s['line']}: {s.get('name')}() can find the same entity several times: OpenJPA and Hibernate 5 "
+                            f"return it once per row, Hibernate 6/7 once - only relevant when the size of the list or the page matters "
+                            f"(then select the id or a second column as well)")
+        for m in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            if c < m.end():
+                continue
+            consts = consts if consts is not None else _string_constants(t)
+            query, first = _query_at(t, mask, m, c, consts, named), re.match(r"\s*(\w+)\s*[,)]", mask[m.end():c + 1])
+            if not (_may_repeat(query, model) if query else first and first.group(1) in repeating.get(p, ())):
+                continue
+            typed = bool(re.search(r",\s*[\w.]+\s*\.\s*class\s*$", mask[m.end():c]))
+            _result_stream_edits(t, mask, m, c, typed, edits, imports, lines)
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+            changes.append(f"{rel(p, root)}: line {', '.join(map(str, sorted(set(lines))))}: getResultList() -> getResultStream().collect(..) - "
+                           f"Hibernate 6/7 lists return each entity once, OpenJPA one element per row")
+    return changes, todo
+
+
+_WHOLE = {"int", "Integer", "short", "Short"}
+_WHOLE_LONG = {"long", "Long", "BigInteger"}
+
+
+def _value_kind(e: str, model: "EntityModel", aliases: dict) -> str | None:
+    """'int' / 'long' for a whole-number JPQL expression in OpenJPA's types (int literals, mod and size() are Long there),
+    'long!' where Hibernate returns an Integer instead; None for everything else."""
+    e = e.strip()
+    while e.startswith("(") and _match_close(e, 0) == len(e) - 1:
+        e = e[1:-1].strip()
+    if re.fullmatch(r"\d+", e):
+        return "long!"
+    if re.fullmatch(r"\w+(?:\.\w+)+", e):
+        ft = model.path_type(aliases, e)
+        typ = ft[0].replace("java.lang.", "") if ft else ""
+        return "int" if typ in _WHOLE else "long" if typ in _WHOLE_LONG else None
+    kinds = None
+    depth, cut = 0, []
+    for i, ch in enumerate(e):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and ch in "+-*/" and i and e[:i].rstrip()[-1:] not in tuple("+-*/(,"):
+            cut.append(i)
+    fm = re.match(r"(\w+)\s*\(", e)
+    if cut and not re.match(r"case\b", e, re.I):
+        parts = [e[a:b] for a, b in zip([0] + [c + 1 for c in cut], cut + [len(e)])]
+        kinds = [_value_kind(x, model, aliases) for x in parts]
+    elif fm and _match_close(e, fm.end() - 1) == len(e) - 1:
+        fn, args = fm.group(1).lower(), split_top_level(e[fm.end():-1])
+        if fn == "size":
+            return "long!"
+        if fn in ("max", "min", "mod", "coalesce") and args:
+            kinds = [_value_kind(re.sub(r"^\s*distinct\s+", "", x, flags=re.I), model, aliases) for x in args]
+            if fn == "mod" and None not in kinds:
+                kinds.append("long!")
+            if fn == "coalesce" and "int" not in kinds and "long" not in kinds:
+                return None
+    elif re.match(r"case\b.*\bend$", e, re.I | re.S):
+        if len(re.findall(r"\bcase\b", e, re.I)) > 1 or "(" in re.sub(r".*?\bthen\b", "", e, flags=re.I | re.S):
+            return None
+        vals = [x for x in re.findall(r"\b(?:then|else)\s+(.*?)(?=\s+(?:when|else|end)\b)", e, re.I | re.S) if x.strip().lower() != "null"]
+        kinds = [_value_kind(x, model, aliases) for x in vals]
+    if not kinds or None in kinds:
+        return None
+    return "long" if "long" in kinds else "long!" if "long!" in kinds else "int"
+
+
+def fix_jpql_value_types(root: Path) -> tuple[list[str], list[str]]:
+    """Whole numbers calculated in a JPQL select list (x.n * 2, case ... then 1 else 0 end, mod(), size(), a literal):
+    OpenJPA returns a Long, Hibernate an Integer - `(Long) row[1]` fails with a ClassCastException. And decimal literals
+    (x.n * 1.5): OpenJPA BigDecimal, Hibernate Double. The query says which type it returns."""
+    changes, todo = [], []
+    model = uses = None
+    for p, t, sites in _all_query_files(root, r"\bselect\b"):
+        if model is None:
+            model, uses = EntityModel(root), _typed_query_uses(root)
+        edits = []
+        for s in sites:
+            kind, info = _site_route(s, uses)
+            classes = {info} if kind == "query" else set(info or ()) if kind in ("named", "constant", "xml") else set()
+            classes = {c.replace("java.lang.", "") for c in classes if c}
+            if kind == "count" or kind == "repository" and not re.search(r"\b(?:Object|Tuple)\b", info or "") \
+                    or classes - {"Long", "Object[]", "Object", "Tuple", "BigDecimal", "java.math.BigDecimal", "Number"}:
+                continue
+            q = _mask_jpql_strings(s["query"])
+            sel = _jpql_select_list(q)
+            if not sel:
+                continue
+            aliases, qe, what = _jpql_aliases(s["query"], model), [], []
+            for a, b in _item_spans(q[sel[0]:sel[1]], sel[0]):
+                item = q[a:b]
+                if re.match(r"new\b", item, re.I):
+                    continue
+                al = re.search(r"\s+as\s+\w+$|(?<=[)\w])\s+(?!end$)\w+$", item, re.I)
+                bare = item[:al.start()] if al else item
+                av = re.fullmatch(r"avg\s*\((?!\s*distinct\b)(.*)\)", bare, re.I | re.S)
+                ak = _value_kind(av.group(1), model, aliases) if av and not re.fullmatch(r"\s*[\w.]+\s*", av.group(1)) else None
+                if ak:                                # the average of an expression has the type of the expression
+                    qe += [(a, a, "cast("), (a + len(bare), a + len(bare), " as integer)" if ak == "int" else " as long)")]
+                    what.append(f"`{' '.join(bare.split())}` as {'integer' if ak == 'int' else 'long'}")
+                    continue
+                if _value_kind(bare, model, aliases) == "long!":
+                    qe += [(a, a, "cast("), (a + len(bare), a + len(bare), " as long)")]
+                    what.append(f"`{' '.join(bare.split())}` as long")
+                    continue
+                decimals = [m for m in re.finditer(r"(?<![\w.])\d+\.\d+(?![\w.])", bare)]
+                types = [(model.path_type(aliases, m.group(1)) or ("?",))[0].rsplit(".", 1)[-1] for m in _PATH_RX.finditer(bare)]
+                if decimals and all(x in _WHOLE | _WHOLE_LONG | {"BigDecimal"} for x in types) and not re.search(r"\w+\s*\(|\bcase\b", bare, re.I):
+                    qe += [(a + m.end(), a + m.end(), "BD") for m in decimals]
+                    what.append(f"`{' '.join(bare.split())}` as BigDecimal")
+            fe = _site_edits(s, qe) if qe else None
+            if fe:
+                edits += fe
+                changes.append(f"{rel(p, root)}:{s['line']}: JPQL {', '.join(what)} - the type OpenJPA returned, Hibernate returns "
+                               f"{'Double' if 'BigDecimal' in what[0] else 'Integer'}")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+    return changes, todo
+
+
+def fix_like_on_numbers(root: Path) -> tuple[list[str], list[str]]:
+    """`x.number like '1%'`: OpenJPA and Hibernate 5 leave the conversion to the database, Hibernate 6/7 reject the query."""
+    changes, todo = [], []
+    model = None
+    for p, t, sites in _all_query_files(root, r"\blike\b"):
+        model = model or EntityModel(root)
+        edits = []
+        for s in sites:
+            q = _mask_jpql_strings(s["query"])
+            aliases = _jpql_aliases(s["query"], model)
+            um = re.match(r"\s*(?:update|delete\s+(?:from\s+)?)\s*([\w.]+)\s+(?:as\s+)?(?!set\b|where\b)(\w+)", q, re.I)
+            if um and um.group(1).rsplit(".", 1)[-1] in model.entity:
+                aliases[um.group(2)] = model.entity[um.group(1).rsplit(".", 1)[-1]]
+            qe = []
+            for m in re.finditer(_JPQL_PATH + r"(?=\s+(?:not\s+)?like\b)", q, re.I):
+                typ = (model.path_type(aliases, m.group(1)) or ("",))[0].rsplit(".", 1)[-1]
+                if typ in _WHOLE | _WHOLE_LONG | {"BigDecimal", "Double", "double", "Float", "float"}:
+                    qe += [(m.start(1), m.start(1), "cast("), (m.end(1), m.end(1), " as string)")]
+            fe = _site_edits(s, qe) if qe else None
+            if fe:
+                edits += fe
+                changes.append(f"{rel(p, root)}:{s['line']}: JPQL like on a number: cast(.. as string) - Hibernate 6/7 accept like for strings only")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+    return changes, todo
+
+
+def fix_jdbc_escape_literals(root: Path) -> tuple[list[str], list[str]]:
+    """{d '2020-01-31'} / {ts '...'} / {t '...'} in JPQL: Hibernate 5.6 does not know them; cast('...' as date) works on
+    every version."""
+    changes = []
+    for p, t, sites in _all_query_files(root, r"\{\s*(?:d|ts|t)\s+'"):
+        edits = []
+        for s in sites:
+            qe = [(m.start(), m.end(), f"cast({m.group(2)} as {dict(d='date', ts='timestamp', t='time')[m.group(1).lower()]})")
+                  for m in re.finditer(r"\{\s*(d|ts|t)\s+('[^']*')\s*\}", s["query"], re.I)]
+            fe = []
+            for a, b, r in qe:
+                f0, f1 = _site_pos(s, a), _site_pos(s, b)
+                if f0 is not None and f1 is not None and f1 - f0 == b - a:
+                    fe.append((f0, f1, r))
+            if fe:
+                edits += fe
+                changes.append(f"{rel(p, root)}:{s['line']}: JPQL {{d '..'}}/{{ts '..'}} -> cast('..' as date/timestamp) (Hibernate 5.6 does not "
+                               f"know the escape syntax)")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    return changes, []
+
+
+class _NullFlow:
+    """Which variables can be null where: a literal null or a nullable value passed to a parameter, @Nullable,
+    @RequestParam(required = false), orElse(null), variables assigned null - and not checked before."""
+
+    def __init__(self, root: Path):
+        self.params = _null_arguments(root)           # (method, number of parameters, index)
+        self.methods, self.files = [], {}
+        calls = []
+        for p in java_sources(root, main_only=True):
+            t = read(p) or ""
+            mask = java_code_mask(t)
+            self.files[p] = (t, mask)
+            closes = _bracket_closes(mask, "{}")
+            for h in _method_heads(mask):
+                b0 = h.end() - 1
+                if h.group("name") in _STMT_KEYWORDS or h.group("name") in ("catch", "return", "new") or b0 not in closes:
+                    continue
+                params = []
+                for i, x in enumerate(split_top_level(h.group("params"))):
+                    words = x.split()
+                    params.append(words[-1] if words else "")
+                    if "@Nullable" in x or re.search(r"@(?:[\w.]+\.)?Request(?:Param|Header)\s*\([^)]*\brequired\s*=\s*false\b", x) \
+                            and not re.search(r"\bdefaultValue\b", x) and not re.search(r"\b(?:int|long|boolean|Optional<.*>)\s+\w+$", x):
+                        self.params.add((h.group("name"), len(split_top_level(h.group("params"))), i))
+                self.methods.append({"path": p, "name": h.group("name"), "params": params, "open": b0, "close": closes[b0]})
+        for m in self.methods:
+            t, mask = self.files[m["path"]]
+            for cm in re.finditer(r"(?<![\w$])(\w+)\s*\(", mask[m["open"]:m["close"]]):
+                if cm.group(1) in _STMT_KEYWORDS or cm.group(1) in ("catch", "super", "this"):
+                    continue
+                o = m["open"] + cm.end() - 1
+                c = _match_close(mask, o)
+                args = split_top_level(t[o + 1:c]) if c > o + 1 else []
+                calls += [(cm.group(1), len(args), i, a, m, o) for i, a in enumerate(args) if re.fullmatch(r"\w+|.*\bnull\b.*", a, re.S)]
+        known = {(m["name"], len(m["params"])) for m in self.methods}
+        for p in java_sources(root, main_only=True):  # methods without a body: repositories, interfaces
+            for dm in re.finditer(r"[\w>\]]\s+(\w+)\s*\(([^(){};]*(?:\((?:[^()]|\([^()]*\))*\)[^(){};]*)*)\)\s*(?:throws[\w.,\s]+)?;", self.files[p][1]):
+                known.add((dm.group(1), len(split_top_level(dm.group(2)))))
+        calls = [c for c in calls if (c[0], c[1]) in known]
+        for _ in range(8):
+            more = {(n, k, i) for n, k, i, a, m, o in calls if (n, k, i) not in self.params and self.nullable(a, m, o)}
+            if not more:
+                break
+            self.params |= more
+
+    def method_at(self, path: Path, i: int) -> dict | None:
+        best = None
+        for m in self.methods:
+            if m["path"] == path and m["open"] < i < m["close"] and (best is None or m["open"] > best["open"]):
+                best = m
+        return best
+
+    def nullable(self, expr: str, m: dict | None, at: int) -> bool:
+        e = expr.strip()
+        if e == "null" or re.search(r"\.\s*orElse\s*\(\s*null\s*\)\s*$|[?:]\s*null\s*$", e) and not re.search(r"\w+\s*\([^()]*\bnull\b[^()]*\)\s*$", re.sub(r"\.\s*orElse\s*\(\s*null\s*\)", "", e)):
+            return True
+        if not m or not re.fullmatch(r"\w+", e):
+            return False
+        mask = self.files[m["path"]][1]
+        body = mask[m["open"]:at]
+        if self._guarded(mask, m, e, at):
+            return False
+        if e in m["params"] and (m["name"], len(m["params"]), m["params"].index(e)) in self.params:
+            return True
+        assigned = re.findall(rf"(?<![\w$.]){re.escape(e)}\s*=(?!=)\s*([^;]*);", body)
+        return any(self.nullable(a, None, at) for a in assigned if a.strip() != e)
+
+    @staticmethod
+    def _guarded(mask: str, m: dict, v: str, at: int) -> bool:
+        """The code only gets to position at when v is not null."""
+        ve, a0 = re.escape(v), m["open"]
+        body = mask[a0:at]
+        if not re.search(rf"\b{ve}\b", body):
+            return False
+        if re.search(rf"\b(?:requireNonNull|notNull|hasText|isNotNull|checkNotNull)\s*\(\s*{ve}\b[^;{{}}]*;", body):
+            return True
+        stmt = body[max(body.rfind(c) for c in ";{}") + 1:]
+        if re.search(rf"\b{ve}\s*[!=]=\s*null\b[^?]*\?", stmt):
+            return True
+        for g in re.finditer(r"\bif\s*\(", body):
+            c = _match_close(mask, a0 + g.end() - 1)
+            cond = mask[a0 + g.end():c]
+            if c < 0 or not re.search(rf"\b{ve}\b", cond):
+                continue
+            end = _statement_end(mask, c + 1 + len(mask[c + 1:]) - len(mask[c + 1:].lstrip()), len(mask))
+            if re.search(rf"\b{ve}\s*!=\s*null|!\s*[\w.]*(?:isEmpty|isBlank|isNull)\w*\s*\(\s*{ve}\s*\)|(?:hasText|hasLength|isNotBlank|isNotEmpty|nonNull)\s*\(\s*{ve}\s*\)", cond) \
+                    and c < at < end and "||" not in cond:
+                return True
+            if re.search(rf"\b{ve}\s*==\s*null|(?<!!)\b[\w.]*(?:isEmpty|isBlank|isNull)\w*\s*\(\s*{ve}\s*\)", cond) and end <= at and "&&" not in cond \
+                    and re.search(r"\b(?:return|throw|continue)\b|(?<![\w.])" + ve + r"\s*=(?!=)", mask[c:end]):
+                return True
+        return False
+
+
+def _wrap_unless_statement(mask: str, a: int, b: int, code: str) -> str:
+    """code for the expression mask[a:b], in parentheses unless it is a whole assigned or returned value or argument."""
+    before, after = mask[max(0, a - 200):a].rstrip(), mask[b:b + 200].lstrip()[:1]
+    return code if after in (";", ",", ")") and re.search(r"(?:[=(,]|\breturn)$", before) and not before.endswith(("==", "!=")) else f"({code})"
+
+
+def fix_null_lookups(root: Path) -> tuple[list[str], list[str]]:
+    """em.find(X.class, null): OpenJPA returns null, Hibernate throws ("id to load is required for loading") - guarded where
+    the id can be null: nullable variables and getters of nullable attributes (not ids)."""
+    changes, todo = [], []
+    flow = getters = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\.\s*find\s*\(\s*\w+\s*\.\s*class\s*,", t):
+            continue
+        if flow is None:
+            flow, model = _NullFlow(root), EntityModel(root)
+            ids = set(model.ids.values()) - {None}
+            getters = {f"get{f[0].upper()}{f[1:]}" for c in model.fields.values() for f, (typ, _) in c.items()
+                       if f not in ids and typ.replace("java.lang.", "") in ("Long", "Integer", "Short", "String")}
+        mask, edits = java_code_mask(t), []
+        for m in re.finditer(r"(?<![\w$.)])((?:this\s*\.\s*)?\w+(?:\s*\(\s*\))?)\s*\.\s*find\s*\(\s*[\w.]+\s*\.\s*class\s*,", mask):
+            if not re.search(r"em$|entityManager|session", m.group(1), re.I):
+                continue
+            o = mask.index("(", mask.index("find", m.end(1)))
+            c = _match_close(mask, o)
+            args = split_top_level(t[o + 1:c])
+            if c < o or len(args) < 2:
+                continue
+            arg, meth = args[1].strip(), flow.method_at(p, m.start())
+            gm = re.fullmatch(r"(?:\w+\s*\.\s*)(get\w+)\s*\(\s*\)", arg)
+            stmt = mask[max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1:m.start()]
+            if arg == "null":
+                rep = "null"
+            elif gm and gm.group(1) in getters:
+                lo = meth["open"] if meth else max(0, m.start() - 2000)
+                if re.search(re.escape(re.sub(r"\s", "", arg)) + r"[!=]=null", re.sub(r"\s", "", mask[lo:m.start()])):
+                    continue
+                rep = f"{arg} == null ? null : {t[m.start():c + 1]}"
+            elif re.fullmatch(r"\w+", arg) and meth and flow.nullable(arg, meth, m.start()):
+                rep = f"{arg} == null ? null : {t[m.start():c + 1]}"
+            else:
+                continue
+            if rep == "null" and not re.search(r"[=]\s*$|\breturn\s*$", stmt):
+                continue
+            edits.append((m.start(), c + 1, _wrap_unless_statement(mask, m.start(), c + 1, rep)))
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: find(.., {arg}) only with an id - OpenJPA returned null for "
+                           f"a null id, Hibernate throws an IllegalArgumentException")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+    return changes, todo
+
+
+def fix_criteria_nulls(root: Path) -> tuple[list[str], list[str]]:
+    """Criteria API with OpenJPA's meaning: cb.equal(x, null) is `is null`, root.get("ref").get("a") inside or() and
+    select(root.get("ref")) keep the rows without the reference (left join), like() works on numbers."""
+    changes, todo = [], []
+    flow = model = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\b(?:CriteriaBuilder|Specification)\b", t):
+            continue
+        if model is None:
+            model, flow = EntityModel(root), _NullFlow(root)
+        entities = set(model.entity.values())
+        mask, edits, imports = java_code_mask(t), [], set()
+        cbs = set(re.findall(r"\bCriteriaBuilder\s+(\w+)", mask)) | {"cb", "criteriaBuilder"}
+        roots = dict((v, c) for c, v in re.findall(r"\b(?:Root|From|Join|Path)\s*<(?:[^<>]*,)?\s*(?:[\w.]+\.)?(\w+)\s*>\s+(\w+)", mask))
+        spec = set(re.findall(r"\bSpecification\s*<\s*(?:[\w.]+\.)?(\w+)\s*>", mask)) & entities
+        if len(spec) == 1:
+            for lm in re.finditer(r"\(\s*(?:final\s+)?(\w+)\s*,\s*\w+\s*,\s*(\w+)\s*\)\s*->", mask):
+                roots.setdefault(lm.group(1), next(iter(spec)))
+                cbs.add(lm.group(2))
+        cb = "|".join(map(re.escape, cbs))
+
+        def attribute(i, code):
+            """(root variable, [(attribute, source of the get argument, start, end of .get(..))]) of x.get("a").get("b")."""
+            vm = re.match(r"\s*(\w+)", code)
+            if not vm or vm.group(1) not in roots:
+                return None
+            at, cls, out = vm.end(), roots[vm.group(1)], []
+            while True:
+                gm = re.match(r"\s*\.\s*(?:<[^()]*?>\s*)?get\s*\(\s*(?:\"(\w+)\"|\w+_\s*\.\s*(\w+))\s*\)", t[i + at:i + len(code)])
+                if not gm:
+                    break
+                a = gm.group(1) or gm.group(2)
+                ft = model.field(cls, a) if cls else None
+                out.append((a, ft[0].rsplit(".", 1)[-1] if ft else None, i + at + gm.start(), i + at + gm.end(), re.search(r"\(\s*(.*?)\s*\)$", gm.group(0), re.S).group(1)))
+                cls = out[-1][1]
+                at += gm.end()
+            return (vm.group(1), out, at) if out else None
+
+        def left(i, code, whole):
+            r = attribute(i, code)
+            for k, (a, typ, x, y, src) in enumerate(r[1] if r else ()):
+                last = k == len(r[1]) - 1
+                if typ not in entities or last and not whole:
+                    break
+                if not last and k + 1 == len(r[1]) - 1 and r[1][k + 1][0] == model.id_of(typ) and not whole:
+                    break                             # ref.id: the foreign key column, no join
+                edits.append((x, y, f".join({src}, JoinType.LEFT)"))
+                imports.add(persistence_pkg(t) + ".criteria.JoinType")
+
+        for m in re.finditer(rf"(?<![\w$.])(?:{cb})\s*\.\s*(equal|notEqual)\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            args = split_top_level(t[m.end():c]) if c > 0 else []
+            if len(args) != 2:
+                continue
+            v = re.sub(r"^\(\s*[\w.<>?]+\s*\)\s*", "", args[1])
+            fn = "isNull" if m.group(1) == "equal" else "isNotNull"
+            name = re.match(r"\w+", m.group(0)).group(0)
+            meth = flow.method_at(p, m.start())
+            if v == "null":
+                edits.append((m.start(), c + 1, f"{name}.{fn}({args[0]})"))
+            elif re.fullmatch(r"\w+", v) and meth and flow.nullable(v, meth, m.start()) and "->" not in mask[m.end():c]:
+                if any(m.start() < a < c for a, _, _ in edits):
+                    continue
+                edits.append((m.start(), c + 1, _wrap_unless_statement(mask, m.start(), c + 1, f"{v} == null ? {name}.{fn}({args[0]}) : {t[m.start():c + 1]}")))
+            else:
+                continue
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: criteria {m.group(1)}(.., null) is {fn} - as in OpenJPA (Hibernate: never true)")
+        taken = [(a, b) for a, b, _ in edits]
+        n = len(edits)
+        for m in re.finditer(rf"(?<![\w$.])(?:{cb})\s*\.\s*or\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            if c < 0:
+                continue
+            spans = [(m.end(), c)]
+            for vm in re.finditer(r"(?<![\w$.\"])(\w+)(?=\s*[,)])", mask[m.end():c + 1]):       # Predicate a = cb.equal(..); cb.or(a, b)
+                meth = flow.method_at(p, m.start())
+                d = re.search(rf"\bPredicate\s+{re.escape(vm.group(1))}\s*=\s*([^;]*);", mask[meth["open"]:m.start()]) if meth else None
+                if d:
+                    spans.append((meth["open"] + d.start(1), meth["open"] + d.end(1)))
+            for a, b in spans:
+                for rm in re.finditer(r"(?<![\w$.])(\w+)(?=\s*\.\s*(?:<[^()]*?>\s*)?get\s*\()", mask[a:b]):
+                    if not any(x <= a + rm.start() < y for x, y in taken):
+                        left(a + rm.start(), t[a + rm.start():b], False)
+        for m in re.finditer(r"\.\s*(select|multiselect)\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            i = m.end()
+            for raw in t[m.end():c].split(",") if c > 0 else ():
+                r = attribute(i, raw)
+                if r and not raw[r[2]:].strip() and r[1][-1][1] in entities:
+                    left(i, raw, True)
+                i += len(raw) + 1
+        whole = {m.group(1): (m.start(), e) for m in re.finditer(r"(?<![\w$.])(\w+)\s*\.\s*select\s*\(", mask)
+                 for e in [_match_close(mask, m.end() - 1)]
+                 if any(m.end() <= a < e for a, _, _ in edits[n:]) and "distinct" not in t[m.start():t.find(";", e) + 1]}
+        # select(x).distinct(true).orderBy(y): y is not selected, which the databases reject
+        for m in re.finditer(r"\.\s*select\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            dm = re.match(r"\s*\.\s*distinct\s*\(\s*true\s*\)", mask[c + 1:])
+            stop = mask.find(";", c)
+            r = attribute(m.end(), t[m.end():c]) if dm and stop != -1 else None
+            om = re.search(rf"\.\s*orderBy\s*\(\s*(?:{cb})\s*\.\s*(?:asc|desc)\s*\(", mask[c + 1 + dm.end():stop]) if r else None
+            if not om or t[m.end():c][r[2]:].strip() or r[1][-1][1] in entities or re.search(r"\.\s*groupBy\b", mask[c:stop]):
+                continue
+            x = c + 1 + dm.end() + om.end()
+            y = _match_close(mask, x - 1)
+            key = t[x:y].strip()
+            flat = lambda e: re.sub(r"\s|<\w+>", "", e)
+            if flat(key) == flat(t[m.end():c]) or not attribute(x, key) or mask[y + 1:y + 2] != ")":
+                continue
+            edits.append((c + 1, c + 1 + dm.end(), f".groupBy({t[m.end():c].strip()}, {key})"))
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, c) + 1}: criteria distinct(true) with orderBy of an unselected value -> groupBy "
+                           f"of both - OpenJPA selected the order value as well, with Hibernate the database rejects the query")
+        lines = []
+        for m in re.finditer(r"\.\s*create(Query)\s*\(\s*(\w+)\s*\)", mask):
+            if m.group(2) in whole:                   # the same entity in several rows
+                _result_stream_edits(t, mask, m, m.end() - 1, True, edits, imports, lines)
+        if len(edits) > n:
+            changes.append(f"{rel(p, root)}: criteria get(\"ref\") -> join(\"ref\", JoinType.LEFT) inside or() / select() - OpenJPA keeps the rows "
+                           f"without the reference, Hibernate's implicit inner join drops them")
+        for m in re.finditer(rf"(?<![\w$.])(?:{cb})\s*\.\s*avg\s*\(\s*", mask):
+            c, r = _match_close(mask, mask.index("(", m.end(0) - len(m.group(0)))), attribute(m.end(), t[m.end():m.end() + 300])
+            typ = r[1][-1][1] if r else None
+            if typ in _WHOLE | _WHOLE_LONG and not mask[m.end() + r[2]:c].strip() and re.search(r"select\s*\(\s*$", mask[:m.start()]) \
+                    and re.search(r"\bCriteriaQuery\s*<\s*Object(?:\[\])?\s*>", mask):
+                todo.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: criteria avg() of a whole number: OpenJPA's average came "
+                            f"from the database and was cut to a whole number on DB2/H2, Hibernate's has decimals")
+        n = len(edits)
+        for m in re.finditer(rf"(?<![\w$.])(?:{cb})\s*\.\s*(?:like|notLike)\s*\(\s*", mask):
+            r = attribute(m.end(), t[m.end():m.end() + 300])
+            if r and r[1][-1][1] in _WHOLE | _WHOLE_LONG | {"BigDecimal", "Double"} and re.match(r"\s*,", mask[m.end() + r[2]:]):
+                x, y, src = r[1][-1][2], r[1][-1][3], r[1][-1][4]
+                edits.append((x, y, f".get({src}).as(String.class)"))
+        if len(edits) > n:
+            changes.append(f"{rel(p, root)}: criteria like() on a number: .as(String.class) - Hibernate accepts strings only")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    return changes, todo
+
+
 def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
     """`x.a = :p` with p = null: OpenJPA compares with IS NULL (`<>`: IS NOT NULL), in Hibernate the comparison is never
     true and the rows are missing. Rewritten where null really arrives: setParameter(.., null), a @Nullable parameter, a
@@ -15239,7 +16503,12 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
                for p in java_sources(root, main_only=True)):
         return [], []
     changes, todo = [], []
-    model, named, nulls = EntityModel(root), _named_queries(root), _null_arguments(root)
+    model, named, flow = EntityModel(root), _named_queries(root), _NullFlow(root)
+    nulls = flow.params
+    entities = set(model.entity.values())
+    enums = {x for p in java_sources(root, main_only=True) for x in re.findall(r"\benum\s+(\w+)", read(p) or "")}
+    bound: dict[str, dict[str, list]] = {}            # normalized query -> parameter -> its setParameter calls
+    edits_of: dict[Path, list] = {}
     norm = lambda q: " ".join(q.split())
     wanted: dict[str, set] = {}                       # normalized query -> parameters that can be null
     for p in java_sources(root, main_only=True):
@@ -15263,11 +16532,8 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
             c = _match_close(mask, m.end() - 1)
             if c == -1:
                 continue
-            lits = _query_argument_literals(t[m.end():c])
-            first = re.match(r"\s*(\w+)\s*(?:,|$)", mask[m.end():c])
             consts = consts if consts is not None else _string_constants(t)
-            query = named.get(lits[0][2]) if m.group(1) and len(lits) == 1 else " ".join(x for _, _, x in lits) if lits \
-                else consts.get(first.group(1)) if first else None
+            query = _query_at(t, mask, m, c, consts, named)
             if not query:
                 continue
             calls = _chained_set_parameters(mask, c + 1)
@@ -15276,32 +16542,24 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
             semi = mask.find(";", c)
             if am and semi != -1:
                 calls += _variable_set_parameters(mask, am.group(1), semi + 1, _block_end(mask, semi + 1))
-            nullable = None
+            meth = flow.method_at(p, m.start())
             for so, sc in calls:
                 args = split_top_level(t[so + 1:sc])
                 km = re.fullmatch(r'"(\w+)"|(\d+)', args[0].strip()) if len(args) == 2 else None
                 if not km:
                     continue
-                value = args[1].strip()
-                if nullable is None:                  # the parameters of the enclosing method that can be null
-                    nullable = set()
-                    head = None
-                    for hm in re.finditer(r"\b(\w+)\s*\(([^(){};]*(?:\([^(){};]*\)[^(){};]*)*)\)\s*(?:throws\s+[\w.,\s]+)?\{",
-                                          mask[max(0, m.start() - 20000):m.start()]):
-                        if hm.group(1) not in ("if", "for", "while", "switch", "catch", "synchronized", "try"):
-                            head = hm
-                    if head:
-                        off = max(0, m.start() - 20000)
-                        ps = _java_params(mask, off + head.start(2), off + head.end(2))
-                        nullable = {n for i, (ann, n) in enumerate(ps) if "@Nullable" in ann or (head.group(1), len(ps), i) in nulls}
-                if value == "null" or value in nullable:
-                    wanted.setdefault(norm(query), set()).add(km.group(1) or km.group(2))
+                key, value = km.group(1) or km.group(2), args[1].strip()
+                can = flow.nullable(value, meth, so)
+                bound.setdefault(norm(query), {}).setdefault(key, []).append((p, sc, value if can or re.fullmatch(
+                    r"[\w.]+(?:\(\))?", value) else "0"))
+                if can:
+                    wanted.setdefault(norm(query), set()).add(key)
     if not wanted:
         return changes, todo
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
         edits = []
-        sites = _jpql_sites(t, {}) if re.search(r"Query|static\s+final\s+String", t) else []
+        sites = _jpql_sites(t, {}, built=True) if re.search(r"Query|static\s+final\s+String", t) else []
         by_method = {s["ann"]: wanted.get(norm(s["query"])) for s in sites if s["kind"] == "repository"}
         for s in sites:
             keys = wanted.get(norm(s["query"]))
@@ -15311,8 +16569,10 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
                 continue
             q = _mask_jpql_strings(s["query"])
             cond = re.search(r"\bwhere\b", q, re.I)
+            aliases = _jpql_aliases(s["query"], model)
             for key, occs in _param_occurrences(s["query"], model).items():
-                if key not in keys or any(o[4] for o in occs) or not cond:
+                if key not in keys or any(o[4] for o in occs) or not cond or re.search(
+                        rf":{key}IsNull\b|#\{{(?:#{key}|\[{int(key) - 1 if key.isdigit() else -1}\])\s*==\s*null", s["query"]):
                     continue
                 for a, b, typ, is_in, _ in occs:
                     pm = re.search(_JPQL_PATH + r"\s*(=|<>|!=)\s*$", q[:a])
@@ -15320,27 +16580,167 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
                         continue
                     where, ref = f"{rel(p, root)}:{s['line']}", q[a:b]
                     text = " ".join(q[pm.start(1):b].split())
-                    if typ not in _HQL_CAST:
+                    owner = model.path_type(aliases, pm.group(1).rsplit(".", 1)[0]) if pm.group(1).count(".") > 1 else (aliases.get(pm.group(1).split(".")[0]),)
+                    ann = model.annotations(owner[0].rsplit(".", 1)[-1], pm.group(1).rsplit(".", 1)[1]) if owner and owner[0] else ""
+                    cast = _HQL_CAST.get(typ)
+                    if "@Convert" in ann or "@Type" in ann:
+                        cast = None
+                    elif typ in enums:
+                        cast = "string" if re.search(r"\bSTRING\b", ann) else "integer"
+                    elif typ in ("Boolean", "boolean"):
+                        cast = "integer"
+                    is_null = f"cast({ref} as {cast}) is null" if cast else None
+                    if typ in entities:               # an entity cannot be cast: whether it is null is a parameter of its own
+                        if s["kind"] in ("repository", "count"):
+                            is_null = f":#{{#{key} == null ? 1 : 0}} = 1" if not key.isdigit() else f"?#{{[{int(key) - 1}] == null ? 1 : 0}} = 1"
+                        elif not key.isdigit() and bound.get(norm(s["query"]), {}).get(key) and all(
+                                re.fullmatch(r"[\w.]+(?:\(\))?|null", v) for _, _, v in bound[norm(s["query"])][key]):
+                            is_null = f":{key}IsNull = 1"
+                    if not is_null:
                         todo.append(f"{where}: `{text}` can get null: OpenJPA then compares with IS NULL, Hibernate finds nothing - use "
                                     f"a query with `is null` for that case")
                         continue
                     test = "is null" if pm.group(2) == "=" else "is not null"
                     fe = _site_edits(s, [(pm.start(1), pm.start(1), "("),
-                                         (b, b, f" or {pm.group(1)} {test} and cast({ref} as {_HQL_CAST[typ]}) is null)")])
+                                         (b, b, f" or {pm.group(1)} {test} and {is_null})")])
                     if fe is None:
                         todo.append(f"{where}: `{text}` can get null: OpenJPA then compares with IS NULL, Hibernate finds nothing")
                         continue
                     edits += fe
+                    if is_null == f":{key}IsNull = 1":
+                        for bp, sc, v in bound[norm(s["query"])][key]:
+                            edits_of.setdefault(bp, []).append(
+                                (sc + 1, sc + 1, f".setParameter(\"{key}IsNull\", {dict(null='1').get(v) or ('0' if v == '0' else v + ' == null ? 1 : 0')})"))
                     changes.append(f"{where}: `{text}` also matches when the parameter is null ({test}), as in OpenJPA - in Hibernate "
                                    f"a comparison with null is never true")
         if edits:
-            write_file(p, _apply_edits(t, sorted(set(edits))))
+            edits_of.setdefault(p, []).extend(edits)
+    for p, edits in edits_of.items():
+        write_file(p, _apply_edits(read(p) or "", sorted(set(edits))))
     return changes, sorted(set(todo))
+
+
+_VIOLATION = "org.hibernate.exception.ConstraintViolationException"
+
+
+def fix_entity_exists_catches(root: Path) -> tuple[list[str], list[str]]:
+    """catch (EntityExistsException) around a flush or commit: OpenJPA throws it for a duplicate key in the database,
+    Hibernate a ConstraintViolationException (5.6: as the cause of a PersistenceException)."""
+    changes, sources = [], list(java_sources(root))
+    hits = [(p, t) for p in sources for t in [read(p) or ""]
+            if re.search(r"catch\s*\([^)]*\bEntityExistsException\b|instanceof\s+EntityExistsException\b", t)]
+    if not hits:
+        return changes, []
+    for p, t in hits:
+        pkg, mask, edits, imports = persistence_pkg(t), java_code_mask(t), [], set()
+        simple = "ConstraintViolationException"
+        name = simple if not re.search(rf"import\s+(?!{re.escape(_VIOLATION)})[\w.]+\.{simple}\s*;", mask) else _VIOLATION
+        for m in re.finditer(r"\bcatch\s*\(\s*((?:final\s+)?)([\w.|\s]*?\bEntityExistsException\b[\w.|\s]*?)\s+(\w+)\s*\)\s*\{", mask):
+            if simple in m.group(2):
+                continue
+            siblings, at, taken = [], _match_close(mask, m.end() - 1) + 1, False
+            while (cm := re.match(r"\s*catch\s*\(\s*(?:final\s+)?([\w.|\s]*?)\s+\w+\s*\)\s*\{", mask[at:at + 600])):
+                siblings += re.findall(r"(\w+)\s*(?:\||$)", cm.group(1))
+                at = _match_close(mask, at + cm.end() - 1) + 1
+            taken = simple in siblings
+            before = t[max(0, m.start() - 4000):m.start()]
+            if taken or simple in re.findall(r"catch\s*\([^)]*?(\w+)\s+\w+\s*\)[^;]*$", before):
+                continue
+            if pkg != "javax.persistence":
+                edits.append((m.end(2), m.end(2), f" | {name}"))
+            elif "|" not in m.group(2) and not {"PersistenceException", "RuntimeException", "Exception", "Throwable"} & set(siblings):
+                e = m.group(3)
+                ls = t.rfind("\n", 0, m.start()) + 1
+                ind = re.match(r"[ \t]*", t[ls:]).group(0)
+                unit = "\t" if "\t" in ind else "    "
+                edits.append((m.start(2), m.end(2), "PersistenceException"))
+                edits.append((m.end(), m.end(), f"\n{ind}{unit}if (!({e} instanceof EntityExistsException || {e} instanceof {name} || {e}.getCause() "
+                                                f"instanceof {name})) {{\n{ind}{unit}{unit}throw {e};\n{ind}{unit}}}"))
+                imports.add("javax.persistence.PersistenceException")
+            else:
+                continue
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: catch (EntityExistsException) also for {simple} - what "
+                           f"Hibernate throws for a duplicate key when it is written")
+        for m in re.finditer(r"(?<![\w$.)])([\w$.]+(?:\s*\(\s*\))?)\s+instanceof\s+(?:[\w.]+\.)?EntityExistsException\b", mask):
+            if simple in t[m.end():m.end() + 200].split(";")[0]:
+                continue
+            edits.append((m.start(), m.end(), f"({t[m.start():m.end()]} || {m.group(1)} instanceof {name})"))
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: instanceof EntityExistsException also for {simple}")
+        if edits:
+            if name == simple:
+                imports.add(_VIOLATION)
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    return changes, []
+
+
+_CHAR_CONVERTER = """package {pkg};
+
+import {jpa}.AttributeConverter;
+import {jpa}.Converter;
+
+/** The number of a character: how OpenJPA stored char attributes (DBDictionary storeCharsAsNumbers, its default except on DB2). */
+@Converter
+public class CharAsNumber implements AttributeConverter<Character, Integer> {{
+
+    @Override
+    public Integer convertToDatabaseColumn(Character value) {{
+        return value == null ? null : (int) value;
+    }}
+
+    @Override
+    public Character convertToEntityAttribute(Integer number) {{
+        return number == null ? null : (char) number.intValue();
+    }}
+}}
+"""
+
+
+def fix_char_columns(root: Path) -> tuple[list[str], list[str]]:
+    """char attributes: OpenJPA stores their number in an INTEGER column on every database but DB2, Hibernate the character.
+    An attribute converter keeps the existing columns."""
+    if read_state(root).get("char_columns"):
+        return [], []
+    hits = []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if _MANAGED_ANN_RX.search(t) and re.search(r"\b(?:char|Character)\s+\w+\s*[;=]", t):
+            hits.append((p, t))
+    if not hits:
+        return [], []
+    db, settings = _openjpa_database(root), original_openjpa_settings(root)
+    dictionary = " ".join(v for k, v in settings.items() if k.endswith("DBDictionary"))
+    if db in (None, "db2") or re.search(r"StoreCharsAsNumbers\s*=\s*false", dictionary, re.I) or re.search(r"db2", dictionary, re.I):
+        return [], []
+    place, changes = _semantics_location(root), []
+    if not place:
+        return [], []
+    for p, t in hits:
+        mask, edits = java_code_mask(t), []
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _MANAGED_ANN_RX.search(head) else None
+            for f in parts["fields"] if parts else ():
+                if f["type"] in ("char", "Character", "java.lang.Character") and not re.search(r"\b(?:static|transient|final)\b", f["mods"]) \
+                        and not re.search(r"@(?:[\w.]+\.)?(?:Id|Transient|Convert|Type|Lob|ElementCollection)\b|columnDefinition", f["ann"]):
+                    edits.append((f["decl"], f["decl"], f"@Convert(converter = CharAsNumber.class)\n{re.match(r'[ \t]*', t[t.rfind(chr(10), 0, f['decl']) + 1:]).group(0)}"))
+                    changes.append(f"{rel(p, root)}: {name}.{f['var']} (char) through the converter CharAsNumber - OpenJPA stored the number of the "
+                                   f"character on {db}, Hibernate expects the character")
+        if edits:
+            imports = {persistence_pkg(t) + ".Convert"}
+            if place[1] != (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask) or [None, ""])[1]:
+                imports.add(place[1] + ".CharAsNumber")
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    if changes:
+        place[0].mkdir(parents=True, exist_ok=True)
+        write_file(place[0] / "CharAsNumber.java", _CHAR_CONVERTER.format(pkg=place[1], jpa=persistence_pkg(hits[0][1])))
+    write_state(root, char_columns=True)
+    return changes, []
 
 
 # the fixers above in the order they run (at the OpenJPA stage and again after every later stage)
 _OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_orphan_setters, fix_shared_collections,
-                        fix_merge_unset_values,                         fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters)
+                        fix_merge_unset_values,                         fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters, fix_null_navigation,
+                        fix_dropped_duplicates, fix_jpql_value_types, fix_like_on_numbers, fix_null_lookups, fix_criteria_nulls,
+                        fix_entity_exists_catches, fix_char_columns)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}
