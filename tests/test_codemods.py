@@ -2397,6 +2397,164 @@ class GeneratedIdMergeTest(unittest.TestCase):
         pr.close()
 
 
+class OpenJpaDefaultNamesTest(unittest.TestCase):
+    """OpenJPA's default tables/columns, checked against the schemas OpenJPA 3.2 and Hibernate 5.6/6.6 create."""
+    TGT = "package a;\nimport javax.persistence.*;\n@Entity\npublic class Tgt {\n    @Id\n    @Column(name = \"TGT_KEY\")\n    private Long id;\n}\n"
+    ADR = "package a;\nimport javax.persistence.*;\n@Embeddable\npublic class Adr {\n    private String street;\n%s}\n"
+
+    def project(self, own, extra=None):
+        return Project({"pom.xml": pom(), "src/main/java/a/Tgt.java": self.TGT, "src/main/java/a/Adr.java": self.ADR % "",
+                        "src/main/java/a/Own.java": own, **(extra or {})})
+
+    def test_collections_maps_and_secondary_tables(self):
+        pr = self.project("""\
+package a;
+
+import java.util.*;
+import javax.persistence.*;
+
+@Entity
+@Table(name = "T_OWN")
+@SecondaryTable(name = "S_OWN")
+public class Own {
+    @Id
+    private Long id;
+
+    @ElementCollection
+    private List<String> tags;
+
+    @ElementCollection
+    @Column(length = 30)
+    private Set<String> codes;
+
+    @ElementCollection
+    @Column(name = "NAMED")
+    private Set<String> named;
+
+    @ElementCollection
+    private List<Adr> adrs;
+
+    @ElementCollection
+    private Map<String, Integer> counts;
+
+    @OneToMany
+    private Map<String, Tgt> byKey;
+
+    @OneToMany(mappedBy = "own")
+    @MapKey(name = "id")
+    private Map<Long, Tgt> mapped;
+
+    @ManyToMany
+    private List<Tgt> many;
+}
+""", {"src/main/resources/application.yml": "spring:\n  datasource:\n    url: jdbc:db2://h:50000/X\n"})
+        changes, todo = sm.fix_openjpa_default_names(pr.root)
+        s = pr["src/main/java/a/Own.java"]
+        self.assertIn('    @ElementCollection\n    @Column(name = "element")\n    private List<String> tags;', s)
+        self.assertIn('    @Column(name = "element", length = 30)\n    private Set<String> codes;', s)
+        self.assertIn('    @Column(name = "NAMED")\n    private Set<String> named;', s)
+        self.assertIn('    @ElementCollection\n    private List<Adr> adrs;', s)
+        self.assertIn('    @ElementCollection\n    @MapKeyColumn(name = "\\"KEY\\"")\n    @Column(name = "\\"VALUE\\"")\n    private Map<String, Integer> counts;', s)
+        self.assertIn('    @OneToMany\n    @MapKeyColumn(name = "\\"KEY\\"")\n    @JoinTable(name = "T_OWN_byKey", inverseJoinColumns = '
+                      '@JoinColumn(name = "value_TGT_KEY"))\n    private Map<String, Tgt> byKey;', s)
+        self.assertIn('    @MapKey(name = "id")\n    private Map<Long, Tgt> mapped;', s)
+        self.assertIn('    @ManyToMany\n    private List<Tgt> many;', s)
+        self.assertIn('@SecondaryTable(name = "S_OWN", pkJoinColumns = @PrimaryKeyJoinColumn(name = "Own_id"))', s)
+        self.assertEqual(todo, [])
+        self.assertIn("physical-strategy: org.hibernate.boot.model.naming.PhysicalNamingStrategyStandardImpl",
+                      pr["src/main/resources/application.yml"])               # was only done for application.properties
+        (pr.root / "src/main/java/a/New.java").write_text(s.replace("class Own", "class New").replace('    @Column(name = "element")\n', ""))
+        self.assertEqual(sm.fix_openjpa_default_names(pr.root), ([], []))     # once: later mappings are written for Hibernate
+        pr.close()
+
+    def test_custom_mapping_defaults_shared_join_table_and_embeddable(self):
+        own = ("package a;\nimport java.util.*;\nimport javax.persistence.*;\n@Entity\npublic class Own {\n    @Id\n    private Long id;\n\n"
+               "    @ManyToMany\n    private List<Tgt> one;\n\n    @OneToMany\n    private List<Tgt> two;\n}\n")
+        adr = self.ADR % "\n    @ElementCollection\n    private java.util.List<String> lines;\n"
+        pr = self.project(own, {"src/main/java/a/Adr.java": adr})
+        _, todo = sm.cm_openjpa_default_names(pr.root)
+        self.assertEqual(len(todo), 2, todo)
+        self.assertTrue(any("one, two of Own share the join table Own_Tgt" in x for x in todo), todo)
+        self.assertTrue(any("lines in the embeddable Adr" in x for x in todo), todo)
+        pr.close()
+
+    def test_table_generator_defaults_and_id_blocks(self):
+        gen = ("package a;\nimport javax.persistence.*;\n@Entity\npublic class Own {\n    @Id\n    @GeneratedValue(strategy = GenerationType.TABLE, generator = \"g\")\n"
+               "    @TableGenerator(%s)\n    private Long id;\n}\n")
+        pr = self.project(gen % 'name = "g", table = "GEN"')
+        sm.cm_openjpa_default_names(pr.root)
+        self.assertIn('@TableGenerator(name = "g", table = "GEN", pkColumnName = "ID", valueColumnName = "SEQUENCE_VALUE", pkColumnValue = "DEFAULT")',
+                      pr["src/main/java/a/Own.java"])
+        changes, _ = sm.fix_openjpa_id_blocks(pr.root)
+        self.assertEqual(len(changes), 1, changes)
+        self.assertIn("\nhibernate.id.optimizer.pooled.preferred=pooled-lo\n", pr["src/main/resources/hibernate.properties"])
+        self.assertEqual(sm.fix_openjpa_id_blocks(pr.root), ([], []))
+        pr.close()
+        pr = self.project(gen % 'name = "g", allocationSize = 1')           # no blocks: nothing to align
+        self.assertEqual(sm.fix_openjpa_id_blocks(pr.root), ([], []))
+        pr.close()
+        pr = self.project(gen % 'name = "g"', {"src/main/resources/application.yml":
+                          "spring:\n  jpa:\n    properties:\n      hibernate.id.optimizer.pooled.preferred: pooled\n"})
+        self.assertEqual(sm.fix_openjpa_id_blocks(pr.root), ([], []))        # the project decides itself
+        pr.close()
+
+    def test_persistent_annotations_by_type(self):
+        pr = self.project("""\
+package a;
+
+import java.util.*;
+import javax.persistence.*;
+import org.apache.openjpa.persistence.*;
+
+@Entity
+public class Own {
+    @Id
+    private Long id;
+
+    @Persistent
+    private Tgt plain;
+
+    @Persistent(cascade = CascadeType.ALL, optional = false)
+    private Tgt casc;
+
+    @Persistent(mappedBy = "own")
+    private Tgt back;
+
+    @Persistent(embedded = true)
+    private Adr adr;
+
+    @Persistent(optional = false)
+    private String text;
+
+    @Persistent
+    private List<String> odd;
+
+    @PersistentCollection
+    private List<String> tags;
+
+    @PersistentCollection(elementCascade = CascadeType.PERSIST)
+    private List<Tgt> join;
+
+    @PersistentCollection(mappedBy = "own", fetch = FetchType.EAGER)
+    private List<Tgt> children;
+
+    @PersistentMap
+    private Map<String, Tgt> byKey;
+}
+""")
+        _, todo = sm.cm_openjpa_annotations(pr.root)
+        s = pr["src/main/java/a/Own.java"]
+        for x in ("@ManyToOne\n    private Tgt plain;", "@ManyToOne(optional = false, cascade = CascadeType.ALL)\n    private Tgt casc;",
+                  '@OneToOne(mappedBy = "own")\n    private Tgt back;', "@Embedded\n    private Adr adr;", "@Basic(optional = false)\n    private String text;",
+                  "@ElementCollection\n    private List<String> tags;", "@ManyToMany(cascade = CascadeType.PERSIST)\n    private List<Tgt> join;",
+                  '@OneToMany(mappedBy = "own", fetch = FetchType.EAGER)\n    private List<Tgt> children;', "@ManyToMany\n    private Map<String, Tgt> byKey;"):
+            self.assertIn("    " + x, s)
+        self.assertNotIn("openjpa", s)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("odd (List<String>)", todo[0])
+        pr.close()
+
+
 class Hibernate5StorageTest(unittest.TestCase):
     ENTITY = ("package a;\nimport javax.persistence.*;\nimport java.time.*;\n@Entity\npublic class Ev {\n"
               "    private static final Boolean DEFAULT = true;\n    @Id private Long id;\n    @Column(nullable = false)\n"
@@ -2460,8 +2618,32 @@ class Hibernate5StorageTest(unittest.TestCase):
         pr = self.project(files)
         changes, todo = sm.fix_hibernate5_storage(pr.root)
         self.assertEqual(changes, [])
-        self.assertTrue(todo and "V2__flag.sql" in todo[0] and "@JdbcTypeCode(SqlTypes.SMALLINT)" in todo[0], todo)
+        self.assertTrue(todo and "V2__flag.sql" in todo[0] and "Ev.active" in todo[0], todo)
         self.assertFalse(pr.exists("src/main/resources/hibernate.properties"))
+        pr.close()
+        # the scripts show each boolean attribute's column: decided per attribute
+        ddl = "create table ev (id bigint not null, active {0} not null, primary key (id));\n"
+        sql = "src/main/resources/db/migration/V1__base.sql"
+        pr = self.project({**files, sql: ddl.format("smallint")})            # only a column no entity maps is BOOLEAN
+        changes, todo = sm.fix_hibernate5_storage(pr.root)
+        self.assertEqual(todo, [])
+        self.assertIn("preferred_boolean_jdbc_type=SMALLINT", pr["src/main/resources/hibernate.properties"])
+        self.assertNotIn("JdbcTypeCode", pr["src/main/java/a/Ev.java"])
+        pr.close()
+        pr = self.project({**files, sql: ddl.format("boolean")})             # all BOOLEAN: Hibernate 6's default
+        self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))
+        pr.close()
+        other = "package a;\nimport javax.persistence.*;\n@Entity\n@Table(name = \"T_OTHER\")\npublic class Other {\n    @Id\n    private Long id;\n\n" \
+                "    @Column(name = \"FLG\")\n    private Boolean flag;\n}\n"
+        pr = self.project({**files, sql: ddl.format("smallint") + "create table app.t_other (id bigint, flg boolean);\n",
+                           "src/main/java/a/Other.java": other})             # mixed
+        changes, todo = sm.fix_hibernate5_storage(pr.root)
+        self.assertEqual(todo, [])
+        self.assertIn("preferred_boolean_jdbc_type=SMALLINT", pr["src/main/resources/hibernate.properties"])
+        self.assertIn('    @JdbcTypeCode(SqlTypes.BOOLEAN)\n    @Column(name = "FLG")\n    private Boolean flag;', pr["src/main/java/a/Other.java"])
+        self.assertIn("import org.hibernate.type.SqlTypes;", pr["src/main/java/a/Other.java"])
+        self.assertNotIn("JdbcTypeCode", pr["src/main/java/a/Ev.java"])
+        self.assertEqual(sm.fix_hibernate5_storage(pr.root), ([], []))
         pr.close()
         files["src/main/java/a/Ev.java"] = self.ENTITY.replace("javax.persistence", "jakarta.persistence")
         del files["src/main/resources/db/migration/V2__flag.sql"]
@@ -4324,6 +4506,57 @@ class EntityJsonTest(unittest.TestCase):
         pr = Project({"pom.xml": pom().replace("spring-boot-starter-web", "spring-boot-starter-batch"),
                       "src/main/java/a/App.java": self.APP, "src/main/java/a/model/Parent.java": self.PARENT})
         self.assertEqual(([], []), sm.fix_entity_json(pr.root, 5, from_openjpa=True))
+        pr.close()
+
+
+class FetchPlanTest(unittest.TestCase):
+    DAO = """\
+package a;
+
+import java.util.List;
+import javax.persistence.*;
+import org.apache.openjpa.persistence.OpenJPAEntityManager;
+import org.apache.openjpa.persistence.OpenJPAPersistence;
+import org.apache.openjpa.persistence.OpenJPAQuery;
+
+public class Dao {
+    @PersistenceContext
+    private EntityManager em;
+
+    Item load(long id) {
+        OpenJPAEntityManager oem = OpenJPAPersistence.cast(em);
+        oem.getFetchPlan().addFetchGroup("detail");
+        return oem.find(Item.class, id);
+    }
+
+    Item unknown(long id) {
+        OpenJPAEntityManager oem = OpenJPAPersistence.cast(em);
+        oem.getFetchPlan().addFetchGroup("other");
+        return oem.find(Item.class, id);
+    }
+
+    List<Item> list(int n) {
+        OpenJPAQuery<Item> q = OpenJPAPersistence.cast(em.createQuery("select i from Item i", Item.class));
+        q.getFetchPlan().setFetchBatchSize(n * 2);
+        q.getFetchPlan().setReadLockMode(LockModeType.PESSIMISTIC_READ);
+        return q.getResultList();
+    }
+}
+"""
+    ITEM = ("package a;\nimport javax.persistence.*;\nimport org.apache.openjpa.persistence.*;\n@Entity\n"
+            "@FetchGroup(name = \"detail\", attributes = @FetchAttribute(name = \"text\"))\n"
+            "public class Item {\n    @Id\n    private Long id;\n    @Lob\n    private String text;\n}\n")
+
+    def test_query_settings_and_declared_groups(self):
+        pr = Project({"pom.xml": pom(), "src/main/java/a/Dao.java": self.DAO, "src/main/java/a/Item.java": self.ITEM})
+        sm.cm_openjpa_api(pr.root)
+        got = pr["src/main/java/a/Dao.java"]
+        self.assertIn('Collections.singletonMap("javax.persistence.loadgraph", oem.getEntityGraph("detail"))', got)
+        self.assertIn("import java.util.Collections;", got)
+        self.assertIn('q.setHint("org.hibernate.fetchSize", n * 2);', got)
+        self.assertIn("q.setLockMode(LockModeType.PESSIMISTIC_READ);", got)
+        self.assertNotIn('addFetchGroup("detail")', got)
+        self.assertIn('addFetchGroup("other")', got)  # Item does not declare it: stays, and is reported
         pr.close()
 
 
