@@ -1725,7 +1725,7 @@ class RedundantMergeTest(unittest.TestCase):
     MODEL = {
         "src/main/java/a/model/Unternehmen.java": "package a.model;\n@Entity\npublic class Unternehmen {\n"
             "    @OneToMany(mappedBy = \"u\", cascade = {CascadeType.MERGE, CascadeType.PERSIST}) List<ExtKey> extKeys;\n}\n",
-        "src/main/java/a/model/ExtKey.java": "package a.model;\n@Entity\npublic class ExtKey { @ManyToOne Unternehmen u; }\n",
+        "src/main/java/a/model/ExtKey.java": "package a.model;\n@Entity\npublic class ExtKey { @Id @GeneratedValue Long id; @ManyToOne Unternehmen u; }\n",
         "src/main/java/a/model/Nur.java": "package a.model;\n@Entity\npublic class Nur { @OneToMany(cascade = CascadeType.MERGE) List<ExtKey> k; }\n",
     }
     SRC = """package a.svc;
@@ -1764,6 +1764,9 @@ public class S {
     public void mergeNew() {
         ExtKey k = new ExtKey();
         em.merge(k);
+        ExtKey known = new ExtKey();
+        known.setId(5L);
+        em.merge(known);
     }
 
     @Transactional
@@ -1790,6 +1793,7 @@ public class S {
         self.assertIn("Unternehmen u = unternehmenRepository.findById(id).get();\n        unternehmenRepository.save(u);", s)  # no tx
         self.assertIn("em.merge(u);", s)                                                         # read-only tx
         self.assertIn("em.persist(k);", s)
+        self.assertIn("em.merge(known);", s)                                                     # its id may exist: an update
         self.assertIn("nurRepository.save(n);", s)                                               # MERGE-only cascade
         self.assertIn("for (ExtKey ek : u.getExtKeys()) {\n            unternehmenRepository.save(u);", s)
         self.assertTrue(any("inside a loop over u.getExtKeys()" in x for x in todo))
@@ -3380,6 +3384,154 @@ class CompanyDependenciesTest(unittest.TestCase):
         sm.apply_dependency_plan(pr.root, plan, "3.5")
         self.assertIn("'com.acme:lib:2.1'", pr["build.gradle"])
         pr.close()
+
+
+class EntityClassFixesTest(unittest.TestCase):
+    """fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_orphan_setters, fix_shared_collections."""
+    FIXERS = ("fix_entity_constructors", "fix_null_primitives", "fix_entity_dates", "fix_orphan_setters", "fix_shared_collections")
+    HEAD = "package a;\n\nimport java.util.*;\nimport javax.persistence.*;\n\n"
+
+    def run_all(self, files):
+        pr = Project({"pom.xml": pom(), **{f"src/main/java/a/{k}.java": v for k, v in files.items()}})
+        changes, todo = [], []
+        for name in self.FIXERS:
+            c, t = getattr(sm, name)(pr.root)
+            changes += c
+            todo += t
+        for name in self.FIXERS:
+            self.assertEqual([], getattr(sm, name)(pr.root)[0], name + " is not idempotent")
+        return pr, changes, todo
+
+    def test_constructor(self):
+        pr, _, todo = self.run_all({
+            "A": self.HEAD + "@Entity\npublic class A {\n    @Id\n    private Long id;\n\n    /** New. */\n    public A(Long id) {\n        this.id = id;\n    }\n}\n",
+            "B": self.HEAD + "import lombok.Builder;\n@Builder\n@Entity\npublic class B {\n    @Id\n    private Long id;\n}\n",
+            "C": self.HEAD + "@Entity\npublic class C {\n    @Id\n    private Long id;\n    C() {}\n    C(Long id) { this.id = id; }\n}\n",
+            "K": self.HEAD + "public class K implements java.io.Serializable {\n    private Long a;\n    public K(Long a) {\n        this.a = a;\n    }\n}\n",
+            "D": self.HEAD + "@Entity\n@IdClass(K.class)\npublic class D {\n    @Id\n    private Long a;\n}\n"})
+        self.assertIn("    protected A() {\n    }\n\n    /** New. */\n    public A(Long id) {", pr["src/main/java/a/A.java"])
+        self.assertIn("@NoArgsConstructor(access = AccessLevel.PROTECTED)\n@AllArgsConstructor(access = AccessLevel.PRIVATE)\n@Builder",
+                      pr["src/main/java/a/B.java"])
+        self.assertNotIn("protected", pr["src/main/java/a/C.java"])
+        self.assertIn("    protected K() {\n    }\n", pr["src/main/java/a/K.java"])
+        self.assertEqual([], todo)
+        pr.close()
+
+    def test_primitives(self):
+        pr, _, todo = self.run_all({"A": self.HEAD + """\
+@Entity
+public class A {
+    @Id
+    private long id;
+    @Version
+    private int ver;
+    @Column(nullable = false)
+    private int must;
+    private int cnt;
+    private long total = 5;
+    private boolean active;
+    private double rate;
+    private int inner;
+
+    public int getCnt() { return cnt; }
+    public void setCnt(int cnt) { this.cnt = cnt; }
+    public long getTotal() { return this.total; }
+    public void setTotal(long value) { total = value; }
+    public boolean isActive() { return active; }
+    public void setActive(boolean active) { this.active = active; }
+
+    public void add(int n) {
+        cnt++;
+        this.total += n;
+        rate = n;
+        if (active && cnt == n) {
+            total = 0;
+        }
+    }
+
+    public boolean same(A other) { return cnt == other.cnt && rate == 1; }
+    public int next() { return inner++; }
+}
+"""})
+        got = pr["src/main/java/a/A.java"]
+        for x in ("private long id;", "private int ver;", "private int must;", "private Integer cnt = 0;", "private Long total = 5L;",
+                  "private Boolean active = false;", "private Double rate = 0d;", "return cnt == null ? 0 : cnt; }",
+                  "return total == null ? 0 : total; }", "return active != null && active; }", "{ this.cnt = cnt; }", "{ total = value; }",
+                  "cnt = getCnt() + 1;", "this.total = (long) (getTotal() + (n));", "rate = (double) (n);",
+                  "if (isActive() && getCnt() == n) {", "total = 0L;", "getCnt() == other.getCnt() && (rate == null ? 0 : rate) == 1",
+                  "private int inner;"):
+            self.assertIn(x, got)
+        self.assertEqual(1, len(todo), todo)
+        self.assertIn("A.inner", todo[0])
+        pr.close()
+
+    def test_primitives_lombok_and_ddl(self):
+        pr = Project({"pom.xml": pom(), "src/main/resources/db.sql": "create table A (id bigint not null, cnt integer not null, n integer);",
+                      "src/main/java/a/A.java": self.HEAD + "import lombok.Data;\n@Data\n@Entity\npublic class A {\n    @Id\n    private long id;\n"
+                                                             "    private int cnt;\n    private int n;\n    private boolean on;\n}\n"})
+        sm.fix_null_primitives(pr.root)
+        got = pr["src/main/java/a/A.java"]
+        self.assertIn("private int cnt;", got)                                                   # NOT NULL in the DDL
+        self.assertIn("    public int getN() {\n        return n == null ? 0 : n;\n    }\n", got)
+        self.assertIn("    public boolean isOn() {\n        return on != null && on;\n    }\n", got)
+        self.assertIn("    public void setN(int n) {\n        this.n = n;\n    }\n", got)
+        self.assertEqual([], sm.fix_null_primitives(pr.root)[0])
+        pr.close()
+
+    def test_dates(self):
+        ent = self.HEAD + ("@Entity\npublic class A {\n    @Id\n    private long id;\n    @Temporal(TemporalType.DATE)\n    private Date d;\n%s"
+                           "    @Version\n    private Date ver;\n}\n")
+        pr, _, _ = self.run_all({"A": ent % "", "B": (ent % "    private Date ts;\n    @PostLoad\n    void x() {\n        id = 1;\n    }\n").replace("class A", "class B")})
+        a, b = pr["src/main/java/a/A.java"], pr["src/main/java/a/B.java"]
+        self.assertIn("    @PostLoad\n    private void plainDatesOfA() {\n        if (d != null) {\n            d = new Date(d.getTime());\n        }\n    }\n}", a)
+        self.assertNotIn("DynamicUpdate", a)
+        self.assertIn("    void x() {\n        if (d != null) {\n            d = new Date(d.getTime());\n        }\n        if (ts != null) {", b)
+        self.assertIn("@DynamicUpdate\n@Entity", b)
+        self.assertEqual(1, b.count("@PostLoad"))
+        self.assertNotIn("ver = new", b)
+        pr.close()
+
+    def test_orphan_setter_and_shared_collections(self):
+        pr, _, todo = self.run_all({
+            "A": self.HEAD + "@Entity\npublic class A {\n    @Id\n    private Long id;\n    @OneToMany(orphanRemoval = true)\n    private List<B> bs;\n"
+                             "    @ElementCollection\n    private Set<String> tags;\n"
+                             "    public List<B> getBs() { return bs; }\n    public void setBs(List<B> bs) {\n        this.bs = bs;\n    }\n"
+                             "    public Set<String> getTags() { return tags; }\n    public void setTags(Set<String> tags) { this.tags = tags; }\n}\n",
+            "B": self.HEAD + "@Entity\npublic class B {\n    @Id\n    private Long id;\n}\n",
+            "S": "package a;\n\nimport org.springframework.beans.BeanUtils;\n\nclass S {\n    void copy(A p, A q, Dto dto) {\n        q.setTags(p.getTags());\n"
+                 "        dto.setTags(p.getTags());\n        q.setTags(q.getTags());\n    }\n\n    A clone(A p) {\n        A q = new A();\n"
+                 "        BeanUtils.copyProperties(p, q, \"id\", \"bs\");\n        return q;\n    }\n}\n"})
+        a, s = pr["src/main/java/a/A.java"], pr["src/main/java/a/S.java"]
+        self.assertIn("        if (this.bs instanceof PersistentCollection && this.bs != bs) {\n", a)
+        self.assertIn("            List<B> elements = bs == null ? new ArrayList<>() : new ArrayList<>(bs);\n            this.bs.clear();\n"
+                      "            this.bs.addAll(elements);\n        } else {\n            this.bs = bs;\n        }\n    }\n", a)
+        self.assertIn("public void setTags(Set<String> tags) { this.tags = tags; }", a)
+        self.assertIn("        q.setTags(p.getTags() == null ? null : new LinkedHashSet<>(p.getTags()));\n        dto.setTags(p.getTags());\n"
+                      "        q.setTags(q.getTags());\n", s)
+        self.assertIn("\"bs\");\n        q.setTags(p.getTags() == null ? null : new LinkedHashSet<>(p.getTags()));\n        return q;", s)
+        self.assertIn("import java.util.LinkedHashSet;", s)
+        self.assertEqual([], todo)
+        pr.close()
+
+    def test_boot_style_settings_are_recognised(self):
+        self.assertEqual({"openjpa.jdbc.SynchronizeMappings": "buildSchema(ForeignKeys=true)"},
+                         sm.parse_openjpa_settings("spring.jpa.properties.openjpa.jdbc.SynchronizeMappings=buildSchema(ForeignKeys=true)\n"))
+        self.assertEqual({"openjpa.Log": "none", "openjpa.jdbc.DBDictionary": "db2(batchLimit=100)"},
+                         sm.parse_openjpa_settings("spring:\n  jpa:\n    properties:\n      openjpa:\n        Log: none\n        jdbc:\n"
+                                                   "          DBDictionary: 'db2(batchLimit=100)'\n    show-sql: true\n"))
+
+    def test_no_foreign_keys_in_generated_schema(self):
+        files = {"pom.xml": pom(), "src/main/java/a/A.java": self.HEAD + "@Entity\npublic class A {\n    @Id\n    private Long id;\n}\n"}
+        pr = Project(files)
+        sm.fix_ddl_foreign_keys(pr.root)
+        self.assertIn("hibernate.hbm2ddl.default_constraint_mode=NO_CONSTRAINT", pr["src/main/resources/hibernate.properties"])
+        self.assertEqual([], sm.fix_ddl_foreign_keys(pr.root)[0])
+        pr.close()
+        pr = Project({**files, "src/main/resources/application.properties":
+                      "spring.jpa.properties.openjpa.jdbc.SynchronizeMappings=buildSchema(ForeignKeys=true)\n"})
+        self.assertEqual(([], []), sm.fix_ddl_foreign_keys(pr.root))
+        pr.close()
+
 
 
 if __name__ == "__main__":

@@ -792,7 +792,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             pc7_, _ = fix_paged_fetch_plan_cache(root)
             changes += pc7_
         if migrated_from_openjpa(root):
-            for fn in (fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters):
+            for fn in _OPENJPA_CODE_FIXERS:
                 bc_, bt_ = fn(root)
                 changes += bc_
                 todo_extra += bt_
@@ -1638,7 +1638,7 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
         c, t = fixer(root)
         changes += c
         todo += t
-    for fixer in (fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters):
+    for fixer in _OPENJPA_CODE_FIXERS:
         c, t = fixer(root)
         changes += c
         todo += t
@@ -2288,6 +2288,8 @@ public class OpenJpaLoadEventListener implements LoadEventListener {{
 _SEM_PERSIST = '''package {pkg};
 
 import org.hibernate.engine.internal.ForeignKeys;
+import org.hibernate.engine.spi.EntityEntry;
+import org.hibernate.engine.spi.Status;
 import org.hibernate.event.internal.DefaultPersistEventListener;
 import org.hibernate.event.internal.DefaultPersistOnFlushEventListener;
 import org.hibernate.event.spi.EventSource;
@@ -2301,6 +2303,7 @@ import org.hibernate.proxy.HibernateProxy;
  * <p>A persist() CASCADE (cascade = PERSIST/ALL, at persist() or at flush) that reaches an entity which is already in the
  * database but not in this session (detached): OpenJPA kept it as a plain reference, Hibernate throws
  * "detached entity passed to persist". persist() called directly on a detached entity still fails, as with OpenJPA.
+ * And a removed entity stays removed when the flush cascade of a parent that still contains it reaches it.
  * Replaces Hibernate's DefaultPersistEventListener / DefaultPersistOnFlushEventListener (OpenJpaSemanticsIntegrator).
  */
 public class OpenJpaPersistEventListener extends DefaultPersistEventListener {{
@@ -2330,11 +2333,18 @@ public class OpenJpaPersistEventListener extends DefaultPersistEventListener {{
 
         @Override
         public void onPersist(PersistEvent event, {ctx_type} createCache) {{
-            if (isDetached(event)) {{
+            if (isRemoved(event) || isDetached(event)) {{
                 return;
             }}
             super.onPersist(event, createCache);
         }}
+    }}
+
+    /** remove(child) while a loaded collection of its parent still contains it: the child is deleted, as with OpenJPA
+     * (Hibernate's flush cascade would silently cancel the deletion). */
+    static boolean isRemoved(PersistEvent event) {{
+        EntityEntry entry = event.getObject() == null ? null : event.getSession().{pc}().getEntry(event.getObject());
+        return entry != null && entry.getStatus() == Status.DELETED;
     }}
 
     static boolean isDetached(PersistEvent event) {{
@@ -2547,6 +2557,7 @@ SEMANTICS_FEATURES = {
     ],
     "OpenJpaPersistEventListener.java": [
         ("persist cascade keeps detached entities as references", r"isDetached"),
+        ("a removed child is deleted although its parent still contains it", r"isRemoved"),
     ],
     "OpenJpaDeleteReferencesListener.java": [
         ("NOT NULL references kept when deleting", r"getDeletedState"),
@@ -2878,7 +2889,7 @@ def parse_openjpa_settings(text: str) -> dict:
         out.setdefault(m.group(1), m.group(2).strip())
     for m in re.finditer(r'"(openjpa\.[\w.]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', t):
         out.setdefault(m.group(1), m.group(2).strip())
-    for m in re.finditer(r'(?<!\$\{)(?<![\w.$"])(openjpa\.[\w.]+)\s*[=:]\s*', t):
+    for m in re.finditer(r'(?:(?<=\bproperties\.)|(?<!\$\{)(?<![\w.$"]))(openjpa\.[\w.]+)\s*[=:]\s*', t):
         if m.group(1) in out:
             continue
         i, depth, val = m.end(), 0, []
@@ -2898,6 +2909,17 @@ def parse_openjpa_settings(text: str) -> dict:
             val.append(c)
             i += 1
         out[m.group(1)] = "".join(val).strip()
+    for m in re.finditer(r"(?m)^([ \t]*)openjpa:[ \t]*\n((?:\1[ \t]+\S.*\n?|[ \t]*(?:#.*)?\n)+)", t):       # nested YAML
+        path: list[tuple[int, str]] = []
+        for ln in m.group(2).split("\n"):
+            lm = re.match(r"([ \t]+)([\w.]+):[ \t]*(.*?)[ \t]*(?:[ \t]#.*)?$", ln)
+            if not lm:
+                continue
+            while path and path[-1][0] >= len(lm.group(1)):
+                path.pop()
+            path.append((len(lm.group(1)), lm.group(2)))
+            if lm.group(3):
+                out.setdefault(".".join(["openjpa"] + [k for _, k in path]), lm.group(3).strip("'\""))
     return out
 
 
@@ -4564,6 +4586,23 @@ def _merge_only_cascade(name: str, files: dict, parents: dict) -> bool:
     return False
 
 
+def _new_row(name: str | None, var: str, code: str, files: dict, parents: dict) -> bool:
+    """A new object of this entity is a new row: the database generates its id and the code does not set one."""
+    seen = set()
+    while name and name in files and name not in seen:
+        seen.add(name)
+        src = java_code_mask(read(files[name]) or "")
+        if re.search(r"@(?:[\w.]+\.)?GeneratedValue\b", src):
+            m = re.search(r"@(?:[\w.]+\.)?Id\b(?:\s*@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?)*\s*(?:(?:private|protected|public)\s+)?"
+                          r"[\w.]+\s+(\w+)\s*[;=(]", src)
+            attr = m.group(1) if m else "id"
+            attr = attr[3].lower() + attr[4:] if re.match(r"get[A-Z]", attr) else attr
+            return not re.search(rf"(?<![\w.$]){re.escape(var)}\s*\.\s*(?:set{attr[0].upper()}{re.escape(attr[1:])}\s*\(|{re.escape(attr)}\s*=)"
+                                 rf"|copyProperties\s*\(|new\s+\w+\s*\(\s*[^)\s]", code)
+        name = parents.get(name)
+    return False
+
+
 def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dict, root: Path | None = None):
     """[('remove'|'flush'|'alias'|'return'|'persist'|'risk', start, end, var, op, replacement_or_reason)] for one file."""
     mask = java_code_mask(text)
@@ -4639,7 +4678,9 @@ def analyze_redundant_merges(text: str, entities: set, files: dict, parents: dic
                 else:
                     out.append(("remove", s, e, v, op, ""))
                 continue
+            # only where the object cannot stand for an existing row: with an id of its own merge() updates that row
             if op == "merge" and v in fresh and fresh[v] < sm_.start() and not sm_.group("lhs") and not sm_.group("ret") \
+                    and _new_row(decl_t, v, body[fresh[v]:sm_.start()], files, parents) \
                     and not re.search(rf"\.\s*(?:persist|save\w*|merge)\s*\(\s*{re.escape(v)}\s*\)", body[fresh[v]:sm_.start()]):
                 out.append(("persist", s, e, v, op, f"{recv.strip()}.persist({v});"))
                 continue
@@ -13979,6 +14020,563 @@ def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+# ---- entity classes: what OpenJPA's enhancer took care of ----------------------------------------------------------------
+_ENTITY_ANN_RX = re.compile(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b")
+_MANAGED_ANN_RX = re.compile(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass|Embeddable)\b")
+_MAPPING_ON_GETTER_RX = re.compile(r"@(?:[\w.]+\.)?(?:Id|EmbeddedId|Column|OneToMany|ManyToOne|ManyToMany|OneToOne|Basic|Temporal|Version)\b")
+
+
+def _class_parts(t: str, mask: str, name: str) -> dict | None:
+    """The fields, constructors and methods of a class: fields [{ann, mods, type, var, init, start, end, decl}] (start/end
+    of the whole member, decl: where the declaration starts), ctors and methods [{ann, head, name, start, open, close}]."""
+    body = _class_members(mask, name)
+    if not body:
+        return None
+    out = {"start": body[0], "end": body[1], "fields": [], "ctors": [], "methods": []}
+    for a, b in body[2]:
+        ann, decl = _member_head(mask[a:b])
+        lead = len(mask[a:b]) - len(mask[a:b].lstrip())
+        fm = _FIELD_DECL_RX.fullmatch(decl)
+        if fm and mask[b] == "{" and not (fm.group(4) or "").strip():
+            continue                                  # class X { / enum X {
+        if fm and "(" not in fm.group(2):
+            at = a + len(mask[a:b]) - len(mask[a:b][len(ann):].lstrip())
+            out["fields"].append({"ann": t[a:a + len(ann)], "mods": fm.group(1), "type": fm.group(2), "var": fm.group(3),
+                                  "init": t[at + fm.start(4):at + fm.end(4)] if fm.group(4) else None,
+                                  "start": a + lead, "end": b, "decl": at})
+            continue
+        mm = re.search(r"([\w$]+)\s*\(", decl)
+        if not mm or "=" in decl[:mm.start()] or re.search(r"\b(?:class|enum|interface)\b", decl[:mm.start()]):
+            continue
+        m = {"ann": ann, "head": decl, "name": mm.group(1), "start": a + lead, "open": b if mask[b] == "{" else None,
+             "close": _block_end(mask, b + 1) if mask[b] == "{" else None}
+        ctor = mm.group(1) == name and not re.search(r"[\w>\]]\s+$", re.sub(r"\b(?:public|protected|private)\b", "", decl[:mm.start()]))
+        out["ctors" if ctor else "methods"].append(m)
+    return out
+
+
+def _managed_classes(root: Path, rx: re.Pattern = _MANAGED_ANN_RX):
+    """(path, text, mask, annotations and modifiers, class name) of the entities / mapped superclasses / embeddables."""
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not rx.search(t):
+            continue
+        mask = java_code_mask(t)
+        for head, name, _ in _annotated_classes(mask):
+            if rx.search(head):
+                yield p, t, mask, head, name
+
+
+def _property_access_classes(root: Path) -> set[str]:
+    """Classes whose mapping annotations are on the getters (also inherited from their hierarchy): Hibernate calls the
+    setters there, so their fields and accessors stay as they are."""
+    own, parents = set(), {}
+    for _, t, mask, head, name in _managed_classes(root):
+        em = re.search(rf"\bclass\s+{re.escape(name)}\b(?:<[^{{]*?>)?\s+extends\s+([\w.]+)", mask)
+        parents[name] = em.group(1).rsplit(".", 1)[-1] if em else None
+        parts = _class_parts(t, mask, name)
+        if parts and any(_MAPPING_ON_GETTER_RX.search(m["ann"]) for m in parts["methods"]) or re.search(r"AccessType\.PROPERTY", head):
+            own.add(name)
+    out = set()
+    for name in parents:
+        chain, n = [], name
+        while n and n not in chain:
+            chain.append(n)
+            n = parents.get(n)
+        if own & set(chain):
+            out.add(name)
+    return out | own
+
+
+def _indent_of(t: str, start: int, end: int) -> tuple[str, str]:
+    """(indentation of the members of the class body t[start:end], one indentation step)."""
+    first = next((re.match(r"[ \t]*", ln).group(0) for ln in t[start:end].split("\n")[1:] if ln.strip()), "    ")
+    return first or "    ", "\t" if "\t" in first else "    "
+
+
+def _member_at_end(t: str, end: int, code: str) -> tuple[int, int, str]:
+    """Edit that adds a member (without a trailing newline) before the closing brace at t[end]."""
+    ls = t.rfind("\n", 0, end) + 1
+    at = ls if not t[ls:end].strip() else end
+    return at, at, ("" if t[:at].endswith("\n") else "\n") + "\n" + code + "\n"
+
+
+def _post_load_edit(t: str, parts: dict, method: str, doc: str, stmts: list[str]) -> tuple[int, int, str]:
+    """Edit that runs stmts after loading: in the class's own @PostLoad method (JPA allows one per class) or in a new one.
+    The statements are one line each, with \\x00 for one more indentation step."""
+    ind, unit = _indent_of(t, parts["start"], parts["end"])
+    code = "\n".join(ind + unit + s.replace("\x00", unit) for s in stmts)
+    own = next((m for m in parts["methods"] if re.search(r"@(?:[\w.]+\.)?PostLoad\b", m["ann"]) and m["open"] is not None), None)
+    if own:
+        return own["open"] + 1, own["open"] + 1, "\n" + code
+    return _member_at_end(t, parts["end"], f"{ind}/** {doc} */\n{ind}@PostLoad\n{ind}private void {method}() {{\n{code}\n{ind}}}")
+
+
+def fix_entity_constructors(root: Path) -> tuple[list[str], list[str]]:
+    """Entities, embeddables and id classes without a no-argument constructor: OpenJPA's enhancer added one, Hibernate
+    cannot load the class ("No default constructor for entity")."""
+    changes, todo = [], []
+    id_classes = {m.group(1).rsplit(".", 1)[-1] for p in java_sources(root, main_only=True)
+                  for m in re.finditer(r"@(?:[\w.]+\.)?IdClass\s*\(\s*(?:value\s*=\s*)?([\w.]+)\s*\.\s*class", read(p) or "")}
+    classes = {}                                       # name -> (path, has a no-argument constructor)
+    todo_later = []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not (_MANAGED_ANN_RX.search(t) or id_classes and p.stem in id_classes):
+            continue
+        mask, edits, imports = java_code_mask(t), [], set()
+        for head, name, start in _annotated_classes(mask):
+            if not (_MANAGED_ANN_RX.search(head) or name in id_classes):
+                continue
+            parts = _class_parts(t, mask, name)
+            if not parts:
+                continue
+            lombok = {x for x in ("NoArgsConstructor", "AllArgsConstructor", "RequiredArgsConstructor", "Builder", "SuperBuilder", "Data", "Value")
+                      if re.search(rf"@(?:lombok\.)?(?:experimental\.)?{x}\b", head)}
+            finals = [f["var"] for f in parts["fields"] if re.search(r"\bfinal\b", f["mods"]) and "static" not in f["mods"] and not f["init"]]
+            if any(re.search(r"\(\s*\)", c["head"]) for c in parts["ctors"]) or "NoArgsConstructor" in lombok:
+                continue
+            needs = bool(parts["ctors"] or lombok & {"AllArgsConstructor", "Builder", "Value"}
+                         or finals and lombok & {"RequiredArgsConstructor", "Data"})
+            if not needs:
+                continue
+            if finals or "Value" in lombok:
+                todo.append(f"{rel(p, root)}: {name} has no no-argument constructor and final fields ({', '.join(finals[:3]) or '@Value'}) - "
+                            f"Hibernate cannot load it: make the fields non-final and add a protected {name}()")
+                continue
+            sup = re.search(rf"\bclass\s+{re.escape(name)}\b(?:<[^{{]*?>)?\s+extends\s+([\w.]+)", mask)
+            if parts["ctors"]:
+                ind, _ = _indent_of(t, parts["start"], parts["end"])
+                at = t.rfind("\n", 0, parts["ctors"][0]["start"]) + 1
+                before = re.search(r"((?:[ \t]*(?:/\*.*?\*/|//[^\n]*)[ \t]*\n)+)$", t[:at], re.S)     # behind the constructor's comment
+                if before and "*/" in before.group(1) and before.group(1).count("/*") == 1:
+                    at = before.start(1)
+                edits.append((at, at, f"{ind}/** For Hibernate, which creates the object without arguments when it loads a row. */\n"
+                                      f"{ind}protected {name}() {{\n{ind}}}\n\n"))
+            else:
+                at = mask.index("@", start)
+                ind = re.search(r"[ \t]*$", t[:at]).group(0)
+                add = "@NoArgsConstructor(access = AccessLevel.PROTECTED)\n" + ind
+                imports |= {"lombok.NoArgsConstructor", "lombok.AccessLevel"}
+                if "Builder" in lombok and "AllArgsConstructor" not in lombok:      # @Builder's own constructor disappears with it
+                    add += "@AllArgsConstructor(access = AccessLevel.PRIVATE)\n" + ind
+                    imports.add("lombok.AllArgsConstructor")
+                edits.append((at, at, add))
+            changes.append(f"{rel(p, root)}: {name}: no-argument constructor added (protected) - OpenJPA's enhancer added one, Hibernate "
+                           f"cannot load the class without it")
+            if sup:
+                todo_later.append((p, name, sup.group(1).rsplit(".", 1)[-1]))
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    if todo_later:                                     # super() of a class that has no such constructor does not compile
+        wanted = {s for _, _, s in todo_later}
+        for p in java_sources(root, main_only=True):
+            if p.stem in wanted:
+                t = read(p) or ""
+                parts = _class_parts(t, java_code_mask(t), p.stem)
+                if parts:
+                    classes[p.stem] = not parts["ctors"] or any(re.search(r"\(\s*\)", c["head"]) for c in parts["ctors"])
+        for p, name, sup in todo_later:
+            if classes.get(sup) is False:
+                todo.append(f"{rel(p, root)}: the new {name}() needs a no-argument constructor in its superclass {sup}")
+    return changes, todo
+
+
+def _not_null_columns(root: Path) -> set[tuple[str, str]]:
+    """(TABLE, COLUMN) declared NOT NULL in the project's SQL scripts and Liquibase changelogs."""
+    out = set()
+    name = lambda x: x.strip().strip('"`').rsplit(".", 1)[-1].strip('"`').upper()
+    for p in walk(root):
+        if "/src/test/" in p.as_posix() or p.suffix not in (".sql", ".xml", ".ddl"):
+            continue
+        t = read(p) or ""
+        if p.suffix == ".xml":
+            if "databaseChangeLog" not in t:
+                continue
+            for m in re.finditer(r"<(createTable|addColumn)\b([^>]*)>(.*?)</\1>", t, re.S):
+                tn = re.search(r"\btableName\s*=\s*[\"']([^\"']+)", m.group(2))
+                for cm in re.finditer(r"<column\b([^>]*[^/>])>(.*?)</column>", m.group(3), re.S) if tn else ():
+                    cn = re.search(r"\bname\s*=\s*[\"']([^\"']+)", cm.group(1))
+                    if cn and re.search(r"\bnullable\s*=\s*[\"']false", cm.group(2)):
+                        out.add((name(tn.group(1)), name(cn.group(1))))
+            continue
+        t = re.sub(r"--[^\n]*|/\*.*?\*/", "", t, flags=re.S)
+        for m in re.finditer(r"(?i)\bcreate\s+(?:\w+\s+)?table\s+(?:if\s+not\s+exists\s+)?([\w.\"`$]+)\s*\(", t):
+            e = balanced(t, m.end() - 1)
+            for part in split_top_level(t[m.end():e]) if e != -1 else ():
+                cm = re.match(r"([\w\"`$]+)\s+\w+", part)
+                if cm and re.search(r"(?i)\bnot\s+null\b", part):
+                    out.add((name(m.group(1)), name(cm.group(1))))
+        for m in re.finditer(r"(?i)\balter\s+table\s+([\w.\"`$]+)\s+([^;]*)", t):
+            for cm in re.finditer(r"(?i)\badd(?:\s+column)?\s+([\w\"`$]+)\s+\w+(?:\s*\([^)]*\))?([^,;]*?)(?=\badd\b|$)", m.group(2)):
+                if re.search(r"(?i)\bnot\s+null\b", cm.group(2)):
+                    out.add((name(m.group(1)), name(cm.group(1))))
+    return out
+
+
+_NUMBER_SUFFIX = {"long": "L", "double": "d", "float": "f"}
+
+
+def _boxed_value(expr: str, prim: str) -> str:
+    """expr (a value for a primitive variable) as a value for its wrapper type."""
+    e = expr.strip()
+    if prim == "boolean" or re.fullmatch(r"'(?:\\.|[^'\\])+'", e):
+        return expr
+    if re.fullmatch(r"-?\d[\d_]*", e):
+        return e + _NUMBER_SUFFIX.get(prim, "")
+    if prim == "long" and re.fullmatch(r"-?\d[\d_]*[lL]", e) or prim == "double" and re.fullmatch(r"-?[\d_]*\.?[\d_]+[dD]", e) \
+            or prim == "double" and re.fullmatch(r"-?[\d_]*\.[\d_]*", e) or prim == "float" and re.fullmatch(r"-?[\d_]*\.?[\d_]+[fF]", e):
+        return expr
+    return f"({prim}) ({e})"
+
+
+def fix_null_primitives(root: Path) -> tuple[list[str], list[str]]:
+    """NULL in the column of a primitive attribute (OpenJPA created those columns nullable): OpenJPA reads 0/false,
+    Hibernate fails to load the row ("Null value was assigned to a property of primitive type"). The field becomes the
+    wrapper type, the accessors keep the primitive: reading gives 0/false, the row keeps its NULL until the attribute is
+    set. Not for columns that cannot be null (nullable = false, NOT NULL in the project's DDL), ids and versions."""
+    changes, todo = [], []
+    not_null = prop = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not _MANAGED_ANN_RX.search(t) or not re.search(r"\b(?:int|long|short|byte|double|float|boolean|char)\s+\w+\s*[;=]", t):
+            continue
+        if not_null is None:
+            not_null, prop = _not_null_columns(root), _property_access_classes(root)
+        mask = java_code_mask(t)
+        edits, boxed, extra = [], [], []
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _MANAGED_ANN_RX.search(head) else None
+            if not parts:
+                continue
+            tm = re.search(r"@(?:[\w.]+\.)?Table\s*\([^)]*?\bname\s*=\s*\"([^\"]+)\"", t)
+            table = (tm.group(1) if tm else name).rsplit(".", 1)[-1].upper()
+            getter_all = bool(re.search(r"@(?:lombok\.)?(?:Data|Getter|Value)\b", head))
+            setter_all = bool(re.search(r"@(?:lombok\.)?(?:Data|Setter)\b", head))
+            lombok_ctor = re.search(r"@(?:lombok\.)?(?:experimental\.)?(?:AllArgsConstructor|Builder|SuperBuilder|Value|Accessors)\b", head)
+            for f in parts["fields"]:
+                prim, var = f["type"], f["var"]
+                if prim not in _PRIMITIVE_BOX or re.search(r"\b(?:static|transient|final)\b", f["mods"]) \
+                        or re.search(r"@(?:[\w.]+\.)?(?:Id|Version|Transient|Convert|Type|Formula)\b", f["ann"]) \
+                        or re.search(r"\bnullable\s*=\s*false\b|@(?:[\w.]+\.)?NotNull\b", f["ann"]):
+                    continue
+                cm = re.search(r"@(?:[\w.]+\.)?Column\s*\([^)]*?\bname\s*=\s*\"([^\"]+)\"", f["ann"])
+                snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", var)
+                if any((table, c.strip('"`').upper()) in not_null for c in ([cm.group(1)] if cm else [var, snake])):
+                    continue
+                where = f"{rel(p, root)}:{t.count(chr(10), 0, f['decl']) + 1}"
+                why = f"{name}.{var} ({prim}): a NULL in its column cannot be loaded by Hibernate (OpenJPA: 0/false)"
+                if name in prop or "private" not in f["mods"] or lombok_ctor and prim not in ("int", "boolean"):
+                    todo.append(f"{where}: {why} - make sure the column has no NULLs" if name in prop else
+                                f"{where}: {why} - use {_PRIMITIVE_BOX[prim]} with a getter that returns the primitive, or make sure the "
+                                f"column has no NULLs ({'the field is not private' if 'private' not in f['mods'] else 'Lombok constructor/builder takes the primitive'})")
+                    continue
+                cap = var[0].upper() + var[1:]
+                zero = f"{var} != null && {var}" if prim == "boolean" else f"{var} == null ? 0 : {var}"
+                getter = None
+                for m in parts["methods"]:
+                    if m["open"] is not None and re.fullmatch(rf"\s*return\s+(?:this\s*\.\s*)?{var}\s*;\s*", mask[m["open"] + 1:m["close"]]) \
+                            and re.search(rf"\b{prim}\s+\w+\s*\(\s*\)", m["head"]):
+                        getter = m
+                        break
+                lg = getter is None and (getter_all or re.search(r"@(?:lombok\.)?Getter\b", f["ann"]))
+                gname = getter["name"] if getter else None
+                if lg:
+                    gname = ("is" + (cap[2:] if re.match(r"is[A-Z]", var) else cap)) if prim == "boolean" else "get" + cap
+                    if any(m["name"] == gname for m in parts["methods"]):
+                        lg = False
+                read_expr = f"{gname}()" if gname and (getter or lg) else f"({zero})"
+                fe, bad = [], None
+                for m in parts["ctors"] + parts["methods"]:
+                    if m["open"] is None or m is getter:
+                        continue
+                    lo, hi = m["open"] + 1, m["close"]
+                    seg = mask[lo:hi]
+                    params = m["head"][m["head"].index("("):]
+                    shadow = re.search(rf"[\w>\]]\s+{var}\s*[,)]", params) or re.search(rf"(?<![\w.])(?!return\b|else\b)[\w<>\[\]]+\s+{var}\s*[=;:]", seg)
+                    same = re.search(rf"(?<!\w){prim}\s+(\w+)\s*[,)]", params)
+                    for r in re.finditer(rf"(?<![\w$])((?:(\w+)\s*\.\s*)?){var}(?![\w$])(?!\s*\()", seg):
+                        q, a, b = r.group(2), lo + r.start(), lo + r.end()
+                        if q is None and (shadow or re.search(r"[.@]\s*$|::\s*$", seg[:r.start()])):
+                            continue
+                        if q not in (None, "this"):
+                            if re.search(rf"\b{re.escape(name)}(?:<[^;=]*?>)?\s+{re.escape(q)}\b", m["head"] + seg[:r.start()]):
+                                if read_expr.endswith("()") and not re.match(r"\s*(?:=(?!=)|[-+*/%&|^]=|\+\+|--)", seg[r.end():]):
+                                    fe.append((a, b, f"{q}.{read_expr}"))
+                                else:
+                                    bad = "it is used through another object"
+                            continue
+                        after, before = seg[r.end():], seg[:r.start()].rstrip()
+                        semi = lo + r.end() + mask[lo + r.end():hi].find(";")
+                        am = re.match(r"\s*=(?!=)\s*", after)
+                        stmt = before.endswith((";", "{", "}")) or not before or before.endswith((")", "else")) and not re.search(r"[=(,&|!+*/-]\s*\)$", before)
+                        if am:
+                            val = t[lo + r.end() + am.end():semi]
+                            if semi < lo + r.end() or not stmt:
+                                bad = "its assignment is part of an expression"
+                            elif not (same and val.strip() == same.group(1)) and _boxed_value(val, prim) != val \
+                                    and not re.search(rf"(?<![\w$.]){var}(?![\w$])|\bthis\s*\.\s*{var}\b", mask[lo + r.end() + am.end():semi]):
+                                fe.append((lo + r.end() + am.end(), semi, _boxed_value(val, prim)))
+                            elif re.search(rf"(?<![\w$.]){var}(?![\w$])|\bthis\s*\.\s*{var}\b", mask[lo + r.end() + am.end():semi]) and not shadow \
+                                    and prim not in ("int", "boolean"):
+                                fe += [(lo + r.end() + am.end(), lo + r.end() + am.end(), f"({prim}) ("), (semi, semi, ")")]
+                            continue
+                        om = re.match(r"\s*(\+\+|--|([-+*/%])=)", after)
+                        if om and stmt:
+                            if om.group(2):
+                                vs = lo + r.end() + om.end() + len(re.match(r"\s*", mask[lo + r.end() + om.end():]).group(0))
+                                fe.append((b, vs, f" = ({prim}) ({read_expr} {om.group(2)} ("))
+                                fe.append((semi, semi, "))"))
+                            else:
+                                fe.append((b, lo + r.end() + om.end(), f" = {read_expr} {om.group(1)[0]} 1" if prim in ("int", "long", "double", "float")
+                                           else f" = ({prim}) ({read_expr} {om.group(1)[0]} 1)"))
+                            continue
+                        if om or before.endswith(("++", "--")) or re.match(r"\s*[&|^]=|\s*(?:<<|>>)=", after):
+                            bad = "it is changed inside an expression"
+                            continue
+                        fe.append((a, b, read_expr))
+                if bad:
+                    todo.append(f"{where}: {why} - not rewritten, {bad}: use {_PRIMITIVE_BOX[prim]} with a getter that returns the primitive")
+                    continue
+                if getter:
+                    fe.append((getter["open"] + 1 + re.search(rf"return\s+(?:this\s*\.\s*)?{var}", mask[getter["open"] + 1:getter["close"]]).start(),
+                               getter["open"] + 1 + re.search(rf"return\s+(?:this\s*\.\s*)?{var}", mask[getter["open"] + 1:getter["close"]]).end(),
+                               f"return {zero}"))
+                ind, unit = _indent_of(t, parts["start"], parts["end"])
+                if lg:
+                    extra.append((parts["end"], f"{ind}public {prim} {gname}() {{\n{ind}{unit}return {zero};\n{ind}}}"))
+                sname = "set" + (cap[2:] if prim == "boolean" and re.match(r"is[A-Z]", var) else cap)
+                if (setter_all or re.search(r"@(?:lombok\.)?Setter\b", f["ann"])) and not any(m["name"] == sname for m in parts["methods"]):
+                    extra.append((parts["end"], f"{ind}public void {sname}({prim} {var}) {{\n{ind}{unit}this.{var} = {var};\n{ind}}}"))
+                ts = f["decl"] + len(f["mods"])
+                fe.append((ts, ts + len(prim), _PRIMITIVE_BOX[prim]))
+                if f["init"]:
+                    iv = f["init"].lstrip("=").strip()
+                    fe.append((f["end"] - len(f["init"]), f["end"], "= " + _boxed_value(iv, prim)))
+                else:
+                    fe.append((f["end"], f["end"], " = " + {"boolean": "false", "char": "0"}.get(prim, "0" + _NUMBER_SUFFIX.get(prim, ""))))
+                edits += fe
+                boxed.append(f"{name}.{var}")
+        if boxed:
+            for end in {e for e, _ in extra}:
+                edits.append(_member_at_end(t, end, "\n\n".join(c for e, c in extra if e == end)))
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+            changes.append(f"{rel(p, root)}: {', '.join(boxed)}: wrapper type, the accessors return 0/false for NULL as OpenJPA did "
+                           f"(Hibernate cannot load NULL into a primitive); the column is not changed by reading")
+    return changes, todo
+
+
+def fix_entity_dates(root: Path) -> tuple[list[str], list[str]]:
+    """java.util.Date attributes: OpenJPA loads a java.util.Date, Hibernate a java.sql.Date / Time / Timestamp - toInstant()
+    of a java.sql.Date throws, equals() with a Date is false, toString() and JSON (java.sql.Date: "2020-09-13") differ. The
+    entity turns them into java.util.Date after loading (@PostLoad); Hibernate compares the time, so nothing is written.
+    An entity with TIMESTAMP attributes updates changed columns only (@DynamicUpdate, as OpenJPA did): a java.util.Date has
+    no microseconds, writing back an unchanged one would cut them off."""
+    changes, todo = [], []
+    for p, _, _, _, name in list(_managed_classes(root, _ENTITY_ANN_RX)):
+        t = read(p) or ""
+        if not re.search(r"\bDate\b", t):
+            continue
+        mask = java_code_mask(t)
+        imps = java_imports(t)
+        plain = "java.sql.Date" not in imps and ("java.util.Date" in imps or "java.util.*" in imps)
+        head = next((h for h, n, _ in _annotated_classes(mask) if n == name), "")
+        parts = _class_parts(t, mask, name)
+        if not parts:
+            continue
+        done = next((mask[m["open"]:m["close"]] for m in parts["methods"] if re.search(r"@(?:[\w.]+\.)?PostLoad\b", m["ann"]) and m["open"] is not None), "")
+        stmts, names, stamp = [], [], False
+        for f in parts["fields"]:
+            if f["type"] != "java.util.Date" and not (plain and f["type"] == "Date") or re.search(r"\b(?:static|transient|final)\b", f["mods"]) \
+                    or re.search(r"@(?:[\w.]+\.)?(?:Id|EmbeddedId|Version|Transient|Convert|Type)\b", f["ann"]) \
+                    or re.search(rf"\b{f['var']}\s*=\s*new\b", done):
+                continue
+            stmts += [f"if ({f['var']} != null) {{", f"\x00{f['var']} = new {f['type']}({f['var']}.getTime());", "}"]
+            names.append(f["var"])
+            stamp = stamp or not re.search(r"\bTemporalType\.(?:DATE|TIME)\b|@Temporal\s*\(\s*(?:DATE|TIME)\s*\)", f["ann"])
+        if not stmts:
+            continue
+        edits = [_post_load_edit(t, parts, f"plainDatesOf{name}", "java.util.Date after loading - Hibernate sets java.sql.Date/Time/Timestamp.", stmts)]
+        new = add_import(_apply_edits(t, edits), persistence_pkg(t) + ".PostLoad")
+        note = ""
+        if stamp and re.search(r"@(?:[\w.]+\.)?Entity\b", head) and not re.search(r"@(?:[\w.]+\.)?DynamicUpdate\b", head):
+            new = re.sub(r"(^[ \t]*@(?:[\w.]+\.)?Entity\b)", "@DynamicUpdate\n\\1", new, count=1, flags=re.M)
+            new = add_import(new, "org.hibernate.annotations.DynamicUpdate")
+            note = "; @DynamicUpdate: only changed columns are written, as in OpenJPA (a Date has no microseconds)"
+        write_file(p, new)
+        changes.append(f"{rel(p, root)}: {name}: {', '.join(names)} stay{'s' if len(names) == 1 else ''} java.util.Date after loading "
+                       f"(@PostLoad) - Hibernate sets java.sql types (toInstant() fails, equals and JSON differ){note}")
+    return changes, todo
+
+
+_COPY_OF = {"List": "ArrayList", "Collection": "ArrayList", "Set": "LinkedHashSet", "SortedSet": "TreeSet", "Map": "LinkedHashMap",
+            "SortedMap": "TreeMap", "Iterable": "ArrayList"}
+_ANY_COLLECTION_RX = re.compile(r"^(?:java\.util\.)?(List|Set|Collection|SortedSet|Map|SortedMap)\s*<.*>$", re.S)
+
+
+def fix_orphan_setters(root: Path) -> tuple[list[str], list[str]]:
+    """setChildren(newList) on a loaded entity with orphanRemoval: OpenJPA deletes the children that are gone, Hibernate
+    throws ("A collection with orphan deletion was no longer referenced by the owning entity instance"). The setter keeps
+    Hibernate's collection and replaces its contents."""
+    changes, todo = [], []
+    prop = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "orphanRemoval" not in t or not _ENTITY_ANN_RX.search(t):
+            continue
+        prop = prop if prop is not None else _property_access_classes(root)
+        mask = java_code_mask(t)
+        edits, imports, names = [], set(), []
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _ENTITY_ANN_RX.search(head) and name not in prop else None
+            for f in parts["fields"] if parts else ():
+                cm = _ANY_COLLECTION_RX.match(f["type"])
+                if not cm or not re.search(r"\borphanRemoval\s*=\s*true\b", f["ann"]):
+                    continue
+                var, typ, copy = f["var"], " ".join(f["type"].split()), _COPY_OF[cm.group(1)]
+                sname = "set" + var[0].upper() + var[1:]
+                ind, unit = _indent_of(t, parts["start"], parts["end"])
+                add = "putAll" if "Map" in cm.group(1) else "addAll"
+
+                def body(arg):
+                    i1, i2 = ind + unit, ind + unit * 2
+                    return (f"{i1}if (this.{var} instanceof PersistentCollection && this.{var} != {arg}) {{\n"
+                            f"{i2}// loaded: Hibernate tracks the removed children (orphanRemoval) in this collection - keep it\n"
+                            f"{i2}{typ} elements = {arg} == null ? new {copy}<>() : new {copy}<>({arg});\n"
+                            f"{i2}this.{var}.clear();\n{i2}this.{var}.{add}(elements);\n{i1}}} else {{\n"
+                            f"{i2}this.{var} = {arg};\n{i1}}}\n{ind}")
+                own = [m for m in parts["methods"] if m["open"] is not None and re.search(rf"\bthis\s*\.\s*{var}\s*=(?!=)|(?<![\w.]){var}\s*=(?!=)",
+                                                                                        mask[m["open"]:m["close"]])]
+                setter = next((m for m in own if m["name"] == sname), None)
+                if setter:
+                    code = mask[setter["open"] + 1:setter["close"]]
+                    sm_ = re.fullmatch(rf"\s*(?:this\s*\.\s*)?{var}\s*=\s*(\w+)\s*;\s*", code)
+                    if "PersistentCollection" in code or ".clear()" in re.sub(r"\s", "", code):
+                        continue
+                    if not sm_:
+                        todo.append(f"{rel(p, root)}: {name}.{sname}() replaces a collection with orphanRemoval - Hibernate throws for a loaded "
+                                    f"{name}: clear() the existing collection and addAll() the new elements")
+                        continue
+                    edits.append((setter["open"] + 1, setter["close"], "\n" + body(sm_.group(1))))
+                elif re.search(r"@(?:lombok\.)?(?:Data|Setter)\b", head) or re.search(r"@(?:lombok\.)?Setter\b", f["ann"]):
+                    edits.append(_member_at_end(t, parts["end"], f"{ind}public void {sname}({typ} {var}) {{\n{body(var)}}}"))
+                else:
+                    continue
+                imports |= {"org.hibernate.collection.spi.PersistentCollection", f"java.util.{copy}"}
+                names.append(f"{name}.{sname}")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+            changes.append(f"{rel(p, root)}: {', '.join(names)}: keeps the loaded collection and replaces its contents - Hibernate throws when "
+                           f"a collection with orphanRemoval is replaced or set to null, OpenJPA deleted the missing children")
+    return changes, todo
+
+
+def _collection_attributes(model: "EntityModel", cls: str | None) -> dict[str, str]:
+    """attribute -> kind (List, Set, Map...) of the collections of an entity class and its superclasses."""
+    out, seen = {}, set()
+    while cls and cls not in seen:
+        seen.add(cls)
+        for f, (typ, _) in model.fields.get(cls, {}).items():
+            m = _ANY_COLLECTION_RX.match(typ)
+            if m:
+                out.setdefault(f, m.group(1))
+        cls = model.parent.get(cls)
+    return out
+
+
+def fix_shared_collections(root: Path) -> tuple[list[str], list[str]]:
+    """b.setTags(a.getTags()) between two entities (also BeanUtils.copyProperties): OpenJPA copied the collection when it
+    wrote b, Hibernate throws "Found shared references to a collection". The new owner gets a copy."""
+    changes, todo = [], []
+    model = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\.\s*set\w+\s*\(\s*\w+(?:\s*\.\s*get\w+\s*\(\s*\))?\s*\)|copyProperties\s*\(|=\s*\w+\s*\.\s*\w+(?:\s*\(\s*\))?\s*;", t):
+            continue
+        model = model or EntityModel(root)
+        mask = java_code_mask(t)
+        edits, imports, lines = [], set(), []
+
+        def attrs(var, at):
+            typ = _declared_type(mask[max(0, at - 20000):at], var)
+            typ = typ.rsplit(".", 1)[-1] if typ else None
+            return (typ, _collection_attributes(model, typ)) if typ in model.fields else (typ, {})
+
+        def copy(expr, kind):
+            imports.add(f"java.util.{_COPY_OF[kind]}")
+            return f"{expr} == null ? null : new {_COPY_OF[kind]}<>({expr})"
+
+        for m in re.finditer(r"(?<![\w$.])(\w+)\s*\.\s*set(\w+)\s*\(\s*((\w+)(?:\s*\.\s*get(\w+)\s*\(\s*\))?)\s*\)", mask):
+            tgt, attr, expr, src, sget = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            a = attr[0].lower() + attr[1:]
+            if sget is None:                          # a local variable that holds the other entity's collection
+                scope = mask[max(0, m.start() - 4000):m.start()]
+                vm = list(re.finditer(rf"(?<![\w$.]){re.escape(src)}\s*=\s*([^;]*);", scope))
+                gm = re.fullmatch(r"(\w+)\s*\.\s*get(\w+)\s*\(\s*\)\s*", vm[-1].group(1)) if vm else None
+                if not gm or "\n}" in scope[vm[-1].end():] or re.search(r"\)\s*\{", scope[vm[-1].end():]) and "return" in scope[vm[-1].end():]:
+                    continue
+                src, sget = gm.group(1), gm.group(2)
+            kind = attrs(tgt, m.start())[1].get(a)
+            if not kind or src == tgt or sget[0].lower() + sget[1:] not in attrs(src, m.start())[1]:
+                continue
+            lo = m.start(3)
+            edits.append((lo, m.end(3), copy(t[lo:m.end(3)], kind)))
+            lines.append(t.count("\n", 0, m.start()) + 1)
+        for m in re.finditer(r"(?m)^([ \t]*)(?:(?:[\w.]+)\s*\.\s*)?copyProperties\s*\(\s*(\w+)\s*,\s*(\w+)\s*([^;]*)\)\s*;", mask):
+            x, y = m.group(2), m.group(3)
+            apache = re.search(r"import\s+org\.apache\.commons\.beanutils", t)
+            src, dst = (y, x) if apache else (x, y)
+            (st, sa), (dt, da) = attrs(src, m.start()), attrs(dst, m.start())
+            ignored = set(re.findall(r'"(\w+)"', t[m.start(4):m.end(4)]))
+            both = [f for f in da if f in sa and f not in ignored]
+            rest = t[m.end():m.end() + 4000]
+            add = ""
+            for f in both:
+                cap = f[0].upper() + f[1:]
+                if not re.search(rf"\b{re.escape(dst)}\s*\.\s*set{cap}\s*\(", rest.split("\n    }")[0]):
+                    add += f"\n{m.group(1)}{dst}.set{cap}({copy(f'{src}.get{cap}()', da[f])});"
+            if add:
+                edits.append((m.end(), m.end(), add))
+                lines.append(t.count("\n", 0, m.start()) + 1)
+        # copy constructors: this.tags = other.tags / other.getTags()
+        for m in re.finditer(r"(?<![\w$.])(?:this\s*\.\s*)?(\w+)\s*=\s*((\w+)\s*\.\s*(?:get(\w+)\s*\(\s*\)|(\w+)))\s*;", mask):
+            cls = p.stem if p.stem in model.fields else None
+            src_attr = m.group(4)[0].lower() + m.group(4)[1:] if m.group(4) else m.group(5)
+            if not cls or m.group(3) == "this" or src_attr != m.group(1):
+                continue
+            kind = _collection_attributes(model, cls).get(m.group(1))
+            if kind and src_attr in attrs(m.group(3), m.start())[1]:
+                edits.append((m.start(2), m.end(2), copy(t[m.start(2):m.end(2)], kind)))
+                lines.append(t.count("\n", 0, m.start()) + 1)
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+            changes.append(f"{rel(p, root)}: line {', '.join(map(str, sorted(set(lines))))}: a copy of the other entity's collection - Hibernate "
+                           f"does not write one collection for two entities (\"Found shared references to a collection\")")
+    return changes, todo
+
+
+def fix_ddl_foreign_keys(root: Path) -> tuple[list[str], list[str]]:
+    """Schema creation (hbm2ddl.auto / ddl-auto, also in tests): OpenJPA creates no foreign keys unless told to, Hibernate
+    one for every relation - inserts and deletes in an order that worked before then fail."""
+    if any(re.search(r"ForeignKeys\s*=\s*true", v, re.I) for k, v in original_openjpa_settings(root).items() if "Synchronize" in k):
+        return [], []
+    key = "hibernate.hbm2ddl.default_constraint_mode"
+    if not _persistence_module(root) or any(key in (read(p) or "") for p in walk(root)
+                                            if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java")):
+        return [], []
+    state = read_state(root)
+    if state.get("no_foreign_keys"):
+        return [], []
+    hp = _hibernate_properties_file(root)
+    hpt = read(hp) or "" if hp.exists() else ""
+    hp.parent.mkdir(parents=True, exist_ok=True)
+    write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "")
+               + "# spring-migrate: no foreign keys when Hibernate creates or updates the schema (ddl-auto), as with OpenJPA\n"
+                 f"{key}=NO_CONSTRAINT\n")
+    write_state(root, no_foreign_keys=True)
+    return [f"{rel(hp, root)}: {key}=NO_CONSTRAINT - OpenJPA created no foreign keys, Hibernate's ddl-auto does by default"], []
+
+
 def _version_attributes(root: Path, model: "EntityModel") -> dict[str, tuple[str, str]]:
     """class simple name -> (name, type) of the @Version attribute it declares."""
     out = {}
@@ -14196,6 +14794,11 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
         if edits:
             write_file(p, _apply_edits(t, sorted(set(edits))))
     return changes, sorted(set(todo))
+
+
+# the fixers above in the order they run (at the OpenJPA stage and again after every later stage)
+_OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_orphan_setters, fix_shared_collections,
+                        fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}
