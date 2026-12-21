@@ -622,7 +622,20 @@ OpenRewrite has no recipe for this, so the tool does it itself, as its own stage
   Dockerfiles/scripts
 * **IDs**: implicit `@GeneratedValue` pinned to OpenJPA's own `OPENJPA_SEQUENCE_TABLE` via `@TableGenerator` with the
   `pooled-lo` optimizer, so new ids continue after the existing ones instead of restarting at 1
-* Identifier naming kept as written (`PhysicalNamingStrategyStandardImpl`)
+* **Your own `@TableGenerator`/`@SequenceGenerator` with an allocation size above 1**: OpenJPA stores the first id of
+  the next block, Hibernate's default optimizer reads the value as the last id of a block and hands out ids that already
+  exist. `hibernate.id.optimizer.pooled.preferred=pooled-lo` in `hibernate.properties` reads it like OpenJPA
+* Identifier naming kept as written (`PhysicalNamingStrategyStandardImpl`); where OpenJPA's **default names** differ from
+  Hibernate's (element collections `ELEMENT`, maps `KEY`/`VALUE`, join columns of secondary tables, `@TableGenerator`
+  defaults), the name of the existing table or column is written into the mapping
+* **Embedded objects** whose columns are all null: OpenJPA loads an empty object, Hibernate null. The entity creates the
+  empty object in a `@PostLoad` method (nothing is written back, the version stays)
+* **Bulk JPQL updates** also set `x.version = x.version + 1`, as OpenJPA did, so optimistic locking still notices them
+* **Null parameters**: `x.a = :p` with null means `IS NULL` in OpenJPA and matches nothing in Hibernate. Where the code
+  passes null (`setParameter(.., null)`, a `@Nullable` parameter, a call with a literal null), the condition becomes
+  `(x.a = :p or x.a is null and cast(:p as ...) is null)` (cast, because DB2 rejects an untyped `? is null`)
+* **Fetch plans**: fetch size, timeouts and lock mode set on a query's fetch plan -> query hints / `setLockMode`; a fetch
+  group added before `find()` -> an entity graph on that `find()`
 
 ## Frontend builds and other non-Java plugins
 OpenRewrite's Maven goal first builds the project up to `process-test-classes`, which also runs every plugin bound
@@ -674,7 +687,9 @@ with file:line, the report repeats them, and a leftover reference fails the stag
   them), JDBC client/token stores, `TokenEnhancer`s, signing keys built by your own `KeyPair` code
 * OpenJPA: a custom `DBDictionary` (port what it changes to a Hibernate `Dialect` or `StatementInspector`), the
   `InverseManager` (Hibernate does not keep both sides of a relation in sync), fetch plans set on the whole
-  `EntityManager`, `final` entities and sorting through a `TreeSet` with a comparator (reported, see above), early
+  `EntityManager` that also apply to queries, embeddables with primitive or preset attributes that can be all null, null
+  parameters that only show at runtime (a variable that happens to be null), `char` attributes on databases other than DB2
+  (OpenJPA stores them as numbers there), collections inside an embeddable (default table name), `final` entities and sorting through a `TreeSet` with a comparator (reported, see above), early
   persists the analysis cannot move safely (reported with the reason)
 * code you cannot change: internal or third-party jars without a Jakarta version (detected after the last stage) and
   shared company libraries - the tool picks the version built for each Boot line (see above), it does not edit their code
@@ -682,8 +697,8 @@ with file:line, the report repeats them, and a leftover reference fails the stag
 * Hibernate 6.6: code that creates an entity with a generated id, sets the id and saves/merges it (reported with
   file:line) - `merge()` now throws `OptimisticLockException` when no row has that id, where 5.6 inserted a new row; only
   the code knows whether it meant an update or an insert
-* DB2 with `BOOLEAN` columns in your DDL scripts (reported): which tables still use `SMALLINT` is only known to the
-  database - set `preferred_boolean_jdbc_type=SMALLINT` or map those attributes with `@JdbcTypeCode(SqlTypes.SMALLINT)`
+* DB2 with `BOOLEAN` columns: attributes whose table is in your DDL scripts are mapped by it; for the others (reported)
+  only the database knows whether the column is still `SMALLINT` - set `preferred_boolean_jdbc_type=SMALLINT` or map those attributes with `@JdbcTypeCode(SqlTypes.SMALLINT)`
 * behaviour only tests can show: ID sequences and schema mapping against your real database; lazy loading; references
   to rows that do not exist (no foreign keys); the end-of-report checklist
 

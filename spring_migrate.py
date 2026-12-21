@@ -37,11 +37,20 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.7.13"
+__version__ = "2.8.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.8.0", "OpenJPA -> Hibernate, differences found by running the same code on both: ids allocated in blocks "
+              "continue without collisions (hibernate.id.optimizer.pooled.preferred=pooled-lo; Hibernate's default read "
+              "OpenJPA's counter as the end of a block and handed out ids that exist); OpenJPA's default table and column "
+              "names of element collections, maps, secondary tables and @TableGenerator are written into the mapping; "
+              "embedded objects whose columns are all null are empty objects after loading, not null; bulk JPQL updates "
+              "increment the @Version; `= :p` / `<> :p` match null where null is passed; @Persistent on relations is "
+              "mapped by the attribute's type; fetch plan settings of queries and fetch groups before find() are "
+              "converted; BOOLEAN or SMALLINT on DB2 is decided per attribute from your DDL. HttpClient 5: "
+              "setSSLHostnameVerifier without setSSLContext, and both next to setConnectionManager"),
     ("2.7.13", "Progress you can follow: the stages are listed at the start, each stage shows a progress bar (stage n "
                "of N, time since the start), every build and code-fix step is announced with its log, and --live "
                "streams the running build's output to the console. The dashboard shows the percentage, one bar "
@@ -783,6 +792,10 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             pc7_, _ = fix_paged_fetch_plan_cache(root)
             changes += pc7_
         if migrated_from_openjpa(root):
+            for fn in (fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters):
+                bc_, bt_ = fn(root)
+                changes += bc_
+                todo_extra += bt_
             fj_, fjt_ = fix_fetch_joins(root)
             changes += fj_
             todo_extra += fjt_
@@ -1622,6 +1635,10 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     changes += c
     todo += t
     for fixer in (lambda r: fix_fetch_joins(r, count_queries=True), fix_fetch_join_duplicates, fix_bulk_implicit_joins):
+        c, t = fixer(root)
+        changes += c
+        todo += t
+    for fixer in (fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters):
         c, t = fixer(root)
         changes += c
         todo += t
@@ -8801,15 +8818,16 @@ def _annotated_classes(mask: str):
         yield mask[start:m.start()], m.group(1), start
 
 
-def _open_paren_around(mask: str, i: int) -> int | None:
-    """The '(' of the annotation whose arguments contain position i, or None (looks back 4000 characters at most)."""
+def _open_paren_around(mask: str, i: int, annotation: bool = True) -> int | None:
+    """The '(' of the annotation (or of any call) whose arguments contain position i, or None (looks back 4000
+    characters at most)."""
     depth = 0
     for j in range(i, max(i - 4000, -1), -1):
         if mask[j] == ")":
             depth += 1
         elif mask[j] == "(":
             if depth == 0:
-                return j if re.search(r"@[\w.]+\s*$", mask[max(j - 120, 0):j]) else None
+                return j if not annotation or re.search(r"@[\w.]+\s*$", mask[max(j - 120, 0):j]) else None
             depth -= 1
         elif mask[j] == ";":
             return None
@@ -9162,42 +9180,47 @@ def fix_httpclient5_ssl(root: Path) -> tuple[list[str], list[str]]:
         t = read(p) or ""
         if "org.apache.hc.client5" not in t or not re.search(r"\.\s*setSSL(?:Context|HostnameVerifier)\s*\(", t):
             continue
-        new, pos, n = t, 0, 0
+        new, pos, n, ignored = t, 0, 0, 0
         while True:
-            ctx = _chain_call_span(new, "setSSLContext", pos)
-            if not ctx:
+            found = [c for c in (_chain_call_span(new, name, pos) for name in ("setSSLContext", "setSSLHostnameVerifier")) if c]
+            if not found:
                 break
-            # the rest of this builder chain (up to the end of the statement)
-            stmt_end = new.find(";", ctx[1])
-            hv = _chain_call_span(new, "setSSLHostnameVerifier", ctx[1])
-            hv = hv if hv and hv[0] < stmt_end else None
-            prev = new.rfind(";", 0, ctx[0])
-            if ".setConnectionManager(" in new[prev + 1:stmt_end]:
-                todo.append(f"{rel(p, root)}: setSSLContext(...) next to setConnectionManager(...) - configure TLS on that connection manager")
-                pos = ctx[1]
-                continue
-            sf = f"SSLConnectionSocketFactoryBuilder.create().setSslContext({ctx[2].strip()})"
-            if hv:
-                sf += f".setHostnameVerifier({hv[2].strip()})"
-                ls, le = new.rfind("\n", 0, hv[0]) + 1, new.find("\n", hv[1])
-                if le != -1 and not new[ls:hv[0]].strip() and not new[hv[1]:le].strip():
-                    new = new[:ls] + new[le + 1:]                   # the call had its own line
+            first = min(found)[0]
+            # the calls of this builder chain (up to the end of the statement)
+            stmt_end = new.find(";", first)
+            calls = {name: c for name in ("setSSLContext", "setSSLHostnameVerifier")
+                     if (c := _chain_call_span(new, name, pos)) and c[0] < stmt_end}
+            chain = new[new.rfind(";", 0, first) + 1:stmt_end]
+            if re.search(r"\.\s*setConnectionManager\s*\(", chain):
+                repl = ""                                          # HttpClient 4 ignored both next to a connection manager
+                ignored += 1
+            else:
+                ctx, hv = calls.get("setSSLContext"), calls.get("setSSLHostnameVerifier")
+                sf = ("SSLConnectionSocketFactoryBuilder.create()" + (f".setSslContext({ctx[2].strip()})" if ctx else "")
+                      + (f".setHostnameVerifier({hv[2].strip()})" if hv else ""))
+                repl = (f".setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()"
+                        f".setSSLSocketFactory({sf}.build()).build())")
+                n += 1
+            for a, b, _ in sorted(calls.values(), reverse=True):
+                ls, le = new.rfind("\n", 0, a) + 1, new.find("\n", b)
+                if a == first and repl:
+                    new = new[:a] + repl + new[b:]
+                elif le != -1 and not new[ls:a].strip() and not new[b:le].strip():
+                    new = new[:ls] + new[le + 1:]                  # the call had its own line
                 else:
-                    new = new[:hv[0]] + new[hv[1]:]
-            repl = (f".setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()"
-                    f".setSSLSocketFactory({sf}.build()).build())")
-            new = new[:ctx[0]] + repl + new[ctx[1]:]
-            pos = ctx[0] + len(repl)
-            n += 1
+                    new = new[:a] + new[b:]
+            pos = first + len(repl)
         if n:
             for imp in ("org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder",
                         "org.apache.hc.client5.http.ssl.SSLConnectionSocketFactoryBuilder"):
                 new = add_import(new, imp)
-        if re.search(r"\.\s*setSSLHostnameVerifier\s*\(", new):
-            todo.append(f"{rel(p, root)}: setSSLHostnameVerifier(...) without setSSLContext - move it to an "
-                        f"SSLConnectionSocketFactoryBuilder on the connection manager")
         if write_if_changed(p, t, new):
-            changes.append(f"{rel(p, root)}: HttpClient 5 TLS: setSSLContext(...) -> connection manager with an SSL socket factory")
+            if n:
+                changes.append(f"{rel(p, root)}: HttpClient 5 TLS: setSSLContext/setSSLHostnameVerifier -> connection manager with an SSL "
+                               f"socket factory")
+            if ignored:
+                changes.append(f"{rel(p, root)}: setSSLContext/setSSLHostnameVerifier next to setConnectionManager(...) removed - "
+                               f"HttpClient 4 ignored them there, HttpClient 5 does not have them (TLS is set on the connection manager)")
     return changes, todo
 
 
@@ -13214,6 +13237,8 @@ def _param_occurrences(query: str, model: "EntityModel") -> dict[str, list]:
                 path = am.group(1)
             elif re.match(r"\s*is\s+(?:not\s+)?null\b", after, re.I):
                 neutral = True
+        if re.search(r"\bcast\s*\(\s*$", before, re.I) and re.match(r"\s+as\s+\w+\s*\)\s*is\s+(?:not\s+)?null\b", after, re.I):
+            neutral = True
         typ = None
         if path:
             ft = model.path_type(aliases, path)
@@ -13760,6 +13785,417 @@ def fix_query_parameter_types(root: Path, hibernate: int) -> tuple[list[str], li
         todo += td
     return ([c + " - Hibernate rejects a value of another type ('did not match expected type'), OpenJPA converted it"
              for c in changes], todo)
+
+
+# --- behaviour OpenJPA has and Hibernate does not (checked with the same probe on OpenJPA 3.2 and Hibernate 5.6/6.6/7.4) ---
+
+def _class_members(mask: str, name: str) -> tuple[int, int, list[tuple[int, int]]] | None:
+    """(body start, body end, [(start, end) of its fields and method headers]) of a class of a masked source."""
+    cm = re.search(rf"\bclass\s+{re.escape(name)}\b[^{{;]*\{{", mask)
+    if not cm:
+        return None
+    end = _block_end(mask, cm.end())
+    members, a, braces, parens = [], cm.end(), 0, 0
+    for i in range(cm.end(), end):
+        ch = mask[i]
+        if ch in "()":
+            parens += 1 if ch == "(" else -1
+        elif parens:
+            continue                                  # braces of annotation arguments
+        elif ch == "{":
+            if braces == 0:
+                members.append((a, i))
+            braces += 1
+        elif ch == "}":
+            braces -= 1
+            if braces == 0:
+                a = i + 1
+        elif ch == ";" and braces == 0:
+            if i > a:
+                members.append((a, i))
+            a = i + 1
+    return cm.end(), end, members
+
+
+def _member_head(member: str) -> tuple[str, str]:
+    """(annotations, declaration) of a masked class member."""
+    i = 0
+    while True:
+        am = re.match(r"\s*@[\w.]+\s*", member[i:])
+        if not am:
+            return member[:i], member[i:].strip()
+        i += am.end()
+        if member[i:i + 1] == "(":
+            c = _match_close(member, i)
+            if c < i:
+                return member, ""
+            i = c + 1
+
+
+_FIELD_DECL_RX = re.compile(r"((?:(?:private|protected|public|static|final|transient|volatile)\s+)*)([\w.]+(?:\s*<[^=]*>)?(?:\s*\[\s*\])*)\s+(\w+)\s*(=.*)?",
+                            re.S)
+
+
+def _embeddable_facts(root: Path) -> dict[str, dict]:
+    """@Embeddable class -> fields {name: type}, problem (why an empty instance cannot stand for all-null columns or
+    None), ctor ('public' / 'package' / None) and accessors (names with a getter and a setter)."""
+    out: dict[str, dict] = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "Embeddable" not in t:
+            continue
+        mask = java_code_mask(t)
+        for head, name, _ in _annotated_classes(mask):
+            if not re.search(r"@(?:[\w.]+\.)?Embeddable\b", head):
+                continue
+            body = _class_members(mask, name)
+            if not body:
+                continue
+            fields, problem, ctors, methods = {}, None, [], set()
+            for a, b in body[2]:
+                ann, decl = _member_head(mask[a:b])
+                cm = re.match(rf"((?:public|protected|private)\s+)?{re.escape(name)}\s*\(\s*(\)?)", decl)
+                if cm:
+                    empty = bool(cm.group(2)) and not re.sub(r"\bsuper\s*\(\s*\)\s*;", "", mask[b + 1:_block_end(mask, b + 1)]).strip()
+                    if cm.group(2) and not empty:
+                        problem = problem or "its constructor sets values"
+                    ctors.append((bool(cm.group(2)), (cm.group(1) or "package").strip()))
+                    continue
+                mm = re.search(r"\b(\w+)\s*\(", re.sub(r"=.*", "", decl, flags=re.S))
+                if mm:
+                    methods.add(mm.group(1))
+                    continue
+                fm = _FIELD_DECL_RX.fullmatch(decl)
+                if not fm or re.search(r"\b(?:static|transient)\b", fm.group(1)) or re.search(r"@(?:[\w.]+\.)?Transient\b", ann):
+                    continue
+                fields[fm.group(3)] = fm.group(2)
+                if fm.group(2) in _PRIMITIVE_BOX:
+                    problem = problem or f"its attribute {fm.group(3)} is a primitive ({fm.group(2)})"
+                elif fm.group(4) and re.sub(r"\s", "", fm.group(4)) != "=null":
+                    problem = problem or f"its attribute {fm.group(3)} has an initial value"
+            ctor = next((v for no_arg, v in ctors if no_arg), None if ctors else "public")
+            lm = re.search(r"@(?:lombok\.)?NoArgsConstructor\b(\s*\([^)]*\))?", head)
+            if lm:
+                am = re.search(r"AccessLevel\.(\w+)", lm.group(1) or "")
+                ctor = {"PROTECTED": "protected", "PRIVATE": "private", "PACKAGE": "package"}.get(am.group(1) if am else "", "public")
+            elif re.search(r"@(?:lombok\.)?AllArgsConstructor\b|@(?:lombok\.)?RequiredArgsConstructor\b", head) and not ctors:
+                ctor = None
+            if re.search(r"\babstract\b", head) or not re.search(r"\bpublic\b", head) and ctor == "public":
+                ctor = None if "abstract" in head else "package"
+            lombok = bool(re.search(r"@(?:lombok\.)?Data\b", head)
+                          or re.search(r"@(?:lombok\.)?Getter\b", head) and re.search(r"@(?:lombok\.)?Setter\b", head))
+            pm = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask)
+            ext = re.search(rf"\bclass\s+{re.escape(name)}\s+extends\s+([\w.]+)", mask)
+            out[name] = {"fields": fields, "problem": problem, "ctor": ctor, "package": pm.group(1) if pm else "",
+                         "parent": ext.group(1).rsplit(".", 1)[-1] if ext else None,
+                         "access": {f for f in fields if lombok or {"get" + f[0].upper() + f[1:], "set" + f[0].upper() + f[1:]} <= methods}}
+    return out
+
+
+def fix_null_embeddeds(root: Path) -> tuple[list[str], list[str]]:
+    """An @Embedded attribute whose columns are all null: OpenJPA loads an empty object, Hibernate null - entity.getX().getY()
+    ends in a NullPointerException. The entity creates the empty object after loading (@PostLoad); Hibernate treats null and
+    an empty embeddable as the same value, so nothing is written and the version stays. (Hibernate 5/6 had a setting for it,
+    Hibernate 7 has none.)"""
+    changes, todo = [], []
+    embeddables = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
+            continue
+        if embeddables is None:
+            embeddables = _embeddable_facts(root)
+        if not embeddables:
+            return [], []
+        mask = java_code_mask(t)
+        pm = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask)
+        pkg, edits = pm.group(1) if pm else "", []
+        for head, name, _ in _annotated_classes(mask):
+            if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", head):
+                continue
+            body = _class_members(mask, name)
+            if not body or f"initEmbeddedOf{name}(" in t:
+                continue
+            lines, post, last_field = [], None, None
+            for a, b in body[2]:
+                ann, decl = _member_head(mask[a:b])
+                if re.search(r"@(?:[\w.]+\.)?PostLoad\b", ann):
+                    post = b + 1 if mask[b] == "{" else None
+                fm = _FIELD_DECL_RX.fullmatch(decl)
+                if not fm or re.search(r"\b(?:static|transient|final)\b", fm.group(1)) \
+                        or re.search(r"@(?:[\w.]+\.)?(?:EmbeddedId|Transient|Id|Convert|ElementCollection)\b", ann):
+                    continue
+                typ, var = fm.group(2), fm.group(3)
+                fact = embeddables.get(typ.rsplit(".", 1)[-1])
+                if not fact:
+                    continue
+                problem = fact["problem"] or (embeddables.get(fact["parent"]) or {}).get("problem")
+                if not problem and not (fact["ctor"] == "public" or fact["ctor"] in ("package", "protected") and fact["package"] == pkg):
+                    problem = "its no-argument constructor is not accessible from the entity"
+                where = f"{rel(p, root)}:{t.count(chr(10), 0, a + len(mask[a:b]) - len(mask[a:b].lstrip())) + 1}"
+                if problem:
+                    todo.append(f"{where}: {name}.{var} is null after loading when all columns of {typ} are null (OpenJPA: an empty "
+                                f"object) - {problem}, so an empty object would be written back: handle null where {var} is used"
+                                + (" (Hibernate 5.6 does not even save the entity while it is null)" if "primitive" in problem else ""))
+                    continue
+                lines.append((var, f"if ({var} == null) {{", f"{var} = new {typ}();"))
+                for f, ft in fact["fields"].items():
+                    inner = embeddables.get(ft.rsplit(".", 1)[-1])
+                    if not inner:
+                        continue
+                    cap = f[0].upper() + f[1:]
+                    if (inner["problem"] or f not in fact["access"] or inner["package"] != pkg or fact["package"] != pkg
+                            or inner["ctor"] in (None, "private") or any(x.rsplit(".", 1)[-1] in embeddables for x in inner["fields"].values())):
+                        todo.append(f"{where}: {name}.{var}.{f} is null after loading when all its columns are null (OpenJPA: an "
+                                    f"empty object) - handle null where it is used")
+                        continue
+                    lines.append((f"{var}.{f}", f"if ({var}.get{cap}() == null) {{", f"{var}.set{cap}(new {ft}());"))
+            if post:                                  # an earlier run already put them into the class's own @PostLoad method
+                own = t[post:_block_end(mask, post)]
+                lines = [x for x in lines if x[1] not in own]
+            if not lines:
+                continue
+            first = next((re.match(r"[ \t]*", ln).group(0) for ln in t[body[0]:body[1]].split("\n")[1:] if ln.strip()), "    ")
+            unit = "\t" if "\t" in first else "    "
+            ind = first or unit
+            code = "".join(f"{ind}{unit}{cond}\n{ind}{unit}{unit}{stmt}\n{ind}{unit}}}\n" for _, cond, stmt in lines)
+            if post:
+                edits.append((post, post, "\n" + code.rstrip("\n")))
+            else:
+                end = body[1]
+                ls = t.rfind("\n", 0, end) + 1
+                at = ls if not t[ls:end].strip() else end
+                lead = "" if t[:at].endswith("\n") else "\n"
+                edits.append((at, at, f"{lead}\n{ind}/** Embedded objects are never null after loading, also when all their columns are null. */\n"
+                                      f"{ind}@PostLoad\n{ind}private void initEmbeddedOf{name}() {{\n{code}{ind}}}\n"))
+            changes.append(f"{rel(p, root)}: {name}: {', '.join(v for v, _, _ in lines)} "
+                           f"{'are' if len(lines) > 1 else 'is'} never null after loading (@PostLoad) - Hibernate loads null when all "
+                           f"columns of an embedded object are null, OpenJPA an empty object")
+        if edits:
+            new = _apply_edits(t, edits)
+            if "@PostLoad" in new:
+                new = add_import(new, persistence_pkg(new) + ".PostLoad")
+            write_file(p, new)
+    return changes, todo
+
+
+def _version_attributes(root: Path, model: "EntityModel") -> dict[str, tuple[str, str]]:
+    """class simple name -> (name, type) of the @Version attribute it declares."""
+    out = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?Version\b", t):
+            continue
+        mask = java_code_mask(t)
+        for _, name, _ in _annotated_classes(mask):
+            body = _class_members(mask, name)
+            for a, b in body[2] if body else ():
+                ann, decl = _member_head(mask[a:b])
+                if not re.search(r"@(?:[\w.]+\.)?Version\b", ann):
+                    continue
+                fm = _FIELD_DECL_RX.fullmatch(decl)
+                gm = re.search(r"([\w.]+)\s+(?:get|is)([A-Z]\w*)\s*\(\s*\)", decl)
+                if fm:
+                    out[name] = (fm.group(3), fm.group(2))
+                elif gm:
+                    out[name] = (gm.group(2)[0].lower() + gm.group(2)[1:], gm.group(1))
+    return out
+
+
+def fix_bulk_update_versions(root: Path) -> tuple[list[str], list[str]]:
+    """A bulk JPQL update increments the @Version of the rows in OpenJPA, not in Hibernate: a user who loaded a row before
+    would overwrite the bulk change unnoticed. The update increments it itself (plain JPQL, the same on every provider)."""
+    changes, todo = [], []
+    model = versions = None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\"\s*update\s", t, re.I):
+            continue
+        if model is None:
+            model = EntityModel(root)
+            versions = _version_attributes(root, model)
+        if not versions:
+            return changes, todo
+        edits = []
+        for s in _jpql_sites(t, {}):
+            q = _mask_jpql_strings(s["query"])
+            m = re.match(r"\s*update\s+([\w.]+)(?:\s+(?:as\s+)?(?!set\b)(\w+))?\s+set\b", q, re.I)
+            cls = model.entity.get(m.group(1).rsplit(".", 1)[-1]) if m else None
+            seen = set()
+            while cls and cls not in versions and cls not in seen:
+                seen.add(cls)
+                cls = model.parent.get(cls)
+            if not cls or cls not in versions:
+                continue
+            attr, typ = versions[cls]
+            depth, end = 0, len(q.rstrip())
+            for tok in re.finditer(r"[()]|\bwhere\b", q[m.end():], re.I):
+                if tok.group(0) in "()":
+                    depth += 1 if tok.group(0) == "(" else -1
+                elif depth == 0:
+                    end = m.end() + tok.start()
+                    break
+            if re.search(rf"(?<!\w){re.escape(attr)}\s*=", q[m.end():end]):
+                continue
+            where = f"{rel(p, root)}:{s['line']}"
+            if typ.rsplit(".", 1)[-1] not in ("int", "long", "short", "Integer", "Long", "Short"):
+                todo.append(f"{where}: this bulk update leaves the @Version {attr} ({typ}) unchanged on Hibernate, OpenJPA updated it - "
+                            f"set it in the query")
+                continue
+            at = len(q[:end].rstrip())
+            path = f"{m.group(2)}.{attr}" if m.group(2) else attr
+            fe = _site_edits(s, [(at, at, f", {path} = {path} + 1")])
+            if fe is None:
+                todo.append(f"{where}: bulk update without a version increment - add `{path} = {path} + 1` to its set clause")
+                continue
+            edits += fe
+            changes.append(f"{where}: bulk update also sets {path} = {path} + 1 - OpenJPA increments the @Version in bulk updates, "
+                           f"Hibernate does not")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    return changes, todo
+
+
+_HQL_CAST = {"Long": "long", "Integer": "integer", "Short": "short", "String": "string", "BigDecimal": "big_decimal",
+             "Double": "double", "LocalDate": "LocalDate", "LocalDateTime": "LocalDateTime", "Date": "timestamp", "Timestamp": "timestamp"}
+
+
+def _null_arguments(root: Path) -> set[tuple[str, int, int]]:
+    """(method name, number of arguments, index) of the arguments passed as a literal null in the main sources."""
+    out = set()
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "null" not in t:
+            continue
+        mask = java_code_mask(t)
+        for m in re.finditer(r"(?<=[(,\s])null(?=\s*[,)])", mask):
+            o = _open_paren_around(mask, m.start(), annotation=False)
+            nm = re.search(r"\.\s*(\w+)\s*$", mask[max(0, o - 200):o]) if o else None
+            c = _match_close(mask, o) if nm else -1
+            if c <= m.start():
+                continue
+            args = split_top_level(t[o + 1:c])
+            for i, a in enumerate(args):
+                if a.strip() == "null":
+                    out.add((nm.group(1), len(args), i))
+    return out
+
+
+def _java_params(t: str, a: int, b: int) -> list[tuple[str, str]]:
+    """(annotations, name) of the parameters in t[a:b]."""
+    out = []
+    for raw in split_top_level(t[a:b]):
+        m = re.search(r"(\w+)\s*$", raw)
+        if m:
+            out.append((raw[:m.start()], m.group(1)))
+    return out
+
+
+def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
+    """`x.a = :p` with p = null: OpenJPA compares with IS NULL (`<>`: IS NOT NULL), in Hibernate the comparison is never
+    true and the rows are missing. Rewritten where null really arrives: setParameter(.., null), a @Nullable parameter, a
+    method called with a literal null. The parameter is cast because DB2 rejects an untyped `? is null` (SQLCODE -418)."""
+    if not any(re.search(r"@(?:[\w.]+\.)?(?:Query|NamedQuery)\b|\.\s*create(?:Named)?Query\b", read(p) or "")
+               for p in java_sources(root, main_only=True)):
+        return [], []
+    changes, todo = [], []
+    model, named, nulls = EntityModel(root), _named_queries(root), _null_arguments(root)
+    norm = lambda q: " ".join(q.split())
+    wanted: dict[str, set] = {}                       # normalized query -> parameters that can be null
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        mask = java_code_mask(t)
+        for m in re.finditer(r"@(?:[\w.]+\.)?Query\s*\(", mask):
+            sig = _method_signature(t, mask, m.start())
+            if not sig:
+                continue
+            c = _match_close(mask, m.end() - 1)
+            query = " ".join(x for _, _, x in _query_argument_literals(t[m.end():c]))
+            params, pos = sig[6], 0
+            for i, (a, b, typ, pname, param_name) in enumerate(params):
+                if _SPECIAL_REPO_PARAMS.match(typ):
+                    continue
+                pos += 1
+                if "@Nullable" in mask[a:b] or (sig[2], len(params), i) in nulls:
+                    wanted.setdefault(norm(query), set()).update({param_name or pname, str(pos)})
+        consts = None
+        for m in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
+            c = _match_close(mask, m.end() - 1)
+            if c == -1:
+                continue
+            lits = _query_argument_literals(t[m.end():c])
+            first = re.match(r"\s*(\w+)\s*(?:,|$)", mask[m.end():c])
+            consts = consts if consts is not None else _string_constants(t)
+            query = named.get(lits[0][2]) if m.group(1) and len(lits) == 1 else " ".join(x for _, _, x in lits) if lits \
+                else consts.get(first.group(1)) if first else None
+            if not query:
+                continue
+            calls = _chained_set_parameters(mask, c + 1)
+            start = max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1
+            am = re.match(r"\s*(?:[\w$.]+(?:\s*<[^;{}()=]*>)?\s+)?(\w+)\s*=(?!=)", mask[start:m.start()])
+            semi = mask.find(";", c)
+            if am and semi != -1:
+                calls += _variable_set_parameters(mask, am.group(1), semi + 1, _block_end(mask, semi + 1))
+            nullable = None
+            for so, sc in calls:
+                args = split_top_level(t[so + 1:sc])
+                km = re.fullmatch(r'"(\w+)"|(\d+)', args[0].strip()) if len(args) == 2 else None
+                if not km:
+                    continue
+                value = args[1].strip()
+                if nullable is None:                  # the parameters of the enclosing method that can be null
+                    nullable = set()
+                    head = None
+                    for hm in re.finditer(r"\b(\w+)\s*\(([^(){};]*(?:\([^(){};]*\)[^(){};]*)*)\)\s*(?:throws\s+[\w.,\s]+)?\{",
+                                          mask[max(0, m.start() - 20000):m.start()]):
+                        if hm.group(1) not in ("if", "for", "while", "switch", "catch", "synchronized", "try"):
+                            head = hm
+                    if head:
+                        off = max(0, m.start() - 20000)
+                        ps = _java_params(mask, off + head.start(2), off + head.end(2))
+                        nullable = {n for i, (ann, n) in enumerate(ps) if "@Nullable" in ann or (head.group(1), len(ps), i) in nulls}
+                if value == "null" or value in nullable:
+                    wanted.setdefault(norm(query), set()).add(km.group(1) or km.group(2))
+    if not wanted:
+        return changes, todo
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        edits = []
+        sites = _jpql_sites(t, {}) if re.search(r"Query|static\s+final\s+String", t) else []
+        by_method = {s["ann"]: wanted.get(norm(s["query"])) for s in sites if s["kind"] == "repository"}
+        for s in sites:
+            keys = wanted.get(norm(s["query"]))
+            if s["kind"] == "count":                  # the countQuery of a method: the same parameters
+                keys = by_method.get(s["ann"]) or keys
+            if not keys:
+                continue
+            q = _mask_jpql_strings(s["query"])
+            cond = re.search(r"\bwhere\b", q, re.I)
+            for key, occs in _param_occurrences(s["query"], model).items():
+                if key not in keys or any(o[4] for o in occs) or not cond:
+                    continue
+                for a, b, typ, is_in, _ in occs:
+                    pm = re.search(_JPQL_PATH + r"\s*(=|<>|!=)\s*$", q[:a])
+                    if a < cond.end() or not pm or is_in:
+                        continue
+                    where, ref = f"{rel(p, root)}:{s['line']}", q[a:b]
+                    text = " ".join(q[pm.start(1):b].split())
+                    if typ not in _HQL_CAST:
+                        todo.append(f"{where}: `{text}` can get null: OpenJPA then compares with IS NULL, Hibernate finds nothing - use "
+                                    f"a query with `is null` for that case")
+                        continue
+                    test = "is null" if pm.group(2) == "=" else "is not null"
+                    fe = _site_edits(s, [(pm.start(1), pm.start(1), "("),
+                                         (b, b, f" or {pm.group(1)} {test} and cast({ref} as {_HQL_CAST[typ]}) is null)")])
+                    if fe is None:
+                        todo.append(f"{where}: `{text}` can get null: OpenJPA then compares with IS NULL, Hibernate finds nothing")
+                        continue
+                    edits += fe
+                    changes.append(f"{where}: `{text}` also matches when the parameter is null ({test}), as in OpenJPA - in Hibernate "
+                                   f"a comparison with null is never true")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    return changes, sorted(set(todo))
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

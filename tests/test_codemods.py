@@ -1082,6 +1082,22 @@ class Boot3ApiFixTest(unittest.TestCase):
                       ".build()).build())\n        .build();", ws)
         self.assertNotIn("setSSLContext", ws)
         self.assertNotIn("setSSLHostnameVerifier", ws)
+        head = "package a;\nimport org.apache.hc.client5.http.impl.classic.HttpClients;\nclass X {\n    Object c() {\n        return "
+        for chain, want in (
+                ("HttpClients.custom()\n            .setSSLHostnameVerifier(v)\n            .build();",
+                 ".setSSLSocketFactory(SSLConnectionSocketFactoryBuilder.create().setHostnameVerifier(v).build()).build())\n            .build();"),
+                ("HttpClients.custom().setSSLHostnameVerifier(v).setSSLContext(ctx).build();",
+                 "SSLConnectionSocketFactoryBuilder.create().setSslContext(ctx).setHostnameVerifier(v).build()).build()).build();"),
+                ("HttpClients.custom()\n            .setSSLContext(ctx)\n            .setConnectionManager(cm)\n"
+                 "            .setSSLHostnameVerifier(v)\n            .build();",
+                 "return HttpClients.custom()\n            .setConnectionManager(cm)\n            .build();")):
+            one = Project({"src/main/java/a/X.java": head + chain + "\n    }\n}\n"})
+            ch, td = sm.fix_httpclient5_ssl(one.root)
+            self.assertIn(want, one["src/main/java/a/X.java"])
+            self.assertNotIn("setSSLHostnameVerifier", one["src/main/java/a/X.java"])
+            self.assertEqual((1, []), (len(ch), td))
+            self.assertEqual(([], []), sm.fix_httpclient5_ssl(one.root))
+            one.close()
         sm.fix_xss_block(pr.root)
         self.assertIn("x -> x.headerValue(XXssProtectionHeaderWriter.HeaderValue.ENABLED_MODE_BLOCK))", pr["src/main/java/a/Sec.java"])
         sm.fix_response_error_handler(pr.root)
@@ -4557,6 +4573,164 @@ public class Dao {
         self.assertIn("q.setLockMode(LockModeType.PESSIMISTIC_READ);", got)
         self.assertNotIn('addFetchGroup("detail")', got)
         self.assertIn('addFetchGroup("other")', got)  # Item does not declare it: stays, and is reported
+        pr.close()
+
+
+class HibernateDifferencesTest(unittest.TestCase):
+    """Differences found by running the same code on OpenJPA 3.2 and Hibernate 5.6/6.6/7.4."""
+    FIXERS = ("fix_null_embeddeds", "fix_bulk_update_versions", "fix_null_query_parameters")
+    ENTITY = """\
+package a;
+
+import javax.persistence.Embedded;
+import javax.persistence.Entity;
+import javax.persistence.Id;
+import javax.persistence.Version;
+
+@Entity
+public class P {
+    @Id
+    private Long id;
+    @Version
+    private int ver;
+    private String name;
+    private Long amt;
+    private Boolean flag;
+    @Embedded
+    private Adr adr;
+%s}
+"""
+    ADR = """\
+package a;
+
+import javax.persistence.Embeddable;
+
+@Embeddable
+public class Adr {
+    private String street;
+%s}
+"""
+
+    def run_all(self, files):
+        pr = Project({"pom.xml": pom(), "src/main/java/a/P.java": self.ENTITY % "", "src/main/java/a/Adr.java": self.ADR % "", **files})
+        changes, todo = [], []
+        for name in self.FIXERS:
+            c, t = getattr(sm, name)(pr.root)
+            changes += c
+            todo += t
+        before = {p: p.read_text() for p in pr.root.rglob("*.java")}
+        for name in self.FIXERS:
+            self.assertEqual([], getattr(sm, name)(pr.root)[0], name + " is not idempotent")
+        self.assertEqual(before, {p: p.read_text() for p in pr.root.rglob("*.java")})
+        return pr, changes, todo
+
+    def test_embedded_object_is_created_after_loading(self):
+        pr, _, todo = self.run_all({})
+        got = pr["src/main/java/a/P.java"]
+        self.assertIn("import javax.persistence.PostLoad;\n", got)
+        self.assertIn("    @PostLoad\n    private void initEmbeddedOfP() {\n        if (adr == null) {\n            adr = new Adr();\n"
+                      "        }\n    }\n}\n", got)
+        self.assertEqual([], todo)
+        pr.close()
+
+    def test_embedded_object_uses_the_existing_callback(self):
+        own = "\n    @javax.persistence.PostLoad\n    void loaded() {\n        name = \"x\";\n    }\n"
+        pr, _, _ = self.run_all({"src/main/java/a/P.java": self.ENTITY % own})
+        got = pr["src/main/java/a/P.java"]
+        self.assertEqual(1, got.count("PostLoad"))
+        self.assertIn("void loaded() {\n        if (adr == null) {\n            adr = new Adr();\n        }\n        name = ", got)
+        pr.close()
+
+    def test_embedded_objects_that_would_be_written_back_are_reported(self):
+        for member, why in (("    private int cnt;\n", "primitive"), ("    private String s = \"x\";\n", "initial value"),
+                            ("    private Adr() {\n    }\n", "not accessible"),
+                            ("    public Adr(String s) {\n        street = s;\n    }\n", "not accessible"),
+                            ("    public Adr() {\n        street = \"x\";\n    }\n", "constructor sets")):
+            pr, _, todo = self.run_all({"src/main/java/a/Adr.java": self.ADR % member})
+            self.assertNotIn("PostLoad", pr["src/main/java/a/P.java"], member)
+            self.assertEqual(1, len(todo), member)
+            self.assertIn(why, todo[0])
+            pr.close()
+
+    def test_bulk_updates_increment_the_version(self):
+        pr, _, _ = self.run_all({"src/main/java/a/Repo.java": """\
+package a;
+
+public interface Repo extends org.springframework.data.jpa.repository.JpaRepository<P, Long> {
+    @Modifying
+    @Query("update P p set p.name = ?1 " +
+        "where p.id in (select x.id from P x where x.amt = 1)")
+    int rename(String name);
+
+    @Modifying
+    @Query("update P set name = null")
+    int clear();
+
+    @Modifying
+    @Query("update P p set p.name = 'a', p.ver = p.ver + 1 where p.id = 1")
+    int own();
+}
+"""})
+        got = pr["src/main/java/a/Repo.java"]
+        self.assertIn('set p.name = ?1, p.ver = p.ver + 1 " +\n        "where p.id in (select x.id', got)
+        self.assertIn('"update P set name = null, ver = ver + 1"', got)
+        self.assertEqual(3, got.count("ver + 1"))
+        pr.close()
+
+    def test_null_parameters_compare_with_is_null(self):
+        pr, _, todo = self.run_all({
+            "src/main/java/a/Repo.java": """\
+package a;
+
+public interface Repo extends org.springframework.data.jpa.repository.JpaRepository<P, Long> {
+    @Query("select p from P p where p.name = :n and p.amt <> :a")
+    List<P> find(@Param("n") @Nullable String name, @Param("a") Long amt);
+
+    @Query("select p from P p where p.amt = ?2 and p.name = ?1")
+    List<P> called(String name, Long amt);
+
+    @Query("select p from P p where (:n is null or p.name = :n)")
+    List<P> optional(@Param("n") @Nullable String name);
+
+    @Query("select p from P p where p.name = :n")
+    List<P> never(@Param("n") String name);
+
+    @Query("select p from P p where p.flag = :f")
+    List<P> flag(@Param("f") @Nullable Boolean flag);
+}
+""",
+            "src/main/java/a/Dao.java": """\
+package a;
+
+public class Dao {
+    List<P> a(Repo repo) {
+        return repo.called("x, y", null);
+    }
+
+    List<P> b(EntityManager em, Long amt) {
+        TypedQuery<P> q = em.createQuery("select p from P p where p.amt = :amt", P.class);
+        q.setParameter("amt", amt);
+        return q.getResultList();
+    }
+
+    List<P> c(EntityManager em) {
+        return this.b(em, null);
+    }
+
+    void d(EntityManager em) {
+        em.createQuery("update P p set p.amt = :x, p.ver = 0 where p.id = 1").setParameter("x", null).executeUpdate();
+    }
+}
+"""})
+        repo, dao = pr["src/main/java/a/Repo.java"], pr["src/main/java/a/Dao.java"]
+        self.assertIn('"select p from P p where (p.name = :n or p.name is null and cast(:n as string) is null) and p.amt <> :a"', repo)
+        self.assertIn('"select p from P p where (p.amt = ?2 or p.amt is null and cast(?2 as long) is null) and p.name = ?1"', repo)
+        self.assertIn('(:n is null or p.name = :n)"', repo)
+        self.assertIn('where p.name = :n")', repo)
+        self.assertIn("p.flag = :f\"", repo)
+        self.assertEqual(1, len([x for x in todo if "p.flag = :f" in x]))
+        self.assertIn('where (p.amt = :amt or p.amt is null and cast(:amt as long) is null)"', dao)
+        self.assertIn("set p.amt = :x, p.ver = 0 where p.id = 1", dao)
         pr.close()
 
 
