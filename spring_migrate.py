@@ -3901,6 +3901,8 @@ _GUARDED_PERSIST = re.compile(r"^if ?\( ?(?P<v>[\w$]+) ?\. ?getId ?\( ?\) ?== ?n
 def _persist_unit(stmt_norm: str, file_mask: str, receivers: dict | None = None):
     """(var, alias, op, kind) when the statement persists one variable (also 'if (x.getId() == null) repo.save(x);').
     receivers: the caller's record of what _repo_receiver said per receiver (it searches the whole file)."""
+    if "MergeValues" in stmt_norm:                    # fix_merge_unset_values: the argument is the object itself
+        stmt_norm = re.sub(r"MergeValues ?\. ?keepUnset ?\( ?[\w$.() ]+? ?, ?([\w$]+) ?\)", r"\1", stmt_norm)
     inner, kind = stmt_norm, "plain"
     g = _GUARDED_PERSIST.match(stmt_norm)
     if g:
@@ -3928,7 +3930,7 @@ def _rx(pattern: str) -> "re.Pattern[str]":
 
 
 def _uses(code: str, v: str) -> bool:
-    return bool(_rx(rf"(?<![\w$.]){re.escape(v)}\b").search(code)) or bool(_rx(rf"\bthis\s*\.\s*{re.escape(v)}\b").search(code))
+    return bool(_rx(rf"(?<![\w$.]){re.escape(v)}\b(?!\s*\()").search(code)) or bool(_rx(rf"\bthis\s*\.\s*{re.escape(v)}\b").search(code))
 
 
 _BARRIER = re.compile(r"\.\s*(?:flush|saveAndFlush|saveAllAndFlush|executeUpdate|persist|merge|save|saveAll|remove|delete"
@@ -3968,8 +3970,8 @@ class _Statements:
     """What the statements of one masked source are, as far as it does not depend on the variables asked about - worked
     out once per statement: every persist of a block looks at all the statements after it."""
 
-    def __init__(self, mask: str, file_mask: str | None = None):
-        self.mask, self.file_mask = mask, file_mask or mask
+    def __init__(self, mask: str, file_mask: str | None = None, effects: "_MethodEffects | None" = None):
+        self.mask, self.file_mask, self.effects = mask, file_mask or mask, effects
         self._facts: dict = {}
         self._blocks: dict = {}
         self._parts: dict = {}
@@ -4126,7 +4128,120 @@ def _classify_named(mask: str, s: int, e: int, vs: dict[str, int], flushing: boo
     others = re.sub(r"\b([\w$]+) ?\. ?(?:get|is|has)(?!Id\b)\w* ?\(", lambda m: "" if m.group(1) in vs else m.group(0), norm)
     if not any(_uses(others, v) for v in hit):
         return "read", ""                                  # only reads its getters
+    if st.effects:
+        kind = st.effects.of_call(norm, hit)
+        if kind:
+            return kind, ""
     return "stop", f"{hit[0]} passed on: {norm[:70]}"
+
+
+_FILLS_ARGUMENT = {"copyProperties", "map", "updateValue", "populate", "readerForUpdating"}      # of libraries
+
+
+class _MethodEffects:
+    """What the project's own methods do with an entity passed to them - so that a save followed by fill(x) or show(x) can
+    be judged by the method's body."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._index: dict[tuple[str, int], list] | None = None
+        self._declared: dict[tuple[str, int], list[str]] = {}
+        self._kinds: dict = {}
+        self._fills: dict = {}
+
+    def methods(self, name: str, n: int) -> list:
+        if self._index is None:
+            self._index = {}
+            for p in java_sources(self.root, main_only=True):
+                mask = java_code_mask(read(p) or "")
+                st = _Statements(mask, effects=self)
+                closes = _bracket_closes(mask, "{}")
+                for h in _method_heads(mask):
+                    if h.group("name") in _STMT_KEYWORDS or h.end() - 1 not in closes:
+                        continue
+                    params = [x.split()[-1] if x.split() else "" for x in split_top_level(h.group("params"))]
+                    self._index.setdefault((h.group("name"), len(params)), []).append((st, h.end(), closes[h.end() - 1], params))
+                for m in re.finditer(r"[\w>\]]\s+(\w+)\s*\(([^(){};]*(?:\([^()]*\)[^(){};]*)*)\)\s*(?:throws[\w.,\s]+)?;", mask):
+                    params = split_top_level(m.group(2))
+                    if all(len(x.split()) > 1 for x in params):
+                        self._declared.setdefault((m.group(1), len(params)), []).append(m.group(2))
+        return self._index.get((name, n), [])
+
+    def _call(self, norm: str, names: list[str]):
+        """(name, arguments, position of the entity) of a statement that is one call with the entity as an argument."""
+        m = re.match(r"^(?:(?:final )?(?:[\w$.]+(?: ?<[^()=]*>)? )?[\w$]+ ?= ?)?(?:[\w$]+ ?\. ?)*([\w$]+) ?\((.*)\) ?;$", norm)
+        if not m or m.group(1) in _STMT_KEYWORDS or re.match(r"(?:return|throw|new)\b", norm):
+            return None
+        args = split_top_level(m.group(2))
+        at = [i for i, a in enumerate(args) if a in names]
+        used = [i for i, a in enumerate(args) if any(_uses(a, v) for v in names)]
+        return (m.group(1), args, at[0]) if len(at) == 1 and used == at else None
+
+    def of_call(self, norm: str, names: list[str]) -> str | None:
+        """'read' / 'mutation' when every method the call can mean only reads / only fills the entity."""
+        c = self._call(norm, names)
+        if not c or re.search(r"\bnew ", norm.split("(")[0]):
+            return None
+        kinds = {self._kind(c[0], len(c[1]), k, c[2]) for k in range(len(self.methods(c[0], len(c[1]))))}
+        if not kinds or None in kinds:
+            return None
+        return "mutation" if "mutation" in kinds else "read"
+
+    def _kind(self, name: str, n: int, k: int, i: int) -> str | None:
+        key = (name, n, k, i)
+        if key in self._kinds:
+            return self._kinds[key]
+        self._kinds[key] = None                       # recursion: unknown
+        st, a, b, params = self.methods(name, n)[k]
+        v, out = params[i], "read"
+        if _uses(st.mask[a:b], v) and re.search(rf"(?<![\w$.]){re.escape(v)}\s*=(?!=)", st.mask[a:b]):
+            return None
+        for x, y in st.block(a, b):
+            code = st.facts(x, y)[0]
+            if re.match(r"return\b", code) and not _uses(code, v):
+                if _BARRIER.search(re.sub(r"^return\b", "", st.facts(x, y)[1])):
+                    return None
+                continue
+            kind = _classify(st.mask, x, y, {v: 0}, True, st)[0]
+            if kind in ("stop", "barrier"):
+                return None
+            out = "mutation" if kind == "mutation" else out
+        self._kinds[key] = out
+        return out
+
+    def may_fill(self, norm: str, names: list[str]) -> bool:
+        """Can the call set attributes of the entity? Methods of libraries do not, except the known copy functions."""
+        c = self._call(norm, names)
+        if not c or not self.methods(c[0], len(c[1])) and not re.search(rf"\. ?{re.escape(c[0])} ?\(", norm.split("(")[0] + "("):
+            return True                               # an inherited method whose code is not in the project
+        return self._may_fill(c[0], len(c[1]), c[2], 0)
+
+    def _may_fill(self, name: str, n: int, i: int, depth: int) -> bool:
+        key = (name, n, i)
+        if key in self._fills:
+            return self._fills[key]
+        self._fills[key] = False
+        found = self.methods(name, n)
+        out = depth > 5
+        if not found:
+            decl = [split_top_level(x) for x in self._declared.get((name, n), [])]
+            out = any("@MappingTarget" in d[i] for d in decl) or not decl and name in _FILLS_ARGUMENT
+        for st, a, b, params in found if not out else ():
+            body, v = st.mask[a:b], re.escape(params[i])
+            if re.search(rf"(?<![\w$.]){v}\s*\.\s*(?:set\w*\s*\(|[\w$]+\s*=(?!=))|::\s*set", body):
+                out = True
+                break
+            for m in re.finditer(rf"[(,]\s*{v}\s*(?=[,)])", body):
+                o = _open_paren_around(body, m.start() if body[m.start()] != "(" else m.start() + 1, annotation=False)
+                nm = re.search(r"([\w$]+)\s*$", body[max(0, o - 100):o]) if o is not None else None
+                if not nm or nm.group(1) in _STMT_KEYWORDS:
+                    continue
+                args = split_top_level(body[o + 1:_match_close(body, o)])
+                if params[i] in args and self._may_fill(nm.group(1), len(args), args.index(params[i]), depth + 1):
+                    out = True
+                    break
+        self._fills[key] = out
+        return out
 
 
 def _saveall_elements(mask: str, stmts, k: int, lst: str, st: _Statements | None = None) -> set[str]:
@@ -4216,12 +4331,13 @@ def _persist_scan(mask: str, st: _Statements, stmts: list[tuple[int, int]], ment
     return last_mut, stop, later_mut, group, 0, vs, 0
 
 
-def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_only: bool = False):
+def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_only: bool = False,
+                           effects: "_MethodEffects | None" = None):
     """[(kind, start, end, var, op, detail, move_after)] for one Java file: 'fix' units that can move behind position
     move_after, and 'report' units whose filling continues past something that needs the persisted entity.
     first_fix_only: per block only up to its first fix (what the fixer moves next), no reports after it."""
     mask = java_code_mask(text)
-    st = _Statements(mask, file_mask)
+    st = _Statements(mask, file_mask, effects)
     closes = _bracket_closes(mask, "{}")
     found = []
     for bm in re.finditer(r"\{", mask):
@@ -4244,7 +4360,8 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
                 passed = re.match(r"([\w$]+) passed on", stop[1])
                 if call and passed and vs.get(passed.group(1), -1) >= vi and not re.match(
                         r"(?:log|debug|info|warn|error|trace|println|print|printf|format|assert\w*|requireNonNull|add|put|"
-                        r"contains|remove|equals|hash\w*|validate\w*|check\w*)$", call.group(1)):
+                        r"contains|remove|equals|hash\w*|validate\w*|check\w*)$", call.group(1)) \
+                        and (effects is None or effects.may_fill(st.facts(*stmts[stop[0]])[1], list(vs))):
                     found.append(("report", s, e, v, op, f"{v} is passed to {call.group(1)}() right after {op}() - if that "
                                   f"fills {v}, Hibernate writes it unfilled", None, None))
                 continue
@@ -4259,7 +4376,8 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
                 found.append(("fix", s, e, v, op, kind, stmts[last_mut][1], group))
                 if first_fix_only:
                     break
-            if later_mut and stop:
+            # flush() writes the row there with OpenJPA as well, what follows is an UPDATE for both
+            if later_mut and stop and not re.fullmatch(r"(?:[\w$]+ ?(?:\( ?\) ?)?\. ?)*flush ?\( ?\) ?;", stop[1].strip()):
                 found.append(("report", s, e, v, op, f"{v} is filled further after: {stop[1]}", None, None))
     return found
 
@@ -4299,19 +4417,66 @@ def _move_statement(text: str, s: int, e: int, after: int) -> str:
     return _move_statements(text, [(s, e)], after)
 
 
+_PULLED_VALUE = re.compile(r"(?:[\w$.]+|\"[^\"]*\"|'[^']*'|(?:[\w$]+ ?\. ?)+(?:get|is)\w* ?\( ?\)|new [\w$.]+(?: ?<[^()]*>)? ?\( ?\)"
+                           r"|[\w$]+ ?\. ?(?:now|valueOf|of) ?\([^()]*\))")
+
+
+def _pull_up_setters(t: str) -> tuple[str, list[tuple[str, int]]]:
+    """persist(x); id = x.getId(); x.setName(n): the save has to stay in front of the id that is read, so the setters go in
+    front of the save. Only past statements that use nothing of x but its id, for values those statements do not change."""
+    done = []
+    for _ in range(200):
+        mask = java_code_mask(t)
+        st, closes, move = _Statements(mask), _bracket_closes(mask, "{}"), None
+        for bm in re.finditer(r"\{", mask):
+            stmts = st.block(bm.start() + 1, closes.get(bm.start(), len(mask) - 1))
+            for k, (s, e) in enumerate(stmts):
+                unit = st.unit(s, e)
+                if not unit or unit[3] != "plain" or unit[1]:
+                    continue
+                v, between = unit[0], ""
+                for a, b in stmts[k + 1:]:
+                    code, norm, words, barrier, query = st.facts(a, b)
+                    m = _rx(rf"^{re.escape(v)} ?\. ?set\w* ?\((.*)\) ?;$").match(norm)
+                    if m and between and _PULLED_VALUE.fullmatch(m.group(1).strip()) and not _uses(m.group(1), v) and not any(
+                            _rx(rf"(?<![\w$.]){re.escape(w)}\s*(?:=(?!=)|\+\+|--|\.\s*(?:set|add|put|remove|clear)\w*\s*\()").search(between)
+                            for w in _WORD_RX.findall(m.group(1))):
+                        move = (a, b, s, v)
+                        break
+                    if barrier or query or _uses(_rx(rf"\b{re.escape(v)}\s*\.\s*getId\s*\(\s*\)").sub("", code), v):
+                        break
+                    between += code
+                if move:
+                    break
+            if move:
+                break
+        if not move:
+            break
+        a, b, s, v = move
+        ls, nl = t.rfind("\n", 0, a) + 1, t.find("\n", b)
+        nl = len(t) if nl < 0 else nl
+        stmt = t[a:b].strip()
+        t = t[:ls] + t[nl + 1:] if not t[ls:a].strip() and not t[b:nl].strip() else t[:a] + t[b:]
+        ind = re.search(r"[ \t]*$", t[:s]).group(0) if not t[t.rfind("\n", 0, s) + 1:s].strip() else None
+        t = t[:s] + stmt + ("\n" + ind if ind is not None else " ") + t[s:]
+        done.append((v, t.count("\n", 0, s) + 1))
+    return t, done
+
+
 def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[str]]:
     """Move persist()/save*() behind the code that fills the entity, where nothing in between needs it persisted; report
     the others. Also reports factory methods that persist and return an entity their callers fill afterwards.
     apply=False: change nothing, report every early persist (also the movable ones)."""
     changes, todo = [], []
     factories: dict[str, str] = {}
+    effects = _MethodEffects(root)
     for p in java_sources(root):
         t = read(p) or ""
         if not re.search(r"\.\s*(?:" + "|".join(_PERSIST_OPS) + r")\s*\(", t):
             continue
         moved = 0
         for _ in range(50 if apply else 0):                    # positions change with each round
-            fixes = [f for f in analyze_early_persists(t, first_fix_only=True) if f[0] == "fix"]
+            fixes = [f for f in analyze_early_persists(t, first_fix_only=True, effects=effects) if f[0] == "fix"]
             if not fixes:
                 break
             # The first move of each block, in the order one move per round would make them: a block's next move depends
@@ -4348,10 +4513,15 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
             if not done:
                 break
             t, moved = t2, moved + done
+        if apply and any(f[0] == "report" for f in analyze_early_persists(t, effects=effects)):
+            t2, pulled = _pull_up_setters(t)
+            if pulled:
+                t, moved = t2, moved + len(pulled)
+                changes += [f"{rel(p, root)}:{ln}: {v} is filled before it is persisted (the id is read right after)" for v, ln in pulled]
         if moved:
             write_file(p, t)
         mask = java_code_mask(t)
-        for kind_, s, e, v, op, detail, _, _ in analyze_early_persists(t, mask):
+        for kind_, s, e, v, op, detail, _, _ in analyze_early_persists(t, mask, effects=effects):
             if kind_ == "fix":                         # apply: one that could not be moved
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {v} is filled afterwards")
             elif kind_ == "report":
@@ -14555,6 +14725,378 @@ def fix_shared_collections(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+_MERGE_VALUES = '''package {pkg};
+
+import {ns}.persistence.CascadeType;
+import {ns}.persistence.EntityManager;
+import {ns}.persistence.ManyToMany;
+import {ns}.persistence.ManyToOne;
+import {ns}.persistence.OneToMany;
+import {ns}.persistence.OneToOne;
+import {ns}.persistence.PersistenceUnitUtil;
+import {ns}.persistence.metamodel.Attribute;
+import {ns}.persistence.metamodel.EntityType;
+import java.lang.reflect.AnnotatedElement;
+import java.lang.reflect.Field;
+import java.lang.reflect.Member;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
+/**
+ * {marker}. spring-migrate keeps this file up to date (also without this line).
+ *
+ * <p>For merge()/save() of a new object that stands for an existing row (a request body, a mapped DTO, new X() with a known
+ * id): attributes that are null were not set, so the row keeps their values - as OpenJPA's merge() did. Hibernate's merge()
+ * writes NULL for them and empties the collections. Do not use it for objects that were loaded and changed: there a null
+ * is meant.
+ */
+public final class MergeValues {{
+
+    private MergeValues() {{
+    }}
+
+    /** Fills the null attributes of entity (and of the new objects merge() cascades to) from their rows; returns entity. */
+    public static <T> T keepUnset(EntityManager em, T entity) {{
+        if (em != null && entity != null) {{
+            fill(em, entity, Collections.newSetFromMap(new IdentityHashMap<>()));
+        }}
+        return entity;
+    }}
+
+    /** For saveAll(): keepUnset for every element. */
+    public static <T, C extends Iterable<T>> C keepUnsetAll(EntityManager em, C entities) {{
+        if (entities != null) {{
+            entities.forEach(entity -> keepUnset(em, entity));
+        }}
+        return entities;
+    }}
+
+    private static void fill(EntityManager em, Object entity, Set<Object> done) {{
+        PersistenceUnitUtil util = em.getEntityManagerFactory().getPersistenceUnitUtil();
+        EntityType<?> type = typeOf(em, entity);
+        if (type == null || em.contains(entity) || !done.add(entity)) {{
+            return;
+        }}
+        Object id = util.getIdentifier(entity);
+        Object row = id == null ? null : em.find(type.getJavaType(), id);
+        for (Attribute<?, ?> attribute : type.getAttributes()) {{
+            Member member = attribute.getJavaMember();
+            if (!(member instanceof Field) || Modifier.isFinal(member.getModifiers())) {{
+                continue;
+            }}
+            Field field = (Field) member;
+            field.setAccessible(true);
+            Object value = get(field, entity);
+            if (value == null) {{
+                if (row != null) {{
+                    set(field, entity, get(field, row));
+                }}
+            }} else if (attribute.isAssociation() && cascadesMerge(field) && util.isLoaded(value)) {{
+                Collection<?> targets = value instanceof Collection ? new ArrayList<>((Collection<?>) value) : Collections.singleton(value);
+                for (Object target : targets) {{
+                    if (target != null) {{
+                        fill(em, target, done);
+                    }}
+                }}
+            }}
+        }}
+    }}
+
+    private static EntityType<?> typeOf(EntityManager em, Object entity) {{
+        for (EntityType<?> type : em.getMetamodel().getEntities()) {{
+            if (type.getJavaType() == entity.getClass()) {{
+                return type;
+            }}
+        }}
+        return null;
+    }}
+
+    private static boolean cascadesMerge(AnnotatedElement field) {{
+        CascadeType[] cascade = {{}};
+        if (field.isAnnotationPresent(OneToMany.class)) {{
+            cascade = field.getAnnotation(OneToMany.class).cascade();
+        }} else if (field.isAnnotationPresent(ManyToOne.class)) {{
+            cascade = field.getAnnotation(ManyToOne.class).cascade();
+        }} else if (field.isAnnotationPresent(OneToOne.class)) {{
+            cascade = field.getAnnotation(OneToOne.class).cascade();
+        }} else if (field.isAnnotationPresent(ManyToMany.class)) {{
+            cascade = field.getAnnotation(ManyToMany.class).cascade();
+        }}
+        return Arrays.asList(cascade).contains(CascadeType.ALL) || Arrays.asList(cascade).contains(CascadeType.MERGE);
+    }}
+
+    private static Object get(Field field, Object target) {{
+        try {{
+            return field.get(target);
+        }} catch (IllegalAccessException e) {{
+            throw new IllegalStateException(e);
+        }}
+    }}
+
+    private static void set(Field field, Object target, Object value) {{
+        try {{
+            field.set(target, value);
+        }} catch (IllegalAccessException e) {{
+            throw new IllegalStateException(e);
+        }}
+    }}
+}}
+'''
+
+
+def _semantics_location(root: Path) -> tuple[Path, str] | None:
+    """(directory, package) of the generated classes."""
+    existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
+    if existing:
+        pm = re.search(r"^\s*package\s+([\w.]+)\s*;", read(existing[0]) or "", re.M)
+        return (existing[0].parent, pm.group(1)) if pm else None
+    found = _persistence_module(root)
+    return (found[0] / "src/main/java" / Path(*found[1].split(".")), found[1]) if found else None
+
+
+def _several_persistence_units(root: Path) -> bool:
+    n = 0
+    for p in walk(root):
+        if "/src/test/" in p.as_posix() or p.suffix not in (".java", ".xml"):
+            continue
+        t = read(p) or ""
+        n += len(re.findall(r"<persistence-unit\b", t)) if p.name == "persistence.xml" else 0
+        n += len(re.findall(r"@Bean\b[^;{}]*\bLocalContainerEntityManagerFactoryBean\s+\w+\s*\(", t)) if p.suffix == ".java" else 0
+    return n > 1
+
+
+_NEW_FROM_CALL = r"(?:\w+\s*\.\s*)*(?:map|readValue|convertValue|treeToValue|fromJson)\s*\("
+
+
+class _NewObjects:
+    """Which expressions are entities the code built itself (new, a builder, a mapper, a request body) with an id that may
+    exist already - their null attributes mean 'not set'. A parameter counts when every caller passes such an object."""
+
+    def __init__(self, root: Path):
+        self.model = EntityModel(root)
+        self.entities = set(self.model.entity.values())
+        self.files = {}
+        self.methods: list[dict] = []
+        self.factories: dict[tuple[str, int], bool] = {}
+        calls: dict[tuple[str, int], list] = {}
+        if not self.entities:
+            return
+        ent = "|".join(map(re.escape, sorted(self.entities, key=len, reverse=True)))
+        self.type_rx = re.compile(rf"(?:[\w.]+\.)?(?:(?:List|Set|Collection|Iterable)\s*<\s*(?:[\w.]+\.)?({ent})\s*>|({ent}))")
+        for p in java_sources(root, main_only=True):
+            t = read(p) or ""
+            if not re.search(rf"\b(?:{ent})\b|\.\s*(?:save|merge)\w*\s*\(", t):
+                continue
+            mask = java_code_mask(t)
+            self.files[p] = (t, mask)
+            closes = _bracket_closes(mask, "{}")
+            mapper = re.search(r"@(?:[\w.]+\.)?Mapper\b", mask) and "org.mapstruct" in t
+            for h in _method_heads(mask):
+                if h.group("name") in ("if", "for", "while", "switch", "catch", "synchronized", "try", "return", "new"):
+                    continue
+                b0 = h.end() - 1
+                if b0 in closes:
+                    raw = [re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?|\bfinal\b", " ", x) for x in split_top_level(h.group("params"))]
+                    params = [(" ".join(x.split()[:-1]), x.split()[-1], ann) for x, ann in zip(raw, split_top_level(h.group("params"))) if len(x.split()) > 1]
+                    self.methods.append({"path": p, "name": h.group("name"), "params": params, "open": b0, "close": closes[b0],
+                                         "body": mask[b0:closes[b0]],
+                                         "ret": (h.m.group(0)[:h.m.start("name") - h.m.start()].split() or [None])[-1]})
+            if mapper:                                  # MapStruct: E toEntity(Dto dto); builds a new E
+                for am in re.finditer(rf"(?:[\w.]+\.)?({ent})\s+(\w+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*;", mask):
+                    ps = split_top_level(am.group(3))
+                    if ps and not any(self.type_rx.search(x) or "@MappingTarget" in x for x in ps):
+                        self.factories[(am.group(2), len(ps))] = True
+        for _ in range(2):                              # a factory that returns the result of another one
+            for m in self.methods:
+                if m["ret"] and self.type_rx.fullmatch(m["ret"]) and not any(self.type_rx.search(x[0]) for x in m["params"]):
+                    rets = re.findall(r"\breturn\s+([^;]+);", m["body"])
+                    if rets and all(r.strip() == "null" or self._built(r.strip(), m) for r in rets) and any(r.strip() != "null" for r in rets):
+                        self.factories.setdefault((m["name"], len(m["params"])), True)
+                    elif (m["name"], len(m["params"])) in self.factories:
+                        self.factories[(m["name"], len(m["params"]))] = False
+        # parameters: request bodies, then whatever only receives new objects
+        self.fresh: dict[tuple, bool] = {}
+        wanted = {}
+        for m in self.methods:
+            for i, (typ, name, ann) in enumerate(m["params"]):
+                if not self.type_rx.fullmatch(typ):
+                    continue
+                key = (m["path"], m["open"], i)
+                if re.search(r"@(?:[\w.]+\.)?RequestBody\b", ann):
+                    self.fresh[key] = True
+                else:
+                    wanted.setdefault((m["name"], len(m["params"])), []).append((key, i))
+        names = {n for n, _ in wanted}
+        for m in self.methods:
+            t, mask = self.files[m["path"]]
+            for cm in re.finditer(r"(?<![\w$])(\w+)\s*\(", m["body"]):
+                if cm.group(1) in names and not re.search(r"\bnew\s+$", m["body"][:cm.start()][-8:]):
+                    o = m["open"] + cm.end() - 1
+                    c = _match_close(mask, o)
+                    if c > o:
+                        args = split_top_level(t[o + 1:c])
+                        rv = re.search(r"([\w$]+)\s*\.\s*$", m["body"][max(0, cm.start() - 80):cm.start()])
+                        calls.setdefault((cm.group(1), len(args)), []).append(
+                            (m, args, o, bool(rv and rv.group(1) != "this" and _repo_receiver(mask, rv.group(1)))))
+        self.mixed = set()
+        for _ in range(6):
+            changed = False
+            for sig, keys in wanted.items():
+                got = calls.get(sig, [])
+                for key, i in keys:
+                    if self.fresh.get(key) or not got:
+                        continue
+                    repo_like = re.search(r"repo|dao", key[0].stem, re.I)       # repo.save(x) is no call of a service's save(x)
+                    kinds = [self.is_new(args[i], m, o) for m, args, o, to_repo in got
+                             if not (m["path"] == key[0] and m["open"] == key[1]) and (repo_like or not to_repo)]
+                    if kinds and all(kinds):
+                        self.fresh[key] = changed = True
+                        self.mixed.discard(key)
+                    elif any(kinds):
+                        self.mixed.add(key)
+            if not changed:
+                break
+
+    def _built(self, expr: str, m: dict) -> bool:
+        """The expression creates the object: new E(..) with an id, a mapper or factory call, or a variable holding one."""
+        nm = re.match(r"new\s+(?:[\w.]+\.)?(\w+)\s*\(\s*(\)?)", expr)
+        if nm:
+            return nm.group(1) in self.entities and not nm.group(2)
+        if re.match(_NEW_FROM_CALL, expr) and re.search(rf"\b(?:{'|'.join(map(re.escape, self.entities))})\s*\.\s*class\s*\)$", expr):
+            return True
+        bm = re.match(r"(?:[\w.]+\.)?(\w+)\s*\.\s*builder\s*\(\s*\)", expr)
+        if bm and bm.group(1) in self.entities:
+            idn = self.model.id_of(bm.group(1))
+            return bool(idn and re.search(rf"\.\s*{re.escape(idn)}\s*\(", expr))
+        cm = re.fullmatch(r"(?:(?:this|\w+)\s*\.\s*)?(\w+)\s*\((.*)\)", expr, re.S)
+        if cm and self.factories.get((cm.group(1), len(split_top_level(cm.group(2))))):
+            return True
+        return bool(re.fullmatch(r"\w+", expr)) and self._new_variable(expr, m)
+
+    def _new_variable(self, var: str, m: dict, end: int | None = None) -> bool:
+        body = m["body"][:end - m["open"]] if end else m["body"]
+        assigned = list(re.finditer(rf"(?<![\w$.])(?:((?:[\w.]+\.)?\w+(?:\s*<[^;=()]*>)?)\s+)?{re.escape(var)}\s*=(?!=)\s*([^;]*);", body))
+        decl = next((a for a in assigned if a.group(1) and self.type_rx.fullmatch(a.group(1))), None)
+        if not decl:
+            return False
+        typ = self.type_rx.fullmatch(decl.group(1)).group(2)
+        idn = self.model.id_of(typ) if typ else None
+        for a in assigned:
+            expr = a.group(2).strip()
+            if expr == "null" or a.group(1) is None and re.search(rf"\.\s*(?:save\w*|merge)\s*\(", expr):
+                continue
+            if re.fullmatch(rf"new\s+(?:[\w.]+\.)?{re.escape(typ or '-')}\s*\(\s*\)", expr):
+                if idn and re.search(rf"(?<![\w$.]){re.escape(var)}\s*\.\s*set{idn[0].upper()}{re.escape(idn[1:])}\s*\(\s*(?!null\b)", body) \
+                        or re.search(rf"copyProperties\s*\(\s*\w+\s*,\s*{re.escape(var)}\b", body):
+                    continue
+                return False
+            if not self._built(expr, m) or expr == var:
+                return False
+        return True
+
+    def is_new(self, expr: str, m: dict, end: int) -> bool:
+        expr = expr.strip()
+        if re.fullmatch(r"\w+", expr):
+            for i, (typ, name, _) in enumerate(m["params"]):
+                if name == expr:
+                    return bool(self.fresh.get((m["path"], m["open"], i))) and not re.search(
+                        rf"(?<![\w$.]){re.escape(expr)}\s*=(?!=)(?!\s*[\w$.]+\s*\.\s*(?:save\w*|merge)\s*\()", m["body"])
+            return self._new_variable(expr, m, end)
+        return self._built(expr, m)
+
+    def is_mixed(self, expr: str, m: dict) -> bool:
+        return any(name == expr.strip() and (m["path"], m["open"], i) in self.mixed for i, (_, name, _) in enumerate(m["params"]))
+
+
+def fix_merge_unset_values(root: Path) -> tuple[list[str], list[str]]:
+    """merge()/save() of an object the code built itself for an existing row (request body, mapped DTO, new X() + setId()):
+    OpenJPA leaves the columns of its null attributes alone, Hibernate writes NULL and deletes the rows of null collections.
+    MergeValues.keepUnset(em, x) fills them from the row first (verified on 5.6/6.6/7.4 against OpenJPA)."""
+    changes, todo = [], []
+    if not any(re.search(r"\.\s*(?:merge|save|saveAndFlush|saveAll)\s*\(", read(p) or "") for p in java_sources(root, main_only=True)):
+        return _refresh_merge_values(root)
+    new = _NewObjects(root)
+    if not new.entities:
+        return changes, todo
+    where_ = _semantics_location(root)
+    several = None
+    prop = _property_access_classes(root)
+    per_file: dict[Path, list] = {}
+    for m in new.methods:
+        t, mask = new.files[m["path"]]
+        for cm in re.finditer(r"(?<![\w$])((?:this\s*\.\s*)?\w+(?:\s*\(\s*\))?)\s*\.\s*(merge|save|saveAndFlush|saveAll)\s*\(", m["body"]):
+            o = m["open"] + cm.end() - 1
+            c = _match_close(mask, o)
+            arg = t[o + 1:c]
+            if c <= o or "MergeValues" in arg or len(split_top_level(arg)) != 1 or not arg.strip():
+                continue
+            recv, op = cm.group(1), cm.group(2)
+            if not _repo_receiver(mask, recv):
+                continue
+            line = f"{rel(m['path'], root)}:{t.count(chr(10), 0, o) + 1}"
+            if new.is_new(arg, m, o):
+                per_file.setdefault(m["path"], []).append((o + 1, c, recv, op, arg, line))
+            elif new.is_mixed(arg, m):
+                todo.append(f"{line}: {op}({arg.strip()}) gets new objects from some callers and loaded ones from others - for the new ones "
+                            f"OpenJPA kept the columns of null attributes, Hibernate writes NULL: call MergeValues.keepUnset(em, x) there, "
+                            f"or load the row and set the values")
+    for p, sites in per_file.items():
+        t, mask = new.files[p]
+        several = _several_persistence_units(root) if several is None else several
+        em = re.search(r"(?<![\w.])(?:[\w.]+\.)?EntityManager\s+(\w+)\s*;", mask)
+        em_name = em.group(1) if em else None
+        needs_field = [s for s in sites if not (s[3] == "merge" and re.search(r"em$|entityManager", s[2], re.I)) and not em_name]
+        if not where_ or needs_field and (several or not re.search(r"\bclass\s+" + re.escape(p.stem) + r"\b", mask)):
+            for s in needs_field or sites:
+                todo.append(f"{s[5]}: {s[3]}({s[4].strip()}) of an object the code built itself: OpenJPA kept the columns of its null "
+                            f"attributes, Hibernate writes NULL - load the row and set the values")
+            sites = [s for s in sites if s not in needs_field] if where_ else []
+            needs_field = []
+        if not sites:
+            continue
+        edits, pkg = [], where_[1]
+        ns = persistence_pkg(t) if re.search(r"(?:javax|jakarta)\.persistence", t) else _project_persistence_pkg(root)
+        for a, b, recv, op, arg, line in sites:
+            e = recv if op == "merge" and re.search(r"em$|entityManager", recv, re.I) else em_name or "entityManager"
+            fn = "keepUnsetAll" if op == "saveAll" else "keepUnset"
+            edits.append((a, b, f"MergeValues.{fn}({e}, {arg.strip()})"))
+            changes.append(f"{line}: {op}({arg.strip()}): null attributes keep the row's values (MergeValues.{fn}) - the object is new, "
+                           f"not loaded: OpenJPA skipped its nulls, Hibernate would write them")
+        if needs_field:
+            parts = _class_parts(t, mask, p.stem)
+            ind, _ = _indent_of(t, parts["start"], parts["end"])
+            at = parts["fields"][-1]["end"] + 1 if parts["fields"] else parts["start"]
+            edits.append((at, at, f"\n\n{ind}@PersistenceContext\n{ind}private EntityManager entityManager;" + ("" if parts["fields"] else "\n")))
+        new_t = _apply_edits(t, edits)
+        if needs_field:
+            new_t = add_import(add_import(new_t, f"{ns}.EntityManager"), f"{ns}.PersistenceContext")
+        if not re.search(rf"(?m)^\s*package\s+{re.escape(pkg)}\s*;", new_t):
+            new_t = add_import(new_t, f"{pkg}.MergeValues")
+        write_file(p, new_t)
+    c_, t_ = _refresh_merge_values(root)
+    for name in sorted({x for x in new.entities & prop}) if per_file else ():
+        todo.append(f"{name} maps its getters: MergeValues.keepUnset() only knows attributes mapped on fields - for merge() of a new {name} "
+                    f"load the row and set the values")
+    return changes + c_, todo + t_
+
+
+def _refresh_merge_values(root: Path) -> tuple[list[str], list[str]]:
+    """Generate MergeValues where the code uses it (javax/jakarta as the entities)."""
+    where = _semantics_location(root)
+    if not where or not any("MergeValues." in (read(p) or "") for p in java_sources(root) if p.name != "MergeValues.java"):
+        return [], []
+    ns = _project_persistence_pkg(root).split(".")[0]
+    text = organize_imports(_MERGE_VALUES.format(pkg=where[1], ns=ns, marker=SEMANTICS_MARKER))
+    other = organize_imports(_MERGE_VALUES.format(pkg=where[1], ns="jakarta" if ns == "javax" else "javax", marker=SEMANTICS_MARKER))
+    return write_generated(where[0] / "MergeValues.java", text, root, "merge() of new objects keeps the row's values for null attributes",
+                           [("keepUnset", r"keepUnset")], (other,))
+
+
 def fix_ddl_foreign_keys(root: Path) -> tuple[list[str], list[str]]:
     """Schema creation (hbm2ddl.auto / ddl-auto, also in tests): OpenJPA creates no foreign keys unless told to, Hibernate
     one for every relation - inserts and deletes in an order that worked before then fail."""
@@ -14798,7 +15340,7 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
 
 # the fixers above in the order they run (at the OpenJPA stage and again after every later stage)
 _OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_orphan_setters, fix_shared_collections,
-                        fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters)
+                        fix_merge_unset_values,                         fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

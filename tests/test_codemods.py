@@ -1720,6 +1720,62 @@ class S {
         self.assertIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
         pr.close()
 
+    def test_called_methods_are_looked_into(self):
+        src = """package a;
+class S {
+    void a(Un parent) {
+        Un u = new Un();
+        em.persist(u);
+        fill(u);
+    }
+    void b(Un parent) {
+        Un u = new Un();
+        em.persist(u);
+        show(u);
+        client.send(u);
+    }
+    void c(String name) {
+        Un u = new Un();
+        em.persist(u);
+        Long id = u.getId();
+        u.setName(name);
+        u.setNr(id);
+    }
+    void d() {
+        Un u = new Un();
+        em.persist(u);
+        em.flush();
+        u.setName("x");
+    }
+    void e() {
+        Un u = new Un();
+        em.persist(u);
+        fillAndFind(u);
+    }
+    private void fill(Un x) {
+        x.setName("n");
+    }
+    private void show(Un x) {
+        log.info(x.getName());
+    }
+    private void fillAndFind(Un x) {
+        em.createQuery("select x from X x").getResultList();
+        x.setName("n");
+    }
+}
+"""
+        pr = Project({"src/main/java/a/S.java": src})
+        changes, todo = sm.fix_early_persists(pr.root)
+        s = pr["src/main/java/a/S.java"]
+        self.assertIn("        fill(u);\n        em.persist(u);\n    }", s)
+        self.assertIn("        em.persist(u);\n        show(u);\n", s)
+        self.assertIn("        u.setName(name);\n        em.persist(u);\n        Long id = u.getId();\n        u.setNr(id);", s)
+        self.assertIn("        em.persist(u);\n        em.flush();\n        u.setName(\"x\");", s)
+        self.assertEqual(2, len(todo), todo)
+        self.assertTrue(any("getId() is read" in x for x in todo) and any("fillAndFind" in x for x in todo), todo)
+        self.assertEqual([], sm.fix_early_persists(pr.root)[0])
+        pr.close()
+
 
 class RedundantMergeTest(unittest.TestCase):
     MODEL = {
@@ -3511,6 +3567,73 @@ public class A {
         self.assertIn("\"bs\");\n        q.setTags(p.getTags() == null ? null : new LinkedHashSet<>(p.getTags()));\n        return q;", s)
         self.assertIn("import java.util.LinkedHashSet;", s)
         self.assertEqual([], todo)
+        pr.close()
+
+    def test_merge_of_new_objects_keeps_unset_values(self):
+        ent = self.HEAD + ("@Entity\npublic class A {\n    @Id\n    private Long id;\n    private String name;\n    public void setId(Long id) { this.id = id; }\n"
+                           "    public void setName(String name) { this.name = name; }\n}\n")
+        files = {"A": ent, "ARepository": "package a;\ninterface ARepository extends org.springframework.data.jpa.repository.JpaRepository<A, Long> {}\n",
+                 "AController": "package a;\n\nclass AController {\n    AService service;\n    A put(@org.springframework.web.bind.annotation.RequestBody A a) {\n"
+                                "        return service.save(a);\n    }\n}\n",
+                 "AService": """\
+package a;
+
+import javax.transaction.Transactional;
+
+class AService {
+    private final ARepository repository;
+
+    AService(ARepository repository) {
+        this.repository = repository;
+    }
+
+    A save(A a) {
+        return repository.save(a);
+    }
+
+    void loaded(Long id) {
+        A a = repository.findById(id).get();
+        a.setName(null);
+        repository.save(a);
+        both(a);
+    }
+
+    void dto(Dto dto) {
+        repository.save(toEntity(dto));
+        both(toEntity(dto));
+    }
+
+    void both(A a) {
+        repository.save(a);
+    }
+
+    A toEntity(Dto dto) {
+        A a = new A();
+        a.setId(dto.getId());
+        return a;
+    }
+
+    void created() {
+        A a = new A();
+        repository.save(a);
+    }
+}
+""", "Dao": "package a;\nimport javax.persistence.EntityManager;\nclass Dao {\n    EntityManager em;\n    void x() {\n        A a = new A();\n        a.setId(1L);\n"
+            "        em.merge(a);\n    }\n}\n"}
+        pr = Project({"pom.xml": pom(), **{f"src/main/java/a/{k}.java": v for k, v in files.items()}})
+        changes, todo = sm.fix_merge_unset_values(pr.root)
+        s, d = pr["src/main/java/a/AService.java"], pr["src/main/java/a/Dao.java"]
+        self.assertIn("return repository.save(MergeValues.keepUnset(entityManager, a));", s)
+        self.assertIn("        a.setName(null);\n        repository.save(a);\n", s)
+        self.assertIn("repository.save(MergeValues.keepUnset(entityManager, toEntity(dto)));", s)
+        self.assertIn("    void both(A a) {\n        repository.save(a);\n", s)
+        self.assertIn("        A a = new A();\n        repository.save(a);\n", s)
+        self.assertIn("    private final ARepository repository;\n\n    @PersistenceContext\n    private EntityManager entityManager;\n", s)
+        self.assertIn("import a.hibernate.MergeValues;\n", s) if "import a.hibernate" in s else self.assertIn(".MergeValues;", s)
+        self.assertIn("em.merge(MergeValues.keepUnset(em, a));", d)
+        self.assertEqual(1, len(todo), todo)
+        self.assertIn("gets new objects from some callers", todo[0])
+        self.assertEqual([], sm.fix_merge_unset_values(pr.root)[0])
         pr.close()
 
     def test_boot_style_settings_are_recognised(self):
