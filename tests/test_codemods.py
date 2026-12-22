@@ -1617,6 +1617,259 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         pr.close()
 
 
+class OpenJpaSpringSetupTest(unittest.TestCase):
+    """How projects plug OpenJPA into Spring: each way has to end with HibernateJpaVendorAdapter - its dialect translates
+    Hibernate's exceptions (a duplicate key stays a DataIntegrityViolationException)."""
+
+    def project(self, files):
+        pr = Project(files)
+        self.addCleanup(pr.close)
+        return pr
+
+    def test_a_bare_provider_becomes_the_vendor_adapter(self):
+        pr = self.project({"src/main/java/a/Cfg.java": """
+            package a;
+            import org.apache.openjpa.persistence.PersistenceProviderImpl;
+            import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
+            class Cfg {
+                LocalContainerEntityManagerFactoryBean emf() {
+                    LocalContainerEntityManagerFactoryBean emf = new LocalContainerEntityManagerFactoryBean();
+                    emf.setPersistenceProvider(new PersistenceProviderImpl());
+                    return emf;
+                }
+            }
+            """, "src/main/java/a/Cfg2.java": """
+            package a;
+            class Cfg2 {
+                void emf(org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean emf) {
+                    emf.setPersistenceProviderClass(org.apache.openjpa.persistence.PersistenceProviderImpl.class);
+                }
+            }
+            """, "src/main/resources/ctx.xml": """<beans>
+    <bean id="emf" class="org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean">
+        <property name="persistenceProviderClass" value="org.apache.openjpa.persistence.PersistenceProviderImpl"/>
+    </bean>
+</beans>
+""", "src/main/resources/ctx2.xml": """<beans>
+    <property name="persistenceProvider"><bean class="org.apache.openjpa.persistence.PersistenceProviderImpl"/></property>
+</beans>
+"""})
+        sm.openjpa_spring_adapters(pr.root)
+        s = pr["src/main/java/a/Cfg.java"]
+        self.assertIn("emf.setJpaVendorAdapter(new HibernateJpaVendorAdapter());", s)
+        self.assertIn("import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;", s)
+        self.assertNotIn("PersistenceProviderImpl", s)
+        self.assertIn("emf.setJpaVendorAdapter(new HibernateJpaVendorAdapter());", pr["src/main/java/a/Cfg2.java"])
+        adapter = '<bean class="org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter"/>'
+        self.assertIn(f'<property name="jpaVendorAdapter">\n            {adapter}\n        </property>', pr["src/main/resources/ctx.xml"])
+        self.assertIn(f'<property name="jpaVendorAdapter">{adapter}</property>', pr["src/main/resources/ctx2.xml"])
+        self.assertEqual([], sm.openjpa_spring_adapters(pr.root))
+
+    def test_own_copies_of_the_removed_spring_classes(self):
+        pr = self.project({
+            "src/main/java/a/jpa/OpenJpaVendorAdapter.java": """
+                package a.jpa;
+                import org.apache.openjpa.persistence.PersistenceProviderImpl;
+                import org.springframework.orm.jpa.vendor.AbstractJpaVendorAdapter;
+                public class OpenJpaVendorAdapter extends AbstractJpaVendorAdapter {
+                    public OpenJpaDialect getJpaDialect() { return new OpenJpaDialect(); }
+                }
+                """,
+            "src/main/java/a/jpa/OpenJpaDialect.java": """
+                package a.jpa;
+                import org.apache.openjpa.persistence.OpenJPAPersistence;
+                public class OpenJpaDialect extends org.springframework.orm.jpa.DefaultJpaDialect {
+                }
+                """,
+            "src/main/java/a/jpa/Same.java": "package a.jpa;\nclass Same {\n    Object a = new OpenJpaVendorAdapter();\n}\n",
+            "src/main/java/a/Cfg.java": "package a;\nimport a.jpa.OpenJpaVendorAdapter;\nimport a.jpa.OpenJpaDialect;\nclass Cfg {\n"
+                                        "    Object a = new OpenJpaVendorAdapter();\n    Object d = new OpenJpaDialect();\n}\n"})
+        sm.openjpa_spring_adapters(pr.root)
+        self.assertFalse(pr.exists("src/main/java/a/jpa/OpenJpaVendorAdapter.java"))
+        self.assertFalse(pr.exists("src/main/java/a/jpa/OpenJpaDialect.java"))
+        for f in ("src/main/java/a/jpa/Same.java", "src/main/java/a/Cfg.java"):
+            self.assertIn("import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;", pr[f])
+            self.assertIn("new HibernateJpaVendorAdapter()", pr[f])
+            self.assertNotIn("OpenJpa", pr[f])
+        self.assertIn("new HibernateJpaDialect()", pr["src/main/java/a/Cfg.java"])
+        self.assertEqual([], sm.openjpa_spring_adapters(pr.root))
+
+    def test_a_dictionary_is_no_dialect(self):
+        pr = self.project({
+            "src/main/java/a/WithUrDictionary.java": "package a;\npublic class WithUrDictionary extends org.apache.openjpa.jdbc.sql.DB2Dictionary {\n}\n",
+            "src/main/java/a/Cfg.java": 'package a;\nclass Cfg {\n    void a(X adapter) {\n        adapter.setDatabasePlatform("db2");\n'
+                                        '        adapter.setShowSql(true);\n        adapter.setDatabasePlatform(WithUrDictionary.class.getName());\n'
+                                        '        adapter.setDatabasePlatform("org.hibernate.dialect.DB2Dialect");\n    }\n}\n',
+            "src/main/resources/ctx.xml": '<bean>\n    <property name="databasePlatform" value="org.apache.openjpa.jdbc.sql.DB2Dictionary"/>\n'
+                                          '    <property name="showSql" value="true"/>\n</bean>\n',
+            "src/main/resources/application.properties": "spring.jpa.database-platform=org.apache.openjpa.jdbc.sql.DB2Dictionary\na=b\n",
+            "src/main/resources/db.properties": "db.platform=org.apache.openjpa.jdbc.sql.OracleDictionary\n",
+            "src/main/resources/application-x.yml": "spring:\n  jpa:\n    database-platform: org.hibernate.dialect.H2Dialect\n"})
+        changes, todo = sm.openjpa_database_platform(pr.root)
+        self.assertEqual('package a;\nclass Cfg {\n    void a(X adapter) {\n        adapter.setShowSql(true);\n'
+                         '        adapter.setDatabasePlatform("org.hibernate.dialect.DB2Dialect");\n    }\n}\n', pr["src/main/java/a/Cfg.java"])
+        self.assertEqual('<bean>\n    <property name="showSql" value="true"/>\n</bean>\n', pr["src/main/resources/ctx.xml"])
+        self.assertEqual("a=b\n", pr["src/main/resources/application.properties"])
+        self.assertIn("db.platform=org.hibernate.dialect.Oracle12cDialect", pr["src/main/resources/db.properties"])
+        self.assertIn("H2Dialect", pr["src/main/resources/application-x.yml"])
+        self.assertEqual(1, len(todo), todo)
+        self.assertIn("custom OpenJPA dictionary", todo[0])
+        self.assertEqual(4, len(changes), changes)
+        self.assertEqual(([], []), sm.openjpa_database_platform(pr.root))
+
+    def test_jpa_base_configuration(self):
+        pr = self.project({"src/main/java/a/Cfg.java": """
+            package a;
+            import java.util.Map;
+            import org.springframework.boot.autoconfigure.orm.jpa.JpaBaseConfiguration;
+            @Configuration
+            public class Cfg extends JpaBaseConfiguration {
+                @Override
+                protected Map<String, Object> getVendorProperties() {
+                    return Map.of("a", "b");
+                }
+                @Override
+                protected String[] getPackagesToScan() {
+                    return new String[] {"a.x", "a.y"};
+                }
+            }
+            """})
+        changes, todo = sm.fix_jpa_base_configuration(pr.root)
+        s = pr["src/main/java/a/Cfg.java"]
+        self.assertIn("getVendorProperties(DataSource dataSource) {", s)
+        self.assertIn("import javax.sql.DataSource;", s)
+        self.assertIn('@EntityScan({"a.x", "a.y"})\npublic class Cfg', s)
+        self.assertNotIn("getPackagesToScan", s)
+        self.assertEqual((1, 0), (len(changes), len(todo)))
+        self.assertEqual(([], []), sm.fix_jpa_base_configuration(pr.root))
+
+
+class SaveIsMergeTest(unittest.TestCase):
+    """repo.save(x) persists only new objects. For the others Spring Data calls merge(): the stored object is the one save()
+    returns, later changes of x are stored by neither provider - the call must not move behind them."""
+    ENTITY = ("package a;\nimport javax.persistence.*;\n@Entity\npublic class %s {\n    @Id %sprivate Long id;\n    %sprivate String name;\n"
+              "    private Integer nr;\n    public Long getId() { return id; }\n    public void setId(Long i) { id = i; }\n"
+              "    public void setName(String n) { name = n; }\n    public void setNr(Integer n) { nr = n; }\n}\n")
+
+    def fix(self, body, head="@org.springframework.stereotype.Service\n@org.springframework.transaction.annotation.Transactional\n", extra=None):
+        pr = Project({"src/main/java/a/Gen.java": self.ENTITY % ("Gen", "@GeneratedValue ", ""),
+                      "src/main/java/a/Asg.java": self.ENTITY % ("Asg", "", ""),
+                      "src/main/java/a/Ver.java": self.ENTITY % ("Ver", "", "@Version private Long ver;\n    "),
+                      "src/main/java/a/Pri.java": self.ENTITY % ("Pri", "", "@Version private int ver;\n    "),
+                      "src/main/java/a/Req.java": (self.ENTITY % ("Req", "", "")).replace("private String", "@Column(nullable = false) private String"),
+                      "src/main/java/a/Per.java": (self.ENTITY % ("Per", "", "")).replace("class Per", "class Per implements Persistable<Long>"),
+                      "src/main/java/a/Svc.java": "package a;\n" + head + "public class Svc {\n    private XRepository repo;\n" + body + "}\n",
+                      **(extra or {})})
+        self.addCleanup(pr.close)
+        changes, todo = sm.fix_early_persists(pr.root)
+        s = pr["src/main/java/a/Svc.java"]
+        self.assertEqual([], sm.fix_early_persists(pr.root)[0])
+        return s, changes, todo
+
+    def moved(self, before, **kw):
+        s, _, todo = self.fix(f"    void m(Long id) {{\n        {before}\n        repo.save(g);\n        g.setName(\"later\");\n    }}\n", **kw)
+        return s.index("setName") < s.index("repo.save"), todo
+
+    def test_new_objects_only(self):
+        for before, expected in {
+            "Gen g = new Gen();": True,
+            "Gen g = new Gen(); g.setId(null);": True,
+            "Gen g = new Gen(); g.setId(id);": False,                    # the id says: an existing row
+            "Asg g = new Asg(); g.setId(1L);": False,                    # assigned id: always merge()
+            "Ver g = new Ver(); g.setId(1L);": True,                     # no version yet: new
+            "Pri g = new Pri(); g.setId(1L);": False,                    # an int version says nothing
+            "Per g = new Per(); g.setId(1L);": True,                     # Persistable.isNew()
+            "Gen g = repo.findById(id).get(); em.detach(g);": False,
+            "Gen g = null; g = new Gen();": True,
+            "Unknown g = new Unknown();": True,                          # not an entity of the project: as persist()
+        }.items():
+            got, todo = self.moved(before)
+            self.assertEqual(expected, got, before)
+            self.assertEqual([], todo, before)
+
+    def test_outside_a_transaction_save_commits_at_once(self):
+        ctl = "@org.springframework.web.bind.annotation.RestController\n"
+        self.assertFalse(self.moved("Gen g = new Gen();", head=ctl)[0])
+        self.assertTrue(self.moved("Gen g = new Gen();", head=ctl + "@Transactional\n")[0])
+        self.assertTrue(self.moved("Gen g = new Gen();", head=ctl + "@CompanyController\n")[0])      # may start one
+        self.assertTrue(self.moved("Gen g = new Gen();", head="@Service\n")[0])                      # nobody known calls it
+        call = "package a;\n%s\npublic class Ctl {\n    void x(Svc s) { s.m(1L); }\n}\n"
+        self.assertFalse(self.moved("Gen g = new Gen();", head="@Service\n", extra={"src/main/java/a/Ctl.java": call % "@RestController"})[0])
+        self.assertTrue(self.moved("Gen g = new Gen();", head="@Service\n", extra={"src/main/java/a/Ctl.java": call % "@Transactional"})[0])
+        xml = {"src/main/java/a/Ctl.java": call % "@RestController", "src/main/resources/ctx.xml": "<beans><tx:advice id=\"a\"/></beans>"}
+        self.assertTrue(self.moved("Gen g = new Gen();", head="@Service\n", extra=xml)[0])
+        tx = "Gen g = new Gen(); TransactionTemplate t = null; t.execute(null);"
+        self.assertTrue(self.moved(tx, head=ctl)[0])
+
+    def test_parameters_are_judged_by_the_callers(self):
+        m = "    void %s(Gen g) {\n        repo.save(g);\n        g.setName(\"later\");\n    }\n"
+        s, changes, todo = self.fix(m % "onlyNew" + m % "onlyLoaded" + m % "both" + m % "unknown" + """
+    void calls(Long id) {
+        onlyNew(new Gen());
+        Gen x = make();
+        onlyNew(x);
+        Gen y = repo.findById(id).get();
+        onlyLoaded(y);
+        both(x);
+        both(y);
+    }
+    private Gen make() {
+        Gen g = new Gen();
+        g.setNr(1);
+        return g;
+    }
+""")
+        body = {n: s[s.index(f"void {n}("):] for n in ("onlyNew", "onlyLoaded", "both", "unknown")}
+        moved = {n: b.index("setName") < b.index("repo.save") for n, b in body.items()}
+        self.assertEqual({"onlyNew": True, "onlyLoaded": False, "both": False, "unknown": True}, moved)
+        self.assertEqual(1, len(todo), todo)
+        self.assertIn("some callers pass a new object, others an existing row", todo[0])
+        self.assertEqual([False, True], ["can also be an existing row" in c for c in changes])
+
+    def test_the_result_of_save_is_filled(self):
+        s, _, todo = self.fix("""
+    void alias(String n) {
+        Gen g = new Gen();
+        Gen saved = repo.save(g);
+        saved.setName(n);
+        saved.setNr(3);
+        log.info(saved.getId());
+    }
+    void merged(String n) {
+        Asg g = new Asg();
+        g.setId(3L);
+        g = repo.save(g);
+        g.setName(n);
+    }
+    void required(String n) {
+        Req r = new Req();
+        r.setId(3L);
+        Req saved = repo.save(r);
+        saved.setNr(4);
+        saved.setName(n);
+    }
+""")
+        self.assertIn("        g.setName(n);\n        g.setNr(3);\n        Gen saved = repo.save(g);\n        log.info(saved.getId());", s)
+        self.assertIn("        g = repo.save(g);\n        g.setName(n);\n", s)                 # merge(): an UPDATE follows, n may be null
+        self.assertIn("        r.setName(n);\n        Req saved = repo.save(r);\n        saved.setNr(4);\n", s)      # NOT NULL column
+        self.assertEqual([], todo)
+
+    def test_elements_of_save_all(self):
+        s, _, _ = self.fix("""
+    void all() {
+        Gen a = new Gen();
+        repo.saveAll(List.of(a));
+        a.setName("x");
+        Asg b = new Asg();
+        b.setId(4L);
+        repo.saveAll(List.of(b));
+        b.setName("later");
+    }
+""")
+        self.assertIn('a.setName("x");\n        repo.saveAll(List.of(a));', s)
+        self.assertIn('repo.saveAll(List.of(b));\n        b.setName("later");', s)
+
+
 class EarlyPersistTest(unittest.TestCase):
     SRC = """package a.svc;
 
@@ -5960,6 +6213,30 @@ class HangGuardTest(unittest.TestCase):
         sm.git(pr.root, "commit", "-q", "-m", "chore(migration): x")
         self.assertIn("chore(migration): x", g("log", "--format=%s").stdout)
         pr.close()
+
+    def test_a_signal_while_a_build_starts_stops_it_too(self):
+        """It used to be raised between starting the process and guarding it: the build kept running on its own."""
+        import os
+        import signal
+        from unittest import mock
+        if os.name == "nt":
+            self.skipTest("POSIX signals")
+        tmp = Path(tempfile.mkdtemp())
+        started, original = [], sm._popen
+
+        def popen(*a):
+            started.append(original(*a))
+            os.kill(os.getpid(), signal.SIGTERM)
+            return started[0]
+        previous = sm._interrupt_on_signals()
+        try:
+            with mock.patch.object(sm, "_popen", popen), self.assertRaises(KeyboardInterrupt):
+                sm.run([sys.executable, "-c", "import time; time.sleep(60)"], tmp, tmp / "b.log", dict(os.environ))
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        self.assertIsNotNone(started[0].poll())
+        self.assertFalse(sm._HELD["on"])
 
     def test_sigterm_stops_the_running_build_too(self):
         import os

@@ -37,11 +37,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.10.0"
+__version__ = "2.10.1"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.10.1", "Early persist: save(x) was also moved behind the code that changes x where Spring Data merges x (assigned id, id set "
+               "by the code, x loaded before, no transaction). Those later changes were never stored; after the move they were. Such "
+               "calls stay where they are now - on a branch migrated with an earlier version, check the lines its report lists as "
+               "`save(..) moved behind the code that fills ..`. Own copies of Spring's OpenJPA adapter classes, a factory that only "
+               "sets the provider and OpenJPA dictionaries as database platform end with HibernateJpaVendorAdapter; "
+               "JpaBaseConfiguration subclasses compile on Boot 3.5. Cancelling while a build is just starting stops it as well"),
     ("2.10.0", "2.9.0 did not start on Python 3.9 to 3.11 (SyntaxError) - fixed. Entities whose class annotations contain "
                "annotations (@Table(uniqueConstraints = @UniqueConstraint(..)), @NamedQueries({..})) were not recognised, so "
                "their queries were not fixed. OpenJPA -> Hibernate, code and mappings OpenJPA accepted or read differently: "
@@ -776,6 +782,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     changes += jc
     todo_extra = jt
     if not boot_line.startswith("2"):
+        bc0_, bt0_ = fix_jpa_base_configuration(root)
+        changes += bc0_
+        todo_extra += bt0_
         if openjpa_semantics and migrated_from_openjpa(root):
             compat = compat or read_state(root).get("openjpa_compat") or "code"
             oj_settings = original_openjpa_settings(root)
@@ -1551,16 +1560,167 @@ def openjpa_build_files(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+_SPRING_VENDOR = "org.springframework.orm.jpa.vendor."
+_ADAPTER_CLASS_RX = re.compile(r"\bclass\s+(\w+)[^{;]*?\b(?:extends|implements)\s+(?:[\w.]+\.)?(AbstractJpaVendorAdapter|JpaVendorAdapter|"
+                               r"DefaultJpaDialect|JpaDialect)\b[^{;]*\{")
+
+
+_DICTIONARY_DIALECT = {
+    "DB2": "DB2Dialect", "Oracle": "Oracle12cDialect", "Postgres": "PostgreSQL10Dialect", "MySQL": "MySQL57Dialect", "MariaDB": "MariaDB103Dialect",
+    "SQLServer": "SQLServer2012Dialect", "H2": "H2Dialect", "HSQL": "HSQLDialect", "Derby": "DerbyTenSevenDialect", "Informix": "InformixDialect"}
+_PLATFORM_JAVA_RX = re.compile(r'^[ \t]*(?:[\w.]+\s*\.\s*)?setDatabasePlatform\s*\(\s*(?:"([^"]*)"|([\w.]+)\s*\.\s*class\s*\.\s*getName\s*\(\s*\))'
+                               r'\s*\)\s*;[ \t]*\r?\n', re.M)
+_PLATFORM_XML_RX = re.compile(r"""[ \t]*<property\s+name\s*=\s*["']databasePlatform["']\s*(?:value\s*=\s*["']([^"']*)["']\s*(?:/>|>\s*</property>)"""
+                              r"""|>\s*<value>\s*([^<]*?)\s*</value>\s*</property>)[ \t]*\r?\n?|\s+p:databasePlatform\s*=\s*["']([^"']*)["']""")
+
+
+def openjpa_database_platform(root: Path) -> tuple[list[str], list[str]]:
+    """The database platform of the JPA vendor adapter (setDatabasePlatform, spring.jpa.database-platform): an OpenJPA
+    dictionary there, Hibernate takes it for a dialect class and does not start. Hibernate finds the dialect itself."""
+    changes, todo = [], []
+    own = {f.stem for f in java_sources(root, main_only=True) if re.search(rf"\bclass\s+{re.escape(f.stem)}\s+extends\s+[\w.]*Dictionary\b",
+                                                                          java_code_mask(read(f) or ""))}
+
+    def dictionary(value: str) -> bool:
+        value = value.split("(")[0].strip()
+        return value.lower() in _OJ_DICTS or bool(_OJ_DICT_CLASSES.match(value)) or value.rsplit(".", 1)[-1] in own
+
+    def note(f: Path, value: str):
+        if value.split("(")[0].strip().rsplit(".", 1)[-1] in own:
+            todo.append(f"{rel(f, root)}: custom OpenJPA dictionary {value}: port what it changes to a Hibernate Dialect subclass or a "
+                        f"StatementInspector, unless that is done already")
+    for f in walk(root):
+        if f.suffix in (".java", ".xml"):
+            t = read(f) or ""
+            if "atabasePlatform" not in t:
+                continue
+
+            def drop(m, f=f):
+                value = next(x for x in m.groups() if x is not None)
+                if not dictionary(value):
+                    return m.group(0)
+                note(f, value)
+                return ""
+            new = (_PLATFORM_JAVA_RX if f.suffix == ".java" else _PLATFORM_XML_RX).sub(drop, t)
+            if write_if_changed(f, t, new):
+                changes.append(f"{rel(f, root)}: databasePlatform with an OpenJPA dictionary removed - Hibernate detects the dialect")
+        elif f.suffix in (".properties", ".yml", ".yaml") and "ictionary" in (read(f) or "") or f in config_files(root):
+            cf = ConfigFile(f)
+            for e in cf.entries():
+                key, value = e["key"], str(e.get("value") or "").strip()
+                if not value or "openjpa." in key or not dictionary(value):
+                    continue
+                if re.fullmatch(r"spring\.jpa\.database-?platform", key, re.I):
+                    cf.remove(key)
+                    note(f, value)
+                    changes.append(f"{rel(f, root)}: {key}={value} removed - Hibernate detects the dialect")
+                elif (dm := re.fullmatch(r"org\.apache\.openjpa\.jdbc\.sql\.(\w+)Dictionary", value)) and dm.group(1) in _DICTIONARY_DIALECT:
+                    cf.put(key, "org.hibernate.dialect." + _DICTIONARY_DIALECT[dm.group(1)], doc=e.get("doc", 0))
+                    changes.append(f"{rel(f, root)}: {key}: OpenJPA's {dm.group(1)}Dictionary -> Hibernate's {_DICTIONARY_DIALECT[dm.group(1)]}")
+            cf.save()
+    return changes, todo
+
+
+def fix_jpa_base_configuration(root: Path) -> tuple[list[str], list[str]]:
+    """Subclasses of Boot's JpaBaseConfiguration (how projects configured a provider of their own): getVendorProperties() takes
+    the DataSource since Boot 3.4.4, getPackagesToScan() is gone since 3.0 - @EntityScan names the packages."""
+    changes, todo = [], []
+    for f in java_sources(root):
+        t = read(f) or ""
+        if "JpaBaseConfiguration" not in t:
+            continue
+        mask = java_code_mask(t)
+        cm = re.search(r"\bclass\s+\w+\s+extends\s+(?:[\w.]+\.)?JpaBaseConfiguration\b", mask)
+        if not cm:
+            continue
+        new, done = t, []
+        vm = re.search(r"\bgetVendorProperties\s*\(\s*\)(?=\s*\{)", mask)
+        if vm and not re.search(r"\bgetVendorProperties\s*\(\s*(?:final\s+)?(?:[\w.]+\.)?DataSource\b", mask):
+            end = _match_close(mask, mask.index("{", vm.end()))
+            name = "vendorDataSource" if re.search(r"\bdataSource\b", mask[vm.end():end]) else "dataSource"
+            edits = [(vm.start(), vm.end(), f"getVendorProperties(DataSource {name})")]
+            edits += [(m.start(), m.end(), f"super.getVendorProperties({name})")
+                      for m in re.finditer(r"\bsuper\s*\.\s*getVendorProperties\s*\(\s*\)", mask)]
+            edits += [(m.start(), m.end(), "getVendorProperties(getDataSource())")
+                      for m in re.finditer(r"(?<![\w.])getVendorProperties\s*\(\s*\)(?!\s*\{)", mask)]
+            new = add_import(_apply_edits(new, edits), "javax.sql.DataSource")
+            done.append("getVendorProperties(DataSource)")
+        mask = java_code_mask(new)
+        pm = re.search(r"\bString\s*\[\s*\]\s+getPackagesToScan\s*\(\s*\)\s*\{", mask)
+        if pm:
+            end = _match_close(mask, pm.end() - 1)
+            rm = re.fullmatch(r"\s*return\s+(?:new\s+String\s*\[\s*\]\s*)?\{([^{}]*)\}\s*;\s*", new[pm.end():end])
+            if rm:
+                start = max(mask.rfind(c, 0, pm.start()) for c in ";{}") + 1
+                new = new[:start] + new[end + 1:]
+                cls = re.search(r"\bclass\s+\w+\s+extends\s+(?:[\w.]+\.)?JpaBaseConfiguration\b", java_code_mask(new))
+                at = new.rfind("\n", 0, cls.start()) + 1
+                if not any(True for _ in annotation_spans(new[:at], "EntityScan")):
+                    new = new[:at] + f"@EntityScan({{{rm.group(1).strip()}}})\n" + new[at:]
+                    new = add_import(new, "org.springframework.boot.autoconfigure.domain.EntityScan")
+                done.append("getPackagesToScan() -> @EntityScan")
+            else:
+                todo.append(f"{rel(f, root)}: getPackagesToScan() is gone since Boot 3.0 - name the entity packages with @EntityScan on the class")
+        if write_if_changed(f, t, new):
+            changes.append(f"{rel(f, root)}: JpaBaseConfiguration: {', '.join(done)}")
+    return changes, todo
+
+
 def openjpa_spring_adapters(root: Path) -> list[str]:
+    """Spring's OpenJPA adapter and dialect -> the Hibernate ones, also a project's own copies (Spring 5 has none any more).
+    An entity manager factory that only sets OpenJPA's provider gets HibernateJpaVendorAdapter: without its dialect Spring
+    does not translate Hibernate's exceptions - a duplicate key arrived as DataIntegrityViolationException with OpenJPA,
+    it would become a JpaSystemException."""
     changes = []
+    own: dict[str, tuple[str, str]] = {}                  # own adapter / dialect class -> (package, Spring class)
+    for f in java_sources(root):
+        text = read(f) or ""
+        if "org.apache.openjpa" not in text and "OpenJpa" not in text:
+            continue
+        cm = _ADAPTER_CLASS_RX.search(java_code_mask(text))
+        if not cm or cm.group(1) != f.stem or cm.group(1).startswith("Hibernate"):
+            continue
+        kind = "HibernateJpaVendorAdapter" if "VendorAdapter" in cm.group(2) else "HibernateJpaDialect"
+        pkg = re.search(r"^\s*package\s+([\w.]+)\s*;", text, re.M)
+        own[cm.group(1)] = (pkg.group(1) if pkg else "", kind)
+        f.unlink()
+        changes.append(f"{rel(f, root)}: removed - Spring's {kind} takes its place")
     for f in walk(root):
         if f.suffix not in (".java", ".kt", ".xml", ".properties", ".yml", ".yaml"):
             continue
         text = read(f)
-        if not text or not re.search(r"OpenJpa|PersistenceProviderImpl", text):
+        if not text or not (re.search(r"OpenJpa|PersistenceProviderImpl", text) or any(n in text for n in own)):
             continue
-        new = re.sub(r"\bOpenJpaVendorAdapter\b", "HibernateJpaVendorAdapter", text)
+        new = text
+        for name, (pkg, kind) in own.items():
+            if not re.search(rf"\b{name}\b", new):
+                continue
+            new = new.replace(f"{pkg}.{name}", _SPRING_VENDOR + kind) if pkg else new
+            if f.suffix in (".java", ".kt"):
+                here = re.search(r"^\s*package\s+([\w.]+)", new, re.M)
+                star = re.search(rf"^\s*import\s+{re.escape(pkg)}\.\*", new, re.M) if pkg else None
+                if re.search(rf"\b{name}\b", new) and (_SPRING_VENDOR + kind in new or star or here and here.group(1) == pkg):
+                    new = add_import(re.sub(rf"(?<![\w.]){name}\b", kind, new), _SPRING_VENDOR + kind)
+        new = re.sub(r"\bOpenJpaVendorAdapter\b", "HibernateJpaVendorAdapter", new)
         new = re.sub(r"\bOpenJpaDialect\b", "HibernateJpaDialect", new)
+        if f.suffix in (".java", ".kt"):
+            provider = r"(?:org\.apache\.openjpa\.persistence\.)?PersistenceProviderImpl"
+            sets = re.compile(rf"\bsetPersistenceProvider(?:Class)?\s*\(\s*(?:new\s+)?{provider}\s*(?:\(\s*\)|\.class|::class\.java)\s*\)"
+                              rf"|\bpersistenceProvider\s*=\s*{provider}\s*\(\s*\)")
+            if "openjpa" in new and sets.search(new) and not re.search(r"\bsetJpaVendorAdapter\s*\(|\bjpaVendorAdapter\s*=", new):
+                java = f.suffix == ".java"
+                new = sets.sub("setJpaVendorAdapter(" + ("new " if java else "") + "HibernateJpaVendorAdapter())", new)
+                new = add_import(new, _SPRING_VENDOR + "HibernateJpaVendorAdapter")
+                if not re.search(r"\bPersistenceProviderImpl\b", re.sub(r"(?m)^[ \t]*import\b.*$", "", new)):
+                    new = remove_import(new, r"org\.apache\.openjpa\.persistence\.PersistenceProviderImpl")
+        elif f.suffix == ".xml" and "jpaVendorAdapter" not in new:
+            bean = f'<property name="jpaVendorAdapter">\\1<bean class="{_SPRING_VENDOR}HibernateJpaVendorAdapter"/>\\2</property>'
+            new = re.sub(r"<property\s+name\s*=\s*\"persistenceProvider\"\s*>(\s*)<bean\s+class\s*=\s*\"org\.apache\.openjpa\.persistence\."
+                         r"PersistenceProviderImpl\"\s*(?:/>|>\s*</bean>)(\s*)</property>", bean, new)
+            new = re.sub(r"([ \t]*)<property\s+name\s*=\s*\"persistenceProviderClass\"\s+value\s*=\s*\"org\.apache\.openjpa\.persistence\."
+                         r"PersistenceProviderImpl\"\s*(?:/>|>\s*</property>)",
+                         lambda m: f'{m.group(1)}<property name="jpaVendorAdapter">\n{m.group(1)}    <bean class="{_SPRING_VENDOR}'
+                                   f'HibernateJpaVendorAdapter"/>\n{m.group(1)}</property>', new)
         new = new.replace("org.apache.openjpa.persistence.PersistenceProviderImpl", HIBERNATE_PROVIDER)
         if "org.hibernate.jpa.HibernatePersistenceProvider" in new and f.suffix in (".java", ".kt"):
             # simple name left over after the import was rewritten above
@@ -1608,9 +1768,10 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     c1, t1 = openjpa_persistence_xml(root)
     c2, t2 = openjpa_build_files(root)
     c3 = openjpa_spring_adapters(root)
+    c3b, t3 = openjpa_database_platform(root)
     c4 = openjpa_naming_defaults(root)
     c5, t5 = openjpa_config_properties(root)
-    changes, todo = c0 + c1 + c2 + c3 + c4 + c5, t0 + t1 + t2 + t5
+    changes, todo = c0 + c1 + c2 + c3 + c3b + c4 + c5, t0 + t1 + t2 + t3 + t5
     for fn in (fix_ignored_converters, lambda r: fix_commit_flush_mode(r, settings), cm_openjpa_api, cm_openjpa_annotations, fix_openjpa_default_names, cm_openjpa_code_props, cm_openjpa_agent, cm_jpql_positional,
                lambda r: cm_pin_generated_ids(r, "openjpa")):
         c, t = fn(root)
@@ -3918,8 +4079,14 @@ def _repo_receiver(text_mask: str, recv: str) -> bool:
 
 _PERSIST_STMT = re.compile(
     r"^(?:(?P<decl>(?:final )?[\w.]+(?:<.*>)?(?:\[\])? )?(?P<lhs>[\w$]+) ?= ?)?"
-    r"(?P<recv>(?:this ?\. ?)?[\w$]+(?: ?\( ?\))?) ?\. ?(?P<op>" + "|".join(_PERSIST_OPS) + r") ?\( ?(?P<arg>[\w$]+) ?\) ?;$")
+    r"(?P<recv>(?:this ?\. ?)?[\w$]+(?: ?\( ?\))?) ?\. ?(?P<op>" + "|".join(_PERSIST_OPS) + r") ?\( ?(?P<arg>[\w$]+|"
+    r"(?:List|Set|Arrays|Collections) ?\. ?(?:of|asList|singletonList|singleton) ?\( ?[\w$]+(?: ?, ?[\w$]+)* ?\)) ?\) ?;$")
 _GUARDED_PERSIST = re.compile(r"^if ?\( ?(?P<v>[\w$]+) ?\. ?getId ?\( ?\) ?== ?null ?\) ?(?:\{ ?(?P<a>.*;) ?\}|(?P<b>.*;))$")
+
+
+def _saved_names(arg: str) -> list[str]:
+    """The variables in the argument of a save (see _persist_unit): itself, or the elements of List.of(a, b)."""
+    return re.findall(r"[\w$]+", arg[arg.index("("):]) if "(" in arg else [arg]
 
 
 def _persist_unit(stmt_norm: str, file_mask: str, receivers: dict | None = None):
@@ -3932,7 +4099,7 @@ def _persist_unit(stmt_norm: str, file_mask: str, receivers: dict | None = None)
     if g:
         inner, kind = (g.group("a") or g.group("b")).strip(), "guarded"
     m = _PERSIST_STMT.match(inner)
-    if not m or (kind == "guarded" and m.group("arg") != g.group("v")):
+    if not m or (kind == "guarded" and m.group("arg") != g.group("v")) or "(" in m.group("arg") and not m.group("op").startswith("saveAll"):
         return None
     if m.group("op") != "persist":
         recv = m.group("recv")
@@ -4032,9 +4199,12 @@ class _Statements:
         or 'persist' in its name - checked without copying the statement (a block that is never closed runs to the end)."""
         if (s, e) not in self._units:
             c = self.mask[s:s + 1]
-            self._units[(s, e)] = _persist_unit(self.facts(s, e)[1], self.file_mask, self._receivers) \
+            u = _persist_unit(self.facts(s, e)[1], self.file_mask, self._receivers) \
                 if (c.isalnum() or c in ("_", "$", ".")) and (self.mask.find("save", s, e) >= 0 or self.mask.find("persist", s, e) >= 0) \
                 else None
+            if u and self.effects and u[2] not in ("saveAll", "saveAllAndFlush") and not self.effects.saves.persists(self.mask, s, u[0], u):
+                u = None                              # a merge: x stays as it is, what follows does not reach the row
+            self._units[(s, e)] = u
         return self._units[(s, e)]
 
     def kids(self, s: int, e: int) -> list[tuple[int, int]]:
@@ -4172,6 +4342,7 @@ class _MethodEffects:
 
     def __init__(self, root: Path):
         self.root = root
+        self.saves = _SaveCalls(root)
         self._index: dict[tuple[str, int], list] | None = None
         self._declared: dict[tuple[str, int], list[str]] = {}
         self._kinds: dict = {}
@@ -4287,6 +4458,365 @@ class _MethodEffects:
         return out
 
 
+# --------------------------------------------------------------------------- #
+# Does save(x) make x persistent? Spring Data persists a new object; one whose id the code sets, one that was loaded or
+# that belongs to an existing row it merges: the stored object is the one save() returns, and what the code does to x
+# afterwards is stored by neither provider. Outside a transaction save() commits at once - with the same effect.
+# --------------------------------------------------------------------------- #
+_VARIABLE_RX = re.compile(r"(?<![\w.$@])((?:[a-z][\w$]*\s*\.\s*)*[A-Z][\w$]*|var)(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\]|\s*\.\.\.)?\s+([\w$]+)"
+                          r"\s*(=(?!=)|[;,):])")
+_ASSIGNED_RX = re.compile(r"(?<![\w.$])(?:this\s*\.\s*)?([\w$]+)\s*=(?!=)")
+_NO_METHOD = {*_STMT_KEYWORDS, "catch", "return", "new", "else"}
+
+
+class _Variables:
+    """The methods and classes of a masked source, and where its variables are declared and assigned."""
+
+    def __init__(self, mask: str):
+        closes = _bracket_closes(mask, "{}")
+        self.methods = [(h.m.start(), h.end() - 1, closes[h.end() - 1], h) for h in _method_heads(mask)
+                        if h.group("name") not in _NO_METHOD and h.end() - 1 in closes]
+        self._starts = [m[0] for m in self.methods]
+        self._names: set[tuple[str, int]] | None = None
+        cm = re.search(r"\b(?:class|enum|record|interface)\s+(\w+)", mask)
+        self.name = cm.group(1) if cm else ""         # the first class: the one the file is named after
+        self.classes = []                             # (opening brace, closing brace, name, annotations, header)
+        for m in re.finditer(r"\b(?:class|enum|record|interface)\s+(\w+)[^{};]*\{", mask):
+            start = max(mask.rfind(c, 0, m.start()) for c in ";{}") + 1
+            while start and mask[start - 1] in "{}" and (o := _open_paren_around(mask, start - 1)) is not None:
+                start = max(mask.rfind(c, 0, o) for c in ";{}") + 1
+            self.classes.append((m.end() - 1, closes.get(m.end() - 1, len(mask)), m.group(1), mask[start:m.start()], m.group(0)))
+        self.declared: dict[str, list] = {}
+        for m in _VARIABLE_RX.finditer(mask):
+            self.declared.setdefault(m.group(2), []).append((m.start(), m.group(1).rsplit(".", 1)[-1].strip(), m.group(3), m.end()))
+        self.assigned: dict[str, list] = {}
+        for m in _ASSIGNED_RX.finditer(mask):
+            self.assigned.setdefault(m.group(1), []).append(m.end())
+
+    def method(self, pos: int):
+        """The innermost method (or constructor) around pos: (start, opening brace, closing brace, header)."""
+        for k in range(bisect.bisect_right(self._starts, pos) - 1, -1, -1):
+            if self.methods[k][2] > pos:
+                return self.methods[k]
+        return None
+
+    def cls(self, pos: int):
+        return max((c for c in self.classes if c[0] < pos < c[1]), default=None)
+
+    def has(self, name: str, n: int) -> bool:
+        """Does the source declare a method name with n parameters?"""
+        if self._names is None:
+            self._names = {(m[3].group("name"), len(split_top_level(m[3].group("params")))) for m in self.methods}
+        return (name, n) in self._names
+
+
+@functools.lru_cache(maxsize=1024)
+def _variables(mask: str) -> _Variables:
+    return _Variables(mask)
+
+
+def _identity_mappings(root: Path) -> dict[str, dict]:
+    """class simple name -> what tells a new entity from an existing row: ids [(attribute, type)], generated, version
+    (attribute, type) or None, persistable (implements Persistable), required (attributes mapped as not null), parent, fields
+    in order, constructors [(parameters, body)] - what the class itself declares, on fields or getters."""
+    out = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
+            continue
+        mask = java_code_mask(t)
+        for head, name, start in _annotated_classes(mask):
+            members = _class_members(mask, name) if re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", head) else None
+            if not members:
+                continue
+            decl = mask[start + len(head):members[0]]
+            parent = re.search(r"\bextends\s+([\w.]+)", re.sub(r"class\s+\w+\s*<(?:[^<>]|<[^<>]*>)*>", "class X", decl))
+            c = out[name] = {"ids": [], "generated": False, "version": None, "required": set(), "fields": [], "constructors": [],
+                             "parent": parent.group(1).rsplit(".", 1)[-1] if parent else None,
+                             "persistable": bool(re.search(r"\bPersistable\b", decl)) or "AbstractPersistable" in decl or "AbstractAuditable" in decl}
+            for a, b in members[2]:
+                ann, d = _member_head(mask[a:b])
+                fm = _FIELD_DECL_RX.fullmatch(d)
+                gm = re.search(r"([\w.]+(?:\s*<[^()]*>)?)\s+(?:get|is)([A-Z]\w*)\s*\(\s*\)", d)
+                attr = (fm.group(3), fm.group(2)) if fm else (gm.group(2)[0].lower() + gm.group(2)[1:], gm.group(1)) if gm else None
+                if fm and not re.search(r"\bstatic\b", fm.group(1)):
+                    c["fields"].append(fm.group(3))
+                km = re.match(rf"(?:(?:public|protected|private)\s+)?{re.escape(name)}\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", d)
+                if km:
+                    c["constructors"].append(([x.split()[-1] for x in split_top_level(km.group(1)) if x.split()], mask[b:_match_close(mask, b)]))
+                if attr and re.search(r"@(?:[\w.]+\.)?(?:Id|EmbeddedId)\b", ann):
+                    c["ids"].append(attr)
+                    c["generated"] |= bool(re.search(r"@(?:[\w.]+\.)?GeneratedValue\b", ann))
+                elif attr and re.search(r"@(?:[\w.]+\.)?Version\b", ann):
+                    c["version"] = attr
+                elif attr and re.search(r"\b(?:nullable|optional)\s*=\s*false|@(?:[\w.]+\.)?(?:NotNull|NotBlank|NotEmpty)\b", ann):
+                    c["required"].add(attr[0])
+    return out
+
+
+_LOADED_RX = re.compile(r"\.\s*(?:find\w*|get\w*By\w*|load\w*|getOne|getReference\w*|getSingleResult|getResultList|getResultStream|query\w*|"
+                        r"fetch\w*|read\w*|merge|refresh)\s*\(")
+_TX_ANNOTATION_RX = re.compile(r"@(?:[\w.]+\.)?(?:Transactional|DataJpaTest|Stateless|Stateful|Singleton|MessageDriven|TransactionAttribute|"
+                               r"TransactionManagement)\b")
+# annotations that start no transaction, and those of methods and classes that a framework calls outside of one
+_NO_TX_ANNOTATIONS = {
+    "Override", "Service", "Component", "Repository", "Controller", "RestController", "ControllerAdvice", "RestControllerAdvice",
+    "Configuration", "SpringBootApplication", "SpringBootTest", "Bean", "RequestMapping", "GetMapping", "PostMapping", "PutMapping",
+    "DeleteMapping", "PatchMapping", "ResponseBody", "ResponseStatus", "ExceptionHandler", "Autowired", "Inject", "Named", "Value", "Lazy",
+    "Slf4j", "Log4j2", "Log", "CommonsLog", "RequiredArgsConstructor", "AllArgsConstructor", "NoArgsConstructor", "Data", "Getter", "Setter",
+    "SuppressWarnings", "SuppressFBWarnings", "Validated", "Valid", "Deprecated", "Primary", "Profile", "Qualifier", "Order", "Scope", "Scheduled",
+    "EventListener", "PostConstruct", "Test", "BeforeEach", "AfterEach", "Before", "After", "ParameterizedTest", "DisplayName", "ExtendWith",
+    "RunWith", "ActiveProfiles", "Operation", "ApiOperation", "Api", "Tag", "ApiResponse", "ApiResponses", "PreAuthorize", "PostAuthorize", "Secured",
+    "RolesAllowed", "CrossOrigin", "ConditionalOnProperty", "EnableScheduling", "Async", "Generated", "Nullable", "NonNull", "NotNull", "Timed"}
+_ENTRY_RX = re.compile(r"@(?:[\w.]+\.)?(?:RestController|Controller|ControllerAdvice|RestControllerAdvice|SpringBootApplication|SpringBootTest|"
+                       r"Scheduled|EventListener|PostConstruct|Test|BeforeEach|AfterEach|Before|After|ParameterizedTest|Bean|\w+Mapping)\b"
+                       r"|\b(?:CommandLineRunner|ApplicationRunner|HttpServlet|Runnable)\b")
+_NO_TX_TYPES = {"Object", "Serializable", "CommandLineRunner", "ApplicationRunner", "HttpServlet", "Runnable", "Comparable", "Cloneable"}
+
+
+class _SaveCalls:
+    """Answers for one project whether a save(x) makes x persistent."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._ids: dict[str, dict] | None = None
+        self._masks: list[str] | None = None
+        self._sites: dict[tuple[str, int], list] = {}
+        self._factories: dict[tuple[str, int, str], tuple] = {}
+        self._passed: dict[tuple[str, int, int], set] = {}
+        self._busy: set = set()
+        self._managed_config: bool | None = None
+
+    # ---- the entity ----
+    def entity(self, name: str | None) -> dict | None:
+        """How new entities of the class are recognized, with its superclasses; None when the project does not say."""
+        if self._ids is None:
+            self._ids = _identity_mappings(self.root)
+        got, seen, c = None, set(), name
+        while c and c in self._ids and c not in seen:
+            seen.add(c)
+            x = self._ids[c]
+            got = got or {"ids": [], "generated": False, "version": None, "persistable": False, "required": set()}
+            got["ids"] = got["ids"] or x["ids"]
+            got["generated"] |= x["generated"]
+            got["version"] = got["version"] or x["version"]
+            got["persistable"] |= x["persistable"]
+            got["required"] |= x["required"]
+            c = x["parent"]
+            got["persistable"] |= c in ("AbstractPersistable", "AbstractAuditable")
+        return got if got and (got["ids"] or got["persistable"]) else None
+
+    def _constructor(self, name: str, args: list[str], ids: list) -> str | None:
+        """'id' when new name(args) sets the id, 'new' when not, None: unknown."""
+        cls = (self._ids or {}).get(name)
+        if not args:
+            return "new"
+        if not cls or len(ids) != 1:
+            return None
+        attr = ids[0][0]
+        for params, body in cls["constructors"]:
+            if len(params) == len(args):
+                m = re.search(rf"\bthis\s*\.\s*{re.escape(attr)}\s*=\s*(\w+)\s*;|\bset{attr[0].upper()}{re.escape(attr[1:])}\s*\(\s*(\w+)\s*\)", body)
+                if not m:
+                    return None if re.search(r"\b(?:super|this)\s*\(\s*\w", body) else "new"
+                n = m.group(1) or m.group(2)
+                return ("new" if args[params.index(n)] == "null" else "id") if n in params else None
+        if len(cls["fields"]) == len(args) and attr in cls["fields"]:             # Lombok
+            return "new" if args[cls["fields"].index(attr)] == "null" else "id"
+        return None
+
+    # ---- where an object comes from ----
+    def origin(self, mask: str, pos: int, v: str, depth: int = 0) -> tuple[str | None, str | None]:
+        """What variable v holds at pos: 'new' (an object without an id), 'id' (a new object with its id set), 'loaded'
+        (an existing row), 'mixed' (depends on the caller) or None - and its class."""
+        x = _variables(mask)
+        m = x.method(pos)
+        lo = m[0] if m else 0
+        decls = [d for d in x.declared.get(v, ()) if lo <= d[0] < pos]
+        if not decls:                                 # a field, or the parameter of a lambda
+            d = next(iter(x.declared.get(v, ())), None)
+            return None, d[1] if d else None
+        at, typ, kind, end = decls[-1]
+        exprs = [mask[a:mask.find(";", a)].strip() for a in x.assigned.get(v, ()) if at < a <= pos]
+        exprs = [e for e in exprs if e != "null"]
+        kinds, made = set(), typ if typ != "var" else None
+        if kind in ",)" and m and at < m[1]:
+            params = split_top_level(m[3].group("params"))
+            i = next((k for k, y in enumerate(params) if y.split() and y.split()[-1] == v), None)
+            kinds.add(self._argument(mask, m, i, len(params), typ, depth) if i is not None else None)
+        elif kind == ":":
+            it = mask[end:_match_close(mask, o) if (o := _open_paren_around(mask, at, annotation=False)) is not None else end]
+            kinds.add("loaded" if _LOADED_RX.search(it) else None)
+        elif kind in ",)" or not exprs:
+            kinds.add(None)
+        for e in exprs:
+            k, c = self._expression(mask, pos, e, v, depth)
+            kinds.add(k)
+            made = c or made
+        info = self.entity(made)
+        if kinds == {"new"} and info and len(info["ids"]) == 1:
+            idn, code = info["ids"][0][0], mask[at:pos]
+            if re.search(rf"(?<![\w.$]){re.escape(v)}\s*\.\s*(?:set{idn[0].upper()}{re.escape(idn[1:])}\s*\(\s*(?!null\s*\))|{re.escape(idn)}\s*=(?!=)\s*(?!null\b))", code):
+                kinds = {"id"}
+            elif re.search(rf"\b(?:copyProperties|map|updateValue)\s*\([^;]*,\s*{re.escape(v)}\s*[,)]", code):
+                kinds = {None}
+        return (kinds.pop() if len(kinds) == 1 else "mixed" if kinds <= {"new", "id", "loaded"} else None), made
+
+    def _expression(self, mask: str, pos: int, e: str, v: str, depth: int) -> tuple[str | None, str | None]:
+        e = re.sub(r"^\(\s*[\w.<>]+\s*\)\s*(?=[\w(])", "", e)
+        m = re.match(r"new\s+(?:[\w$]+\s*\.\s*)*([A-Z][\w$]*)\s*(?:<[^()]*>)?\s*\(", e)
+        if m:
+            c = _match_close(e, m.end() - 1)
+            info = self.entity(m.group(1))
+            return (self._constructor(m.group(1), split_top_level(e[m.end():c]), info["ids"]) if info else None) \
+                if c == len(e) - 1 else None, m.group(1)
+        m = re.match(r"([A-Z]\w*)\s*\.\s*(?:builder|toBuilder)\s*\(\s*\)", e)
+        if m:
+            info = self.entity(m.group(1))
+            idn = info["ids"][0][0] if info and len(info["ids"]) == 1 else None
+            return (None if not idn else "id" if re.search(rf"\.\s*{re.escape(idn)}\s*\(\s*(?!null\s*\))", e) else "new"), m.group(1)
+        if re.search(rf"\.\s*(?:save\w*|merge)\s*\(\s*{re.escape(v)}\s*\)$", e) or _LOADED_RX.search(e):
+            return "loaded", None
+        if re.fullmatch(r"[\w$]+", e) and e != v and depth < 4:
+            return self.origin(mask, pos, e, depth + 1)
+        m = re.match(r"(?:(?:this|[\w$]+)\s*\.\s*)?([\w$]+)\s*\(", e)
+        if m and _match_close(e, m.end() - 1) == len(e) - 1 and depth < 4:
+            return self._factory(mask, e, m.group(1), len(split_top_level(e[m.end():-1])), depth)
+        return None, None
+
+    def _sources(self) -> list[str]:
+        if self._masks is None:
+            self._masks = [java_code_mask(read(p) or "") for p in java_sources(self.root, main_only=True)]
+        return self._masks
+
+    def _factory(self, mask: str, call: str, name: str, n: int, depth: int) -> tuple[str | None, str | None]:
+        """What the project's method name(n arguments) returns - the one of the calling class if it has one."""
+        own = re.match(r"(?:this\s*\.\s*)?" + re.escape(name) + r"\s*\(", call) and _variables(mask).has(name, n)
+        key = (name, n, _variables(mask).name if own else "")
+        if key not in self._factories:
+            self._factories[key] = (None, None)       # recursion: unknown
+            got = []
+            for mask in [mask] if own else self._sources():
+                if name not in mask:
+                    continue
+                for _, a, b, h in _variables(mask).methods:
+                    if h.group("name") == name and len(split_top_level(h.group("params"))) == n:
+                        got += [self._expression(mask, a + r.end(), r.group(1).strip(), "", depth + 1)
+                                for r in re.finditer(r"\breturn\s+([^;]+);", mask[a:b]) if r.group(1).strip() != "null"]
+            if got and len(set(got)) == 1:
+                self._factories[key] = got[0]
+        return self._factories[key]
+
+    def sites(self, name: str, n: int) -> list[tuple[str, int, list[str]]]:
+        """The calls name(n arguments) and references ::name in the project: (masked source, position, arguments)."""
+        key = (name, n)
+        if key not in self._sites:
+            out, rx = [], re.compile(rf"(?<![\w$]){re.escape(name)}\s*\(|::\s*{re.escape(name)}\b")
+            for mask in self._sources():
+                for m in rx.finditer(mask) if name in mask else ():
+                    if m.group(0).startswith("::"):
+                        out.append((mask, m.start(), []))
+                        continue
+                    before = mask[max(0, m.start() - 60):m.start()]
+                    if re.search(r"[\w>\]]\s+$", before) and not re.search(r"\b(?:return|throw|else|case|yield|do)\s+$", before):
+                        continue                      # its declaration, or new name(..)
+                    args = split_top_level(mask[m.end():_match_close(mask, m.end() - 1)])
+                    if len(args) == n:
+                        out.append((mask, m.start(), args))
+            self._sites[key] = out
+        return self._sites[key]
+
+    def _argument(self, own: str, method, i: int, n: int, typ: str, depth: int) -> str | None:
+        """What the callers of the method (of the masked source own) pass as argument i, a typ. Methods are found by name:
+        a call that passes another entity, or one without a receiver in a class with such a method, means another method."""
+        name = method[3].group("name")
+        key = (name, n, i)
+        if key not in self._passed:
+            if depth > 3 or key in self._busy:
+                return None
+            self._busy.add(key)
+            got = set()
+            for mask, pos, args in self.sites(name, n):
+                recv = re.search(r"([\w$]+)\s*\.\s*$", mask[max(0, pos - 80):pos])
+                if recv and recv.group(1) != "this" and name in _PERSIST_OPS and re.search(r"repo|dao$|^em$|entityManager", recv.group(1), re.I):
+                    continue                          # repo.save(x) does not call a service's save(x)
+                inside = not (recv and recv.group(1) != "this") and _variables(mask).has(name, n)
+                got.add((_variables(mask).name if inside else "", *(self._expression(mask, pos, args[i], "", depth + 1) if len(args) == n else (None, None))))
+            self._busy.discard(key)
+            self._passed[key] = got
+        kinds = {k for where, k, c in self._passed[key] if where in ("", _variables(own).name)
+                 and (not c or c == typ or not self.entity(c) or typ in self._supertypes(c))}
+        return kinds.pop() if len(kinds) == 1 else "mixed" if kinds and kinds <= {"new", "id", "loaded"} else None
+
+    def _supertypes(self, c: str | None) -> set[str]:
+        out: set[str] = set()
+        while c in self._ids and c not in out:
+            out.add(c)
+            c = self._ids[c]["parent"]
+        return out
+
+    # ---- the transaction ----
+    def no_transaction(self, mask: str, pos: int, depth: int = 0) -> bool:
+        """Surely no transaction around pos: neither the method nor its class starts one, nor whatever calls it."""
+        if self._managed_config is None:              # transactions set up in XML or with an aspect
+            self._managed_config = any(re.search(r"<tx:advice|<aop:|TransactionInterceptor|NameMatchTransactionAttributeSource", read(p) or "")
+                                       for p in walk(self.root) if p.suffix in (".xml", ".java") and "/target/" not in p.as_posix())
+        x = _variables(mask)
+        m, c = x.method(pos), x.cls(pos)
+        if self._managed_config or depth > 4 or not m or not c:
+            return False
+        code = mask[m[1]:pos]
+        if re.search(r"\.\s*(?:begin|getTransaction)\s*\(", code) or re.search(r"\.\s*execute\w*\s*\(", code) and re.search(
+                r"\b(?:TransactionTemplate|TransactionOperations|TransactionManager|TransactionalOperator)\b", mask):
+            return False
+        for ann in (m[3].group("pre"), c[3]):
+            names = {a.rsplit(".", 1)[-1] for a in re.findall(r"@([\w.]+)", ann)}
+            if not all(a in _NO_TX_ANNOTATIONS or a.endswith("Mapping") for a in names):
+                return False
+        for s in re.findall(r"[\w.]+", " ".join(re.split(r"\b(?:extends|implements|permits)\b", re.sub(r"<(?:[^<>]|<[^<>]*>)*>", "", c[4]))[1:])):
+            s = s.rsplit(".", 1)[-1]
+            if s in _NO_TX_TYPES:
+                continue
+            own = [y for y in self._sources() if re.search(rf"\b(?:class|interface)\s+{re.escape(s)}\b", y)]
+            if not own or any(_TX_ANNOTATION_RX.search(y) or re.search(r"\b(?:extends|implements)\b", y) for y in own):
+                return False
+        name, params = m[3].group("name"), split_top_level(m[3].group("params"))
+        key = (name, len(params), "tx")
+        if key in self._busy:
+            return True                               # recursion: decided by the other callers
+        self._busy.add(key)
+        calls = [(y, p) for y, p, _ in self.sites(name, len(params))]
+        out = all(self.no_transaction(y, p, depth + 1) for y, p in calls) and (bool(calls) or bool(
+            _ENTRY_RX.search(m[3].group("pre") + c[3] + c[4])) or name == "main")
+        self._busy.discard(key)
+        return out
+
+    # ---- the question ----
+    def persists(self, mask: str, pos: int, v: str, unit) -> bool:
+        """The save at pos (unit: see _persist_unit) makes v persistent - as far as the project says."""
+        _, _, op, kind, _ = unit
+        if op == "persist":
+            return True
+        if self.no_transaction(mask, pos):
+            return False
+        state, typ = self.origin(mask, pos, v)
+        info = self.entity(typ)
+        if not info or kind == "guarded":
+            return True
+        if state == "loaded":
+            return False
+        versioned = info["version"] and info["version"][1] not in ("int", "long", "short")
+        if info["persistable"] or versioned:          # new: isNew() / no version yet
+            return True
+        return info["generated"] and state != "id"
+
+    def uncertain(self, mask: str, pos: int, v: str) -> str | None:
+        """'mixed' when some callers pass new and others existing objects, 'unknown' when the source of v is not known."""
+        got = [self.origin(mask, pos, w) for w in _saved_names(v)]
+        states = [state for state, typ in got if self.entity(typ)]
+        return "mixed" if "mixed" in states else "unknown" if None in states else None
+
+
 def _saveall_elements(mask: str, stmts, k: int, lst: str, st: _Statements | None = None) -> set[str]:
     els = set()
     for (s, e) in stmts[:k]:
@@ -4336,11 +4866,12 @@ def _persist_scan(mask: str, st: _Statements, stmts: list[tuple[int, int]], ment
     the one before, every save otherwise scanned to the end of the method."""
     s, e = stmts[k]
     v, lhs, op, kind, decl = unit
-    vs = _names([v, lhs] if lhs else [v])
+    vs = _names([v, lhs] if lhs and "(" not in v else [v] if "(" not in v else [])
     if op in ("saveAll", "saveAllAndFlush"):
-        for w in sorted(_saveall_elements(mask, stmts, k, v, st)):
-            vs.setdefault(w, len(vs))
-    vs_last = max(mentions.last(w) for w in vs)
+        for w in _saved_names(v) if "(" in v else sorted(_saveall_elements(mask, stmts, k, v, st)):
+            if not st.effects or st.effects.saves.persists(mask, s, w, unit):
+                vs.setdefault(w, len(vs))
+    vs_last = max((mentions.last(w) for w in vs), default=k)
     flushing = op in _FLUSHING_OPS
     last_mut, stop, later_mut = None, None, False
     group = [(s, e)]
@@ -4417,6 +4948,10 @@ def analyze_early_persists(text: str, file_mask: str | None = None, first_fix_on
                     _uses(st.facts(*stmts[j])[0], lhs) for j in range(k + 1, last_mut + 1)):
                 found.append(("report", s, e, v, op, f"the result of {op}() ({lhs}) is used while {v} is still being filled", None, None))
                 continue
+            if last_mut is not None and op != "persist" and lhs != v and effects and effects.saves.uncertain(mask, s, v) == "mixed":
+                found.append(("report", s, e, v, op, f"some callers pass a new object, others an existing row: what is set after {op}() is "
+                              f"stored only for the new ones", None, None))
+                continue
             if last_mut is not None:
                 group = [g for g in group[gi:] if g[1] <= stmts[last_mut][1]]
                 found.append(("fix", s, e, v, op, kind, stmts[last_mut][1], group))
@@ -4463,31 +4998,52 @@ def _move_statement(text: str, s: int, e: int, after: int) -> str:
     return _move_statements(text, [(s, e)], after)
 
 
+_RESULT_OF_SAVE = re.compile(r"^(?:(?:final )?[\w$.]+ )?(?P<y>[\w$]+) ?= ?(?P<recv>(?:this ?\. ?)?[\w$]+(?: ?\( ?\))?) ?\. ?(?:save|merge) ?\( ?"
+                             r"(?P<x>[\w$]+) ?\) ?;$")
 _PULLED_VALUE = re.compile(r"(?:[\w$.]+|\"[^\"]*\"|'[^']*'|(?:[\w$]+ ?\. ?)+(?:get|is)\w* ?\( ?\)|new [\w$.]+(?: ?<[^()]*>)? ?\( ?\)"
                            r"|[\w$]+ ?\. ?(?:now|valueOf|of) ?\([^()]*\))")
 
 
-def _pull_up_setters(t: str) -> tuple[str, list[tuple[str, int]]]:
+def _pull_up_setters(t: str, effects: "_MethodEffects | None" = None) -> tuple[str, list[tuple[str, int]]]:
     """persist(x); id = x.getId(); x.setName(n): the save has to stay in front of the id that is read, so the setters go in
-    front of the save. Only past statements that use nothing of x but its id, for values those statements do not change."""
+    front of the save. Only past statements that use nothing of x but its id, for values those statements do not change.
+    y = save(x); y.setName(n): the same, as x.setName(n), where x is not used any more. When save() merges x and y is a copy,
+    only the attributes mapped as not null: a new row would be refused without them."""
     done = []
     for _ in range(200):
         mask = java_code_mask(t)
-        st, closes, move = _Statements(mask), _bracket_closes(mask, "{}"), None
+        st, closes, move = _Statements(mask, effects=effects), _bracket_closes(mask, "{}"), None
         for bm in re.finditer(r"\{", mask):
             stmts = st.block(bm.start() + 1, closes.get(bm.start(), len(mask) - 1))
             for k, (s, e) in enumerate(stmts):
-                unit = st.unit(s, e)
-                if not unit or unit[3] != "plain" or unit[1]:
+                unit, x, only = st.unit(s, e), None, None
+                if not unit and effects and "=" in st.facts(s, e)[0]:
+                    m = _RESULT_OF_SAVE.match(st.facts(s, e)[1])
+                    if m and _repo_receiver(mask, m.group("recv")):
+                        unit = (m.group("x"), m.group("y"), "save", "plain", True)
+                        only = (effects.saves.entity(effects.saves.origin(mask, s, unit[0])[1]) or {}).get("required")
+                if not unit or unit[3] != "plain" or only is not None and not only:
                     continue
-                v, between = unit[0], ""
+                if unit[1] and (unit[1] != unit[0] or only):
+                    if not effects or unit[1] != unit[0] and any(_uses(st.facts(a, b)[0], unit[0]) for a, b in stmts[k + 1:]) \
+                            or effects.saves.no_transaction(mask, s):
+                        continue
+                    x = unit[0]
+                elif unit[1]:
+                    continue
+                v, between = unit[1] if x else unit[0], ""
                 for a, b in stmts[k + 1:]:
                     code, norm, words, barrier, query = st.facts(a, b)
                     m = _rx(rf"^{re.escape(v)} ?\. ?set\w* ?\((.*)\) ?;$").match(norm)
-                    if m and between and _PULLED_VALUE.fullmatch(m.group(1).strip()) and not _uses(m.group(1), v) and not any(
+                    if m and only:
+                        attr = re.search(r"\. ?set(\w*)", norm).group(1)
+                        if attr[:1].lower() + attr[1:] not in only:
+                            between += code
+                            continue
+                    if m and (between or x) and _PULLED_VALUE.fullmatch(m.group(1).strip()) and not _uses(m.group(1), v) and not any(
                             _rx(rf"(?<![\w$.]){re.escape(w)}\s*(?:=(?!=)|\+\+|--|\.\s*(?:set|add|put|remove|clear)\w*\s*\()").search(between)
                             for w in _WORD_RX.findall(m.group(1))):
-                        move = (a, b, s, v)
+                        move = (a, b, s, v, x)
                         break
                     if barrier or query or _uses(_rx(rf"\b{re.escape(v)}\s*\.\s*getId\s*\(\s*\)").sub("", code), v):
                         break
@@ -4498,10 +5054,12 @@ def _pull_up_setters(t: str) -> tuple[str, list[tuple[str, int]]]:
                 break
         if not move:
             break
-        a, b, s, v = move
+        a, b, s, v, x = move
         ls, nl = t.rfind("\n", 0, a) + 1, t.find("\n", b)
         nl = len(t) if nl < 0 else nl
         stmt = t[a:b].strip()
+        if x:
+            stmt, v = x + stmt[len(v):], x
         t = t[:ls] + t[nl + 1:] if not t[ls:a].strip() and not t[b:nl].strip() else t[:a] + t[b:]
         ind = re.search(r"[ \t]*$", t[:s]).group(0) if not t[t.rfind("\n", 0, s) + 1:s].strip() else None
         t = t[:s] + stmt + ("\n" + ind if ind is not None else " ") + t[s:]
@@ -4552,15 +5110,19 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
                 t3 = _move_statements(t2, [(a + d, b + d) for a, b in group], after + d)
                 if t3 == t2:
                     continue
+                doubt = op != "persist" and not re.match(rf"[^=]*\b{re.escape(v)}\s*=(?!=)", mask[s:e]) and effects.saves.uncertain(mask, s, v)
                 changes.append(f"{rel(p, root)}:{_line_of(t2, s + d)}: {op}({v}) moved behind the code that fills {v} (Hibernate "
-                               f"inserts the state at {op}(), OpenJPA the state at flush)")
+                               f"inserts the state at {op}(), OpenJPA the state at flush)"
+                               + (f" - if {v} can also be an existing row: the values set after {op}() were not stored before, now they are"
+                                  if doubt else ""))
                 shifts.append((hi, len(t3) - len(t2)))
                 t2, done = t3, done + 1
             if not done:
                 break
             t, moved = t2, moved + done
-        if apply and any(f[0] == "report" for f in analyze_early_persists(t, effects=effects)):
-            t2, pulled = _pull_up_setters(t)
+        if apply and (re.search(r"=\s*[\w$.\s]+(?:\(\s*\)\s*)?\.\s*(?:save|merge)\s*\(", t)
+                      or any(f[0] == "report" for f in analyze_early_persists(t, effects=effects))):
+            t2, pulled = _pull_up_setters(t, effects)
             if pulled:
                 t, moved = t2, moved + len(pulled)
                 changes += [f"{rel(p, root)}:{ln}: {v} is filled before it is persisted (the id is read right after)" for v, ln in pulled]
@@ -4572,7 +5134,8 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {v} is filled afterwards")
             elif kind_ == "report":
                 todo.append(f"{rel(p, root)}:{_line_of(t, s)}: early {op}({v}) - {detail}. Hibernate writes the state of "
-                            f"{op}(): fill {v} before {op}() (or set the values it needs first)")
+                            f"{op}(): " + (f"for a new {v} a NOT NULL column that is set later fails" if detail.startswith("some callers") else
+                                           f"fill {v} before {op}() (or set the values it needs first)"))
         for m in re.finditer(r"\b([\w$]+)\s*\([^;{)]*\)\s*(?:throws\s+[\w.]+(?:\s*,\s*[\w.]+)*\s*)?\{", mask):
             name = m.group(1)
             if name in ("if", "for", "while", "switch", "catch", "synchronized"):
@@ -4581,10 +5144,11 @@ def fix_early_persists(root: Path, apply: bool = True) -> tuple[list[str], list[
             body = mask[b0:_match_close(mask, b0)]
             returned = None                           # name -> where it is returned last
             for pm in re.finditer(r"(?:^|[;{}]\s*)(?:(?:final\s+)?[\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*\s+)?([\w$]+\s*=\s*)?"
-                                  r"[\w$.()]+\s*\.\s*(?:persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
+                                  r"[\w$.()]+\s*\.\s*(persist|save|saveAndFlush)\s*\(\s*([\w$]+)\s*\)\s*;", body):
                 if returned is None:                  # one pass, not a search of the rest of the method per save
                     returned = {rm.group(1): rm.start() for rm in re.finditer(r"\breturn\s+([\w$]+)\s*;", body)}
-                if returned.get(pm.group(2), -1) >= pm.end():
+                if returned.get(pm.group(3), -1) >= pm.end() and effects.saves.persists(
+                        mask, b0 + pm.start(2), pm.group(3), (pm.group(3), None, pm.group(2), "plain", False)):
                     factories[name] = f"{rel(p, root)}:{_line_of(t, b0 + pm.start())}"
     if factories:
         rx = re.compile(r"(?:[\w.<>?\[\], ]+\s+)?([\w$]+)\s*=\s*(?:[\w$.()]+\s*\.\s*)?(" + "|".join(map(re.escape, factories)) + r")\s*\(")
@@ -18977,6 +19541,9 @@ def _count_env_problems(log: Path, offset: int, hits: int, first: str) -> tuple[
     return offset + len(data), hits, first
 
 
+_HELD = {"on": False, "pending": False}      # run() is starting a build; a signal arrived meanwhile
+
+
 def _popen(cmd: list[str], cwd: Path, env: dict, out) -> "subprocess.Popen":
     """In a process group of its own (stopped as a whole), never reading the terminal: a prompt fails instead of waiting
     unseen behind the log file."""
@@ -19177,23 +19744,27 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
         fh.write(f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n".encode())
         fh.flush()
         start_size = fh.tell()
-        try:
-            proc = _popen(cmd, cwd, env, fh)
-        except FileNotFoundError as e:
-            raise MigrationError(f"Command not found: {cmd[0]} ({e})")
         t0 = last_growth = last_beat = time.time()
         size = start_size
         what = label or " ".join(Path(cmd[0]).name.split()[:1] + [c for c in cmd[1:] if not c.startswith("-")][:3])
-        if label:
-            step(label, log)
-        _RUNNING.update(cmd=what, log=log, start=t0, offset=start_size)
-        live = _LiveTail(log, start_size) if LIVE_OUTPUT else None
-        _stall_watch(False)
-        reason = None
+        proc = live = reason = None
         scanned, env_hits, first_env, env_warned = start_size, 0, "", False
         cpu_probe, busy_said = None, False
         gc_seen, gc_at = {}, 0.0
+        _HELD.update(on=True, pending=False)        # a signal while the build starts waits until it can be stopped
         try:
+            try:
+                proc = _popen(cmd, cwd, env, fh)
+            except FileNotFoundError as e:
+                raise MigrationError(f"Command not found: {cmd[0]} ({e})")
+            if label:
+                step(label, log)
+            _RUNNING.update(cmd=what, log=log, start=t0, offset=start_size)
+            live = _LiveTail(log, start_size) if LIVE_OUTPUT else None
+            _stall_watch(False)
+            _HELD["on"] = False
+            if _HELD["pending"]:
+                raise KeyboardInterrupt()
             while True:
                 try:
                     code = proc.wait(timeout=2)
@@ -19250,12 +19821,14 @@ def run(cmd: list[str], cwd: Path, log: Path, env: dict, idle: int | None = None
                         say(f"    ! {env_hits} connection errors so far ({first_env[:110]}): the tests cannot reach a database "
                             f"or service from here - this build will fail on them. Make it reachable (VPN?) or stop with Ctrl+C")
         except BaseException as e:
-            _stop_tree(proc)            # Ctrl+C: the build is in its own process group and would keep running
+            if proc:
+                _stop_tree(proc)        # Ctrl+C: the build is in its own process group and would keep running
             if isinstance(e, KeyboardInterrupt):
                 say(f"\n    interrupted while {what} ran for {_minutes(time.time() - t0)} (last output "
                     f"{_minutes(time.time() - last_growth)} before): {_log_activity(log, start_size) or '-'}\n    log: {log}")
             raise
         finally:
+            _HELD["on"] = False
             if live:
                 live.show(final=True)
             _RUNNING.clear()
@@ -20697,9 +21270,12 @@ def _interrupt_on_signals() -> dict:
     import signal
 
     def stop(signum, frame):
-        raise KeyboardInterrupt()
+        if _HELD["on"]:
+            _HELD["pending"] = True
+        else:
+            raise KeyboardInterrupt()
     old = {}
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)
         if sig is not None:
             try:

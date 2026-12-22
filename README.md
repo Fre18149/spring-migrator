@@ -437,7 +437,10 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   (`befuelle(x)`), the session is flushed or another statement writes. Methods that persist and return an entity which
   their caller fills afterwards are reported too. Collection changes after the call are fine (Hibernate writes
   collections at flush). Once no early persist is left, `OpenJpaInsertStateListener` and
-  `hibernate.check_nullability=false` are removed.
+  `hibernate.check_nullability=false` are removed. A `save(x)` that Spring Data runs as `merge()` stays where it is - the
+  id is assigned (and there is no `@Version` of a wrapper type), the code set it, or `x` was loaded: what the code does to
+  `x` afterwards is stored by neither provider. The same outside a transaction, where `save()` commits at once.
+  `Order saved = repo.save(order); saved.setNumber(n);` becomes `order.setNumber(n)` in front of the call.
 - *`save()` / `merge()` of a loaded entity* - redundant in JPA (the change is written at flush), but Hibernate copies the
   entity onto itself and rebuilds its collections: a loop over one of them fails with a ConcurrentModificationException
   (OpenJPA only cascaded). Removed where the entity is provably loaded in the same transactional method and no relation
@@ -648,7 +651,11 @@ OpenRewrite has no recipe for this, so the tool does it itself, as its own stage
 
 * `persistence.xml`: provider -> Hibernate; known `openjpa.*` properties mapped, the rest commented out with the reason
 * pom/Gradle: OpenJPA dependencies, enhancer plugin, `openjpa.version` removed; `spring-boot-starter-data-jpa` added
-* `PersistenceProviderImpl` / `OpenJpaVendorAdapter` / `OpenJpaDialect` -> Hibernate equivalents
+* `PersistenceProviderImpl` / `OpenJpaVendorAdapter` / `OpenJpaDialect` -> Hibernate equivalents, also a project's own
+  copies of the two Spring classes; a factory that only sets the provider gets `HibernateJpaVendorAdapter` (without it Spring
+  does not translate Hibernate's exceptions: no `DataIntegrityViolationException` any more). An OpenJPA dictionary in
+  `setDatabasePlatform(..)` / `spring.jpa.database-platform` is removed. Subclasses of Boot's `JpaBaseConfiguration` follow
+  its new signatures (3.5)
 * **API**: `OpenJPAPersistence.cast(...)` -> `unwrap(Session/Query/SessionFactory.class)`; `OpenJPAEntityManager`,
   `OpenJPAQuery`, `OpenJPAEntityManagerFactory` types; `getObjectId` (-> `PersistenceUnitUtil.getIdentifier`, which like
   OpenJPA works on detached entities), `evictAll`, `persistAll/removeAll/detachAll/refreshAll`
