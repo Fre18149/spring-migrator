@@ -485,6 +485,20 @@ generated - each `update`/`catchup` run removes it again once the code no longer
 - *Null* - `= :p` matches null where null can arrive (followed through the callers, `orElse(null)`,
   `@RequestParam(required = false)`), for entities, enums and booleans too; `em.find(X.class, id)` with an id that can be null
   returns null instead of failing.
+- *Converters* - OpenJPA knows no `@Converter(autoApply = true)` and ignores `@Convert` on `String` attributes, so the columns
+  hold the plain values: both are removed. To use such a converter from now on, convert the existing rows first.
+- *Derived ids* - `@MapsId` without a column name gets the `@JoinColumn` of OpenJPA's key column (Hibernate's default is another
+  name); an entity whose `@Id` is a relation implements `Serializable` (Hibernate does not start otherwise).
+- *Calls Hibernate rejects and OpenJPA ignored* - an optimistic lock mode on an entity without `@Version` is dropped;
+  `em.remove(em.find(..))` runs only when the row exists; `root.fetch(..)` in a criteria count query becomes a join or is
+  skipped for the count; a result class that does not fit the query (`createQuery("select x.id ..", Integer.class)`) is replaced by a
+  cast; `find()` with an `int` or `String` for a `Long` id converts it.
+- *Removed references* - `em.remove(x.getOwner())` also sets the reference in `x` to null (Hibernate 6/7 refuse to flush otherwise).
+- *`FlushModeType.COMMIT`* -> `AUTO`: OpenJPA's queries saw pending changes with both, unless `openjpa.IgnoreChanges` was set.
+- *Native queries* - `createNativeQuery(sql, SomeBean.class)` or `Map.class` fills the object by column names through a small generated
+  `NativeBeans` helper; a query for an entity that lists only some of its columns selects all of them (reported where that is
+  not safe, e.g. with `distinct`).
+- *Inverse one-to-one* (`mappedBy`) - `o.key is null` and `select o.id, o.key` are rewritten; Hibernate 5.6 reads the wrong column.
 - *Duplicate keys* - `catch (EntityExistsException e)` also catches Hibernate's `ConstraintViolationException`.
 - *Queries are found* in annotations, `orm.xml`, constants, local variables (also built with `+=` or a `StringBuilder`) and in
   calls of your own methods that run the query passed to them.
@@ -713,7 +727,9 @@ with file:line, the report repeats them, and a leftover reference fails the stag
   `InverseManager` (Hibernate does not keep both sides of a relation in sync), sorting through a `TreeSet` with a comparator,
   repository methods that can find the same entity several times where the size of the list matters, `java.util.Date`
   values selected by a query (Hibernate returns `java.sql.Date`/`Timestamp`), `merge()` of a row that was deleted meanwhile
-  (OpenJPA: `OptimisticLockException`, Hibernate can insert it again), attributes mapped on getters where a fix needs the field, early
+  (OpenJPA: `OptimisticLockException`, Hibernate can insert it again), a `byte[]` changed in place (Hibernate writes it, OpenJPA did not
+  notice), the state of entities after a rollback (OpenJPA restored the old values), `null` elements in an `@ElementCollection` (Hibernate
+  does not store them), attributes mapped on getters where a fix needs the field, early
   persists the analysis cannot move safely (reported with the reason)
 * code you cannot change: internal or third-party jars without a Jakarta version (detected after the last stage) and
   shared company libraries - the tool picks the version built for each Boot line (see above), it does not edit their code

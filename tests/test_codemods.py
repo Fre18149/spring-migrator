@@ -3,6 +3,7 @@ import re
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -4144,7 +4145,7 @@ class JpqlAvgTypesTest(unittest.TestCase):
         self.assertIn('(Integer) em.createQuery("select cast(avg(s.qty) as integer) from Stat s")', dao)
         self.assertIn('"select cast(avg(s.total) as long) from Stat s where s.parent.qty > 1", Long.class', dao)
         self.assertIn('"select avg(s.qty) from Stat s", Double.class', dao)                 # Hibernate's Double is wanted
-        self.assertIn('"select s.name, cast(avg(s.small) as short), avg(s.amount), avg(s.ratio), '
+        self.assertIn('"select s.name, cast(avg(s.small) as short), sum(s.amount * 1.0000000000BD) / nullif(count(s.amount), 0), avg(s.ratio), '
                       'cast(avg(s.count) as integer) from Stat s group by s.name"', dao)
         self.assertIn('"select new a.StatDto(s.name, cast(avg(s.qty) as integer)) from Stat s "\n'
                       '                + "group by s.name having avg(s.qty) > 2"', dao)  # comparisons: DB2 only
@@ -5012,6 +5013,335 @@ public class Dao {
         self.assertIn('where (p.amt = :amt or p.amt is null and cast(:amt as long) is null)"', dao)
         self.assertIn("set p.amt = :x, p.ver = 0 where p.id = 1", dao)
         pr.close()
+
+
+class LenientOpenJpaTest(unittest.TestCase):
+    """Code and mappings OpenJPA accepted or read differently (each measured against OpenJPA 3.2)."""
+
+    ROOM = """package a;
+import javax.persistence.*;
+@Entity
+@Table(name = "ROOM", uniqueConstraints = @UniqueConstraint(columnNames = {"NAME", "NUM"}))
+@NamedQueries({@NamedQuery(name = "Room.wrong", query = "select count(r) from Room r where r.id in (1, 2)")})
+public class Room {
+    @Id private Long id;
+    private String name;
+    private float size;
+    private java.math.BigDecimal price;
+    @ManyToOne private Owner owner;
+    @OneToOne(mappedBy = "room") private Key key;
+    public Owner getOwner() { return owner; }
+    public void setOwner(Owner o) { owner = o; }
+}
+"""
+    OWNER = """package a;
+import javax.persistence.*;
+@Entity
+public class Owner {
+    @Id private Long id;
+    private String name;
+    @Version private int ver;
+}
+"""
+    KEY = """package a;
+import javax.persistence.*;
+@Entity
+public class Key {
+    @Id private Long id;
+    @MapsId
+    @OneToOne
+    private Room room;
+}
+"""
+
+    def project(self, body="", **extra):
+        extra = {k.replace("__", "/") + ".java" if "." not in k else k: v for k, v in extra.items()}
+        base = "src/main/java/a/"
+        return Project({"pom.xml": pom(), base + "Room.java": self.ROOM, base + "Owner.java": self.OWNER, base + "Key.java": self.KEY,
+                        base + "Dao.java": "package a;\nimport javax.persistence.*;\nimport java.util.*;\npublic class Dao {\n"
+                                           "    private EntityManager em;\n" + body + "}\n",
+                        **{(base + k if "/" not in k else k): v for k, v in extra.items()}})
+
+    def dao(self, fixer, body, **extra):
+        pr = self.project(body, **extra)
+        self.addCleanup(pr.close)
+        changes, todo = fixer(pr.root)
+        once = pr["src/main/java/a/Dao.java"]
+        self.assertEqual([], fixer(pr.root)[0])
+        self.assertEqual(once, pr["src/main/java/a/Dao.java"])
+        return once, changes, todo, pr
+
+    def test_entities_with_nested_annotation_arguments_are_known(self):
+        pr = self.project()
+        self.addCleanup(pr.close)
+        m = sm.EntityModel(pr.root)
+        self.assertEqual({"Room": "Room", "Owner": "Owner", "Key": "Key"}, m.entity)
+        self.assertEqual("id", m.id_of("Room"))
+        self.assertIn("mappedBy", m.annotations("Room", "key"))
+
+    def test_package_private_mapped_fields_are_known(self):
+        pr = self.project(**{"Pkg.java": "package a;\n@Entity\nclass Pkg {\n    @Id\n    Long id;\n    @Column(name = \"a)b\")\n    Integer n;\n"
+                                         "    void f() { Integer local = 1; }\n}\n"})
+        self.addCleanup(pr.close)
+        self.assertEqual({"id": ("Long", None), "n": ("Integer", None)}, sm.EntityModel(pr.root).fields["Pkg"])
+
+    def test_annotation_runs_without_a_field_are_read_once(self):
+        t0 = time.time()
+        self.assertEqual([], list(sm._model_fields("@Id " * 20000)))      # was quadratic: minutes
+        self.assertLess(time.time() - t0, 5)
+
+    def test_converters_openjpa_never_ran(self):
+        pr = self.project(**{
+            "Trim.java": "package a;\nimport javax.persistence.*;\n@Converter(autoApply = true)\npublic class Trim {}\n",
+            "Conv.java": "package a;\nimport javax.persistence.Convert;\nimport javax.persistence.Entity;\n@Entity\npublic class Conv {\n    @Id private Long id;\n"
+                         "    @Column(name = \"S\")\n    @Convert(converter = Trim.class)\n    private String s;\n}\n",
+            "Keep.java": "package a;\nimport javax.persistence.Convert;\n@Entity\npublic class Keep {\n    @Id private Long id;\n"
+                         "    @Convert(converter = Trim.class)\n    private Integer n;\n}\n"})
+        self.addCleanup(pr.close)
+        changes, _ = sm.fix_ignored_converters(pr.root)
+        self.assertEqual(2, len(changes), changes)
+        self.assertIn("@Converter\npublic class Trim", pr["src/main/java/a/Trim.java"])
+        conv = pr["src/main/java/a/Conv.java"]
+        self.assertNotIn("Convert", conv)
+        self.assertIn('    @Column(name = "S")\n    private String s;', conv)
+        self.assertIn("@Convert(converter = Trim.class)\n    private Integer n", pr["src/main/java/a/Keep.java"])
+        self.assertEqual([], sm.fix_ignored_converters(pr.root)[0])
+
+    def test_derived_ids(self):
+        pr = self.project(**{
+            "LineId.java": "package a;\n@Embeddable\npublic class LineId implements java.io.Serializable {\n    private Long roomNo;\n    @Column(name = \"NR\") private int no;\n}\n",
+            "Line.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Line {\n    @EmbeddedId private LineId id;\n    @MapsId(\"roomNo\")\n    @ManyToOne\n    private Room room;\n}\n",
+            "Named.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Named {\n    @Id private Long id;\n    @MapsId @OneToOne @JoinColumn(name = \"R\") private Room room;\n}\n",
+            "Rel.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class Rel {\n    @Id @OneToOne private Room room;\n}\n"})
+        self.addCleanup(pr.close)
+        changes, todo = sm.fix_derived_ids(pr.root)
+        self.assertEqual([], todo)
+        self.assertEqual(3, len(changes), changes)
+        self.assertIn('    @MapsId\n    @JoinColumn(name = "id")\n    @OneToOne', pr["src/main/java/a/Key.java"])
+        self.assertIn('@MapsId("roomNo")\n    @JoinColumn(name = "roomNo")\n', pr["src/main/java/a/Line.java"])
+        self.assertIn("class Rel implements java.io.Serializable {", pr["src/main/java/a/Rel.java"])
+        self.assertEqual([], sm.fix_derived_ids(pr.root)[0])
+
+    def test_optimistic_locks_without_version(self):
+        dao, changes, _, pr = self.dao(sm.fix_optimistic_locks, """
+    void a(Long id, Room r, Owner o) {
+        em.find(Room.class, id, LockModeType.OPTIMISTIC);
+        em.find(Owner.class, id, LockModeType.OPTIMISTIC);
+        em.find(Room.class, id, LockModeType.PESSIMISTIC_WRITE);
+        em.lock(r, LockModeType.READ);
+        em.lock(o, LockModeType.READ);
+        if (id == null)
+            em.lock(r, LockModeType.WRITE);
+        em.createQuery("select r from Room r").setLockMode(LockModeType.OPTIMISTIC).getResultList();
+        em.createQuery("select o from Owner o", Owner.class).setLockMode(LockModeType.OPTIMISTIC).getResultList();
+    }
+""", **{"RoomRepository.java": "package a;\nimport org.springframework.data.jpa.repository.Lock;\nimport javax.persistence.LockModeType;\n"
+                              "public interface RoomRepository extends JpaRepository<Room, Long> {\n    @Lock(LockModeType.OPTIMISTIC)\n    Room findByName(String n);\n}\n"})
+        self.assertEqual(5, len(changes), changes)
+        for x in ("em.find(Room.class, id);", "em.find(Owner.class, id, LockModeType.OPTIMISTIC)", "PESSIMISTIC_WRITE",
+                  "em.lock(o, LockModeType.READ);\n        if (id == null)\n            { }", '"select r from Room r").getResultList()',
+                  "Owner.class).setLockMode"):
+            self.assertIn(x, dao)
+        self.assertNotIn("em.lock(r", dao)
+        repo = pr["src/main/java/a/RoomRepository.java"]
+        self.assertNotIn("Lock", repo)
+        self.assertIn("{\n    Room findByName", repo)
+
+    def test_flush_mode_commit(self):
+        body = """
+    void a() {
+        em.setFlushMode(FlushModeType.COMMIT);
+        em.createQuery("select r from Room r").setFlushMode(FlushModeType.COMMIT).getResultList();
+    }
+"""
+        dao, changes, _, _ = self.dao(lambda r: sm.fix_commit_flush_mode(r, {}), body)
+        self.assertEqual(2, len(changes))
+        self.assertNotIn("COMMIT", dao)
+        dao, changes, _, _ = self.dao(lambda r: sm.fix_commit_flush_mode(r, {"openjpa.IgnoreChanges": "true"}), body)
+        self.assertEqual([], changes)
+
+    def test_remove_of_a_missing_row(self):
+        dao, changes, _, _ = self.dao(sm.fix_null_removes, """
+    void a(Long id) {
+        em.remove(em.find(Room.class, id));
+        Room r = em.find(Room.class, id);
+        em.remove(r);
+        Room s = em.find(Room.class, id);
+        if (s == null) return;
+        em.remove(s);
+    }
+""")
+        self.assertEqual(2, len(changes), changes)
+        self.assertIn("import java.util.*;", dao)
+        self.assertIn("Optional.ofNullable(em.find(Room.class, id)).ifPresent(em::remove);", dao)
+        self.assertIn("if (r != null) {\n            em.remove(r);\n        }", dao)
+        self.assertIn("return;\n        em.remove(s);", dao)
+
+    def test_removed_references(self):
+        dao, changes, _, _ = self.dao(sm.fix_removed_references, """
+    void a(Room r) {
+        em.remove(r.getOwner());
+    }
+    void b(Room r) {
+        Owner o = r.getOwner();
+        em.remove(o);
+    }
+    void both(Room r) {
+        em.remove(r.getOwner());
+        em.remove(r);
+    }
+""")
+        self.assertEqual(2, len(changes), changes)
+        self.assertEqual(2, dao.count("r.setOwner(null);"))
+        self.assertIn("em.remove(o);\n        r.setOwner(null);", dao)
+
+    def test_query_result_classes(self):
+        dao, changes, _, _ = self.dao(sm.fix_query_result_classes, """
+    boolean a() { return em.createQuery("select r.id from Room r", Integer.class).getResultList().isEmpty(); }
+    Object b() { return em.createQuery("select r.id, r.name from Room r", Room.class).getResultList(); }
+    Object c() { return em.createQuery("select r from Room r", Room.class).getResultList(); }
+    Object d() { return em.createQuery("select new a.Dto(r.id, r.name) from Room r", Dto.class).getResultList(); }
+    Object e() { return em.createQuery("select r.id, r.name from Room r", Object[].class).getResultList(); }
+    Object f() { TypedQuery<Integer> q = em.createNamedQuery("Room.wrong", Integer.class); return q; }
+    Object g() { return em.createQuery("select r.unknown from Room r", Integer.class).getResultList(); }
+""")
+        self.assertEqual(3, len(changes), changes)
+        self.assertIn('return ((TypedQuery<Integer>) em.createQuery("select r.id from Room r")).getResultList().isEmpty()', dao)
+        self.assertIn('((TypedQuery<Room>) em.createQuery("select r.id, r.name from Room r")).getResultList()', dao)
+        self.assertIn('q = (TypedQuery<Integer>) em.createNamedQuery("Room.wrong");', dao)
+
+    def test_native_queries_for_entities_need_all_columns(self):
+        dao, changes, todo, pr = self.dao(sm.fix_partial_native_entities, """
+    Object a() { return em.createNativeQuery("select id, name from ROOM where id > 1", Room.class).getResultList(); }
+    Object b() { return em.createNativeQuery("select r.id, r.name from ROOM r join OWNER o on o.id = r.owner_id", Room.class).getResultList(); }
+    Object c() { return em.createNativeQuery("select * from ROOM", Room.class).getResultList(); }
+    Object d() { return em.createNativeQuery("select id, name, ver from OWNER", Owner.class).getResultList(); }
+    Object e() { return em.createNativeQuery("select distinct r.id, r.name from ROOM r", Room.class).getResultList(); }
+""", **{"RoomRepository.java": "package a;\npublic interface RoomRepository extends JpaRepository<Room, Long> {\n"
+                              "    @Query(value = \"select id, name from ROOM\", nativeQuery = true)\n    List<Room> all();\n}\n"})
+        self.assertEqual(3, len(changes), changes)
+        self.assertEqual(1, len(todo), todo)
+        self.assertIn('"select * from ROOM where id > 1"', dao)
+        self.assertIn('"select r.* from ROOM r join OWNER', dao)
+        self.assertIn('"select * from ROOM"', pr["src/main/java/a/RoomRepository.java"])
+
+    def test_native_queries_into_beans(self):
+        body = """
+    Object a() { return em.createNativeQuery("select id, name from ROOM", Row.class).setMaxResults(3).getResultList(); }
+    Object b() { return em.createNativeQuery("select id from ROOM", Room.class).getResultList(); }
+    Object c() { return em.createNativeQuery("select id, name from ROOM", Object[].class).getResultList(); }
+    <T> Object d(Class<T> t) { return em.createNativeQuery("select id from ROOM", t).getResultList(); }
+"""
+        extra = {"Row.java": "package a;\npublic class Row {}\n",
+                 "App.java": "package a;\n@SpringBootApplication\npublic class App {}\n"}
+        dao, changes, _, pr = self.dao(sm.fix_native_beans, body, **extra)
+        self.assertIn('NativeBeans.create(em, "select id, name from ROOM", Row.class).setMaxResults(3)', dao)
+        self.assertIn('em.createNativeQuery("select id, name from ROOM").getResultList()', dao)
+        self.assertIn('"select id from ROOM", Room.class)', dao)
+        helper = next(p for p in pr.root.rglob("NativeBeans.java"))
+        self.assertIn("setResultTransformer", helper.read_text())
+        for p in pr.root.rglob("*.java"):
+            p.write_text(p.read_text().replace("javax.persistence", "jakarta.persistence"))
+        changes, todo = sm.fix_native_beans(pr.root)
+        self.assertEqual(([1], []), ([len(changes)], todo), (changes, todo))
+        self.assertIn("setTupleTransformer((values, columns) -> row(type, values, columns))", helper.read_text())
+        self.assertNotIn("ResultTransformer;", helper.read_text())
+        self.assertEqual(([], []), sm.fix_native_beans(pr.root))
+
+    def test_fetch_in_count_queries(self):
+        dao, changes, _, _ = self.dao(sm.fix_count_fetches, """
+    Specification<Room> spec() {
+        return (root, query, cb) -> {
+            root.fetch("owner", JoinType.LEFT);
+            return cb.equal(root.get("name"), "x");
+        };
+    }
+    Specification<Room> guarded() {
+        return (root, query, cb) -> {
+            if (query.getResultType() != Long.class) {
+                root.fetch("owner");
+            }
+            return null;
+        };
+    }
+    Long count(CriteriaBuilder cb) {
+        CriteriaQuery<Long> c = cb.createQuery(Long.class);
+        Root<Room> r = c.from(Room.class);
+        r.fetch("owner");
+        c.select(cb.count(r));
+        return em.createQuery(c).getSingleResult();
+    }
+""")
+        self.assertEqual(2, len(changes), changes)
+        self.assertIn('if (query.getResultType() != Long.class && query.getResultType() != long.class) {\n                root.fetch("owner", JoinType.LEFT);\n            }', dao)
+        self.assertIn('r.join("owner");\n        c.select', dao)
+
+    def test_inverse_one_to_one(self):
+        dao, changes, _, _ = self.dao(sm.fix_inverse_one_to_one, """
+    Object a() { return em.createQuery("select r from Room r where r.key is null and r.owner is null").getResultList(); }
+    Object b() { return em.createQuery("select r from Room r where r.key is not null").getResultList(); }
+    Object c() { return em.createQuery("select r.id, r.key from Room r where r.id > 1").getResultList(); }
+    Object d() { return em.createQuery("select r.id, k from Room r left join r.key k").getResultList(); }
+""")
+        self.assertIn('where not exists (select key_.id from Key key_ where key_.room = r) and r.owner is null"', dao)
+        self.assertIn('where exists (select key_.id', dao)
+        self.assertIn('"select r.id, r_key from Room r join Key r_key on r_key.room = r where r.id > 1"', dao)
+        self.assertIn('left join Key k on k.room = r"', dao)
+
+    def test_ids_of_another_type(self):
+        dao, changes, _, _ = self.dao(sm.fix_id_literal_types, """
+    void a(Integer boxed, int i, String s, Long ok) {
+        em.find(Room.class, 5);
+        em.find(Room.class, boxed);
+        em.find(Room.class, i);
+        em.getReference(Room.class, s);
+        em.find(Room.class, ok);
+        em.find(Room.class, 7L);
+    }
+""")
+        for x in ("Room.class, 5L)", "Room.class, boxed.longValue())", "Room.class, (long) i)", "Room.class, Long.valueOf(s))", "Room.class, ok)",
+                  "Room.class, 7L)"):
+            self.assertIn(x, dao)
+
+    def test_averages_of_decimals_and_floats(self):
+        dao, changes, _, _ = self.dao(sm.fix_jpql_avg_types, """
+    Object a() { return em.createQuery("select avg(r.price), avg(r.size) from Room r").getSingleResult(); }
+    Object b() { String q = "select avg(r.price) from Room r"; return em.createQuery(q, java.math.BigDecimal.class).getSingleResult(); }
+    Object c() { return em.createQuery("select avg(r.price) from Room r", Double.class).getSingleResult(); }
+""")
+        self.assertIn('"select sum(r.price * 1.0000000000BD) / nullif(count(r.price), 0), cast(avg(r.size) as float) from Room r"', dao)
+        self.assertIn('q = "select sum(r.price', dao)
+        self.assertIn('"select avg(r.price) from Room r", Double.class', dao)
+
+    def test_double_quoted_jpql_strings(self):
+        dao, changes, _, _ = self.dao(sm.fix_jdbc_escape_literals, """
+    Object a() { return em.createQuery("select r from Room r where r.name = \\"x\\" or r.name = 'a \\"b\\" c'").getResultList(); }
+""")
+        self.assertIn("r.name = 'x' or r.name = 'a \\\"b\\\" c'", dao)
+
+
+class PythonVersionTest(unittest.TestCase):
+    """The tool promises Python 3.9; before 3.12 an f-string expression may hold no backslash and not the string's own
+    quotes - ast.parse(feature_version=...) does not notice, the file simply does not start there."""
+
+    def test_f_strings_work_before_python_3_12(self):
+        import tokenize
+        if not hasattr(tokenize, "FSTRING_START"):
+            self.skipTest("this Python rejects such strings itself")
+        for name in ("spring_migrate.py", "spring_migrate_web.py"):
+            stack, bad = [], []
+            with open(Path(sm.__file__).parent / name, "rb") as f:
+                for tok in tokenize.tokenize(f.readline):
+                    quote = tok.string.lstrip("rRfFbBuU")
+                    if tok.type == tokenize.FSTRING_START:
+                        if quote in stack:
+                            bad.append(tok.start[0])
+                        stack.append(quote)
+                    elif tok.type == tokenize.FSTRING_END:
+                        stack.pop()
+                    elif stack and tok.type != tokenize.FSTRING_MIDDLE and ("\\" in tok.string or tok.type == tokenize.STRING and stack[-1] in tok.string):
+                        bad.append(tok.start[0])
+            self.assertEqual([], bad, name)
 
 
 class QueryMeaningTest(unittest.TestCase):
