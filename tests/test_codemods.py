@@ -5085,6 +5085,12 @@ public class Key {
         self.addCleanup(pr.close)
         self.assertEqual({"id": ("Long", None), "n": ("Integer", None)}, sm.EntityModel(pr.root).fields["Pkg"])
 
+    def test_version_behind_annotations_with_nested_arguments(self):
+        for ann in ('@Version\n    ', '@Version @Column(name = "V", columnDefinition = "decimal(10)")\n    ',
+                    '@Version\n    @X(a = @Y(b = @Z("c)")))\n    '):
+            self.assertTrue(sm._WRAPPER_VERSION_RX.search(ann + "private Long ver;"), ann)
+            self.assertFalse(sm._WRAPPER_VERSION_RX.search(ann + "private long ver;"), ann)
+
     def test_annotation_runs_without_a_field_are_read_once(self):
         t0 = time.time()
         self.assertEqual([], list(sm._model_fields("@Id " * 20000)))      # was quadratic: minutes

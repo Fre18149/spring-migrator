@@ -898,7 +898,11 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     return changes, todo + todo2 + todo_extra
 
 
-_WRAPPER_VERSION_RX = re.compile(r"@Version\b(?:\s*@\w+(?:\([^)]*\))?)*\s+(?:(?:private|protected|public)\s+)?"
+# an annotation with its arguments: strings, and annotations nested up to three levels
+_ANN_STR = r"\"(?:\\.|[^\"\\\n])*\""
+_ANN_ARGS = rf"(?:\s*\((?:[^()\"]|{_ANN_STR}|\((?:[^()\"]|{_ANN_STR}|\((?:[^()\"]|{_ANN_STR})*\))*\))*\))?\s*"
+_ANN = r"@[\w.]+" + _ANN_ARGS
+_WRAPPER_VERSION_RX = re.compile(rf"@Version\b\s*(?:{_ANN})*(?:(?:private|protected|public)\s+)?"
                                  r"(?:Long|Integer|Short|Timestamp|Instant|LocalDateTime|OffsetDateTime|Date)\b")
 
 
@@ -10061,7 +10065,7 @@ def _jackson3_differences(root: Path) -> tuple[list[str], list[str]]:
         if not _LOMBOK_ACCESSORS_RX.search(mask):
             continue
         class_level = re.search(r"@(?:lombok\.)?(?:Data|Value|Getter|Setter)\b[^;{]*?\bclass\s", mask)
-        for m in re.finditer(r"(?m)^[ \t]*((?:@[\w.]+(?:\([^)]*\))?\s+)*)(?:private|protected|public)\s+((?:final|transient|volatile)\s+)*"
+        for m in re.finditer(rf"(?m)^[ \t]*((?:{_ANN})*)(?:private|protected|public)\s+((?:final|transient|volatile)\s+)*"
                              r"(?!static\b)([\w$.]+(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\])*)\s+(\w+)\s*(?:=[^;]*)?;", mask):
             if not class_level and not re.search(r"@(?:lombok\.)?(?:Getter|Setter)\b", m.group(1)):
                 continue
@@ -12204,9 +12208,6 @@ _COLLECTION_RX = re.compile(r"^(?:java\.util\.)?(?:List|Set|Collection|SortedSet
 
 
 # a field of a persistent class: with an access modifier, or package-private with a mapping annotation
-_ANN_STR = r"\"(?:\\.|[^\"\\\n])*\""
-_ANN_ARGS = rf"(?:\s*\((?:[^()\"]|{_ANN_STR}|\((?:[^()\"]|{_ANN_STR}|\((?:[^()\"]|{_ANN_STR})*\))*\))*\))?\s*"
-_ANN = r"@[\w.]+" + _ANN_ARGS
 _ANN_RUN_RX = re.compile(rf"(?:{_ANN})+|\b(?=(?:private|protected|public)\s)")
 _MAPPING_ANN_RX = re.compile(r"@(?:[\w.]+\.)?(?:Id|EmbeddedId|Embedded|Column|Basic|Version|Enumerated|Temporal|Lob|ManyToOne|OneToOne|OneToMany|"
                              r"ManyToMany|ElementCollection|JoinColumn|JoinTable|OrderBy|MapsId|Convert)\b(?![\w.])")
