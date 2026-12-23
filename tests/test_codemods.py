@@ -1481,7 +1481,8 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertNotIn("ignoreNotFound", pr[base])                                   # default: Hibernate's behaviour
         sm.fix_openjpa_semantics(pr.root, "2.7", "null", compat="listeners")
         integrator = pr[base]
-        self.assertIn("notFound += ignoreNotFound(entity.getPropertyIterator());", integrator)
+        self.assertIn("int references = ignoreNotFound(entity.getPropertyIterator());", integrator)
+        self.assertIn("entity.setDynamicUpdate(true);", integrator)          # an UPDATE must not write null over the id of a missing row
         self.assertIn("private static int ignoreNotFound(Iterator<?> properties) {", integrator)
         self.assertIn("import java.util.Iterator;", integrator)
         self.assertNotIn("{{", integrator)
@@ -1510,7 +1511,7 @@ class OpenJpaSemanticsTest(unittest.TestCase):
         self.assertFalse(pr.exists("web/src/main/resources/hibernate.properties"))
         self.assertEqual(sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners"), ([], []))           # idempotent
         changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")                            # Boot 3 stage: Hibernate 6/7 variant
-        self.assertEqual(len(changes), 5)                                  # insert, merge, persist, load listener, integrator
+        self.assertEqual(len(changes), 6)                  # insert, merge, persist, load, removed references listener, integrator
         load = pr[base + "OpenJpaLoadEventListener.java"]
         self.assertIn("loadType == LoadEventListener.INTERNAL_LOAD_NULLABLE", load)
         self.assertIn("public class OpenJpaLoadEventListener implements LoadEventListener {", load)   # wraps any LOAD listeners
@@ -5436,24 +5437,6 @@ public class Key {
         self.assertIn("if (r != null) {\n            em.remove(r);\n        }", dao)
         self.assertIn("return;\n        em.remove(s);", dao)
 
-    def test_removed_references(self):
-        dao, changes, _, _ = self.dao(sm.fix_removed_references, """
-    void a(Room r) {
-        em.remove(r.getOwner());
-    }
-    void b(Room r) {
-        Owner o = r.getOwner();
-        em.remove(o);
-    }
-    void both(Room r) {
-        em.remove(r.getOwner());
-        em.remove(r);
-    }
-""")
-        self.assertEqual(2, len(changes), changes)
-        self.assertEqual(2, dao.count("r.setOwner(null);"))
-        self.assertIn("em.remove(o);\n        r.setOwner(null);", dao)
-
     def test_query_result_classes(self):
         dao, changes, _, _ = self.dao(sm.fix_query_result_classes, """
     boolean a() { return em.createQuery("select r.id from Room r", Integer.class).getResultList().isEmpty(); }
@@ -6599,3 +6582,292 @@ class HangGuardTest(unittest.TestCase):
         self.assertLessEqual(len([c for c in calls if "show" in c]), 2)   # the two files with openjpa.*, read once
         self.assertLessEqual(len(calls), 10)
         pr.close()
+
+
+class ReferenceIdTest(unittest.TestCase):
+    """Queries by the id of a reference: OpenJPA uses the foreign key column, Hibernate joins a reference that may be missing."""
+    B = "src/main/java/a/"
+    CUST = ("package a;\nimport javax.persistence.*;\n@Entity\npublic class Cust {\n    @Id @Column(name = \"CUST_NO\") private Long id;\n"
+            "    private String name;\n    public Long getId() { return id; }\n}\n")
+    ORD = """package a;
+import javax.persistence.*;
+@Entity
+public class Ord {
+    @Id private Long id;
+    private String no;
+    @ManyToOne
+    @JoinColumn(name = "C_NO")
+    private Cust cust;
+    @ManyToOne(optional = false)
+    private Cust payer;
+    public Cust getCust() { return cust; }
+}
+"""
+    REPO = """package a;
+import java.util.*;
+import org.springframework.data.jpa.repository.*;
+public interface OrdRepository extends JpaRepository<Ord, Long> {
+%s}
+"""
+    DAO = """package a;
+import java.util.*;
+import javax.persistence.*;
+import javax.persistence.criteria.*;
+import org.springframework.data.domain.Sort;
+public class Dao {
+    private EntityManager em;
+    private OrdRepository ords;
+%s}
+"""
+    CRITERIA = ("    List<%s> c(Long id) {\n        CriteriaBuilder cb = em.getCriteriaBuilder();\n        CriteriaQuery<%s> cq = cb.createQuery(%s.class);\n"
+                "        Root<Ord> r = cq.from(Ord.class);\n        %s\n        return em.createQuery(cq).getResultList();\n    }\n")
+    INTEGRATOR = "package a;\npublic class OpenJpaSemanticsIntegrator { void x(ManyToOne m) { m.setIgnoreNotFound(true); } }\n"
+
+    def fix(self, *fixers, repo="", dao="", missing=True, ord=ORD, **extra):
+        files = {"pom.xml": pom(), self.B + "Cust.java": self.CUST, self.B + "Ord.java": ord, self.B + "OrdRepository.java": self.REPO % repo,
+                 self.B + "Dao.java": self.DAO % dao, **{self.B + k + ".java": v for k, v in extra.items()}}
+        if missing:
+            files[self.B + "OpenJpaSemanticsIntegrator.java"] = self.INTEGRATOR
+        pr = Project(files)
+        self.addCleanup(pr.close)
+        for f in fixers:
+            f(pr.root)
+        for f in fixers:
+            self.assertEqual([], f(pr.root)[0])
+        return pr[self.B + "Ord.java"], pr[self.B + "OrdRepository.java"], pr[self.B + "Dao.java"], pr
+
+    def query(self, q, *fixers, missing=True):
+        o, r, _, _ = self.fix(*fixers, repo=f'    @Query("{q}")\n    List<Object> q();\n', missing=missing)
+        return re.search(r'@Query\("(.*)"\)', r).group(1), o
+
+    def test_conditions_use_the_key_column(self):
+        for q, expected in {
+            "select o from Ord o where o.cust.id = :id order by o.cust.id": "select o from Ord o where o.custId = :id order by o.custId",
+            "select o from Ord o where o.cust is null": "select o from Ord o where o.custId is null",
+            "delete from Ord o where o.cust.id in (1, 2)": "delete from Ord o where o.custId in (1, 2)",
+            "select c from Cust c where exists (select o from Ord o where o.cust.id = c.id)":
+                "select c from Cust c where exists (select o from Ord o where o.custId = c.id)",
+            "select o from Ord o where o.cust.name = 'x.cust.id'": None,
+        }.items():
+            got, o = self.query(q, sm.fix_reference_keys)
+            self.assertEqual(expected or q, got)
+            self.assertEqual(bool(expected), '@Column(name = "C_NO", insertable = false, updatable = false)\n    private Long custId;' in o)
+            self.assertNotIn("payerId", o)
+            self.assertEqual(q, self.query(q, sm.fix_reference_keys, missing=False)[0])
+
+    def test_a_selected_id_joins_the_reference(self):
+        for q, expected in {
+            "select o.cust.id from Ord o": "select o_cust.id from Ord o join o.cust o_cust",
+            "select o.cust.id, count(o) from Ord o where o.no = 'a' group by o.cust.id":
+                "select o_cust.id, count(o) from Ord o join o.cust o_cust where o.no = 'a' group by o_cust.id",
+            "select c from Cust c where c.id not in (select o.cust.id from Ord o)":
+                "select c from Cust c where c.id not in (select o_cust.id from Ord o join o.cust o_cust)",
+            "select c from Cust c where c.id in (select o.cust.id from Ord o)": None,          # null changes nothing there
+            "select o.payer.id from Ord o": None,                                              # mandatory
+            "select o.cust.id from Ord o where o.cust.id = 5": None,
+            "select max(o.cust.id) from Ord o": None,
+            "select o.cust.id from Ord o join o.cust c": None,
+            "select o.no from Ord o": None,
+        }.items():
+            got, o = self.query(q, sm.fix_projected_keys, missing=False)
+            self.assertEqual(expected or q, got)
+            self.assertNotIn("custId", o)
+        got, _ = self.query("select o.cust.id from Ord o left join o.cust c", sm.fix_projected_keys)      # Hibernate would reuse the left join
+        self.assertEqual("select o_cust.id from Ord o left join o.cust c join o.cust o_cust", got)
+        self.assertEqual("select o.cust.id from Ord o", self.query("select o.cust.id from Ord o", sm.fix_projected_keys)[0])
+
+    def test_criteria_and_sort(self):
+        where = self.CRITERIA % (("Ord",) * 3 + ('cq.select(r).where(cb.equal(r.get("cust").get("id"), id));',))
+        _, _, d, _ = self.fix(sm.fix_reference_keys, dao=where + '    List<Ord> e() { return ords.findAll(Sort.by("cust.id")); }\n')
+        self.assertIn('cb.equal(r.get("custId"), id)', d)
+        self.assertIn('Sort.by("custId")', d)
+        for stmt, expected in {
+            'cq.select(r.get("cust").<Long>get("id"));': 'cq.select(r.join("cust").<Long>get("id"));',
+            'cq.select(cb.countDistinct(r.get("cust").get("id")));': 'cq.select(cb.countDistinct(r.join("cust").get("id")));',
+            'Expression<Long> k = r.get("cust").get("id"); cq.multiselect(k, cb.count(r)).groupBy(k);':
+                'Expression<Long> k = r.join("cust").get("id"); cq.multiselect(k, cb.count(r)).groupBy(k);',
+            'Path<Long> k = r.get("cust").get("id"); cq.select(cb.count(r)).where(cb.equal(k, 7L));': None,
+            'cq.select(r.get("payer").<Long>get("id"));': None,
+            'cq.select(r.get("cust").<Long>get("other"));': None,
+        }.items():
+            _, _, d, _ = self.fix(sm.fix_projected_keys, dao=self.CRITERIA % (("Long",) * 3 + (stmt,)), missing=False)
+            self.assertIn(expected or stmt, d)
+
+    def test_derived_queries(self):
+        _, r, _, _ = self.fix(sm.fix_reference_keys, repo="    long countByCust_Id(Long id);\n    List<Ord> findByCustIdOrderByNo(Long id);\n"
+                                                          "    List<Ord> findByCustName(String n);\n")
+        self.assertIn("default long countByCust_Id(Long id) {\n        return countByCustId(id);\n    }", r)
+        self.assertIn("    List<Ord> findByCustIdOrderByNo(Long id);", r)                  # finds the new attribute by itself
+        self.assertIn("    List<Ord> findByCustName(String n);", r)
+
+    def test_delete_by_the_id_of_a_parent_that_is_gone(self):
+        o, _, _, _ = self.fix(sm.fix_reference_keys, repo="    void deleteByCustId(Long id);\n", missing=False)
+        self.assertIn("private Long custId;", o)
+        for repo in ("    List<Ord> findByCustId(Long id);\n", "    void deleteByNo(String no);\n",
+                     '    @Modifying @Query("delete from Ord o where o.cust.id = ?1")\n    void deleteByCustId(Long id);\n'):
+            self.assertEqual(self.ORD, self.fix(sm.fix_reference_keys, repo=repo, missing=False)[0])
+
+    def test_entity_comparisons(self):
+        F = (sm.fix_reference_keys, sm.fix_projected_keys, sm.fix_reference_comparisons)
+        repo = ('    @Query("select o from Ord o where o.cust = :c")\n    List<Ord> ofCust(@Param("c") Cust c);\n'
+                '    @Query("select o from Ord o where o.cust in :cs")\n    List<Ord> ofCusts(@Param("cs") Collection<Cust> cs);\n'
+                "    List<Ord> findByCust(Cust c);\n    List<Ord> findByCustIsNull();\n")
+        q = '    List<Ord> %s { return em.createQuery("select o from Ord o where o.cust = :c", Ord.class).setParameter("c", %s).getResultList(); }\n'
+        dao = q % ("a(Cust x)", "x") + q % ("b(Long id)", "em.getReference(Cust.class, id)")
+        _, r, d, _ = self.fix(*F, repo=repo, dao=dao)
+        self.assertIn("where o.custId = :#{#c?.id}", r)
+        self.assertIn("where o.custId in :#{#cs?.![id]}", r)
+        self.assertIn("return findByCustId(c == null ? null : c.getId());", r)
+        self.assertIn('o.custId = :c", Ord.class).setParameter("c", x == null ? null : x.getId())', d)
+        self.assertIn('o.custId = :c", Ord.class).setParameter("c", id)', d)
+        self.assertIn("return findByCustIdIsNull();", r)
+        unknown = q % ("c(Object o)", "o")
+        _, _, d, pr = self.fix(*F, dao=unknown)
+        self.assertIn(unknown, d)
+        self.assertIn("compare the id (`o.custId`)", sm.fix_reference_comparisons(pr.root)[1][0])
+        _, r2, d2, _ = self.fix(*F, repo=repo, dao=dao, missing=False)
+        self.assertEqual((self.REPO % repo, self.DAO % dao), (r2, d2))
+
+    def test_null_reference_finders_with_not_found(self):
+        ord_ = self.ORD.replace("    @ManyToOne\n    @JoinColumn", "    @ManyToOne\n    @NotFound(action = NotFoundAction.IGNORE)\n    @JoinColumn")
+        repo = "    List<Ord> findByCustIdIsNull();\n    List<Ord> findByPayerIdIsNull();\n"
+        _, r, _, _ = self.fix(sm.fix_null_reference_finders, repo=repo, ord=ord_, missing=False)
+        self.assertNotIn("    List<Ord> findByCustIdIsNull();", r)
+        self.assertIn("findByCustIsNull()", r)
+        self.assertIn("    List<Ord> findByPayerIdIsNull();", r)
+        self.assertEqual(self.REPO % repo, self.fix(sm.fix_null_reference_finders, repo=repo, missing=False)[1])
+
+    def test_generated_listener_for_removed_references(self):
+        for line in ("2.7", "3.5", "4.0"):
+            pr = Project({"pom.xml": pom(), self.B + "Cust.java": self.CUST, self.B + "Ord.java": self.ORD})
+            self.addCleanup(pr.close)
+            sm.fix_openjpa_semantics(pr.root, line, "null", compat="code")
+            d = {p.name: p.read_text() for p in pr.root.rglob("OpenJpa*.java")}
+            listener = d["OpenJpaRemovedReferencesListener.java"]
+            self.assertNotRegex(listener, r"\{\w+\}|\{\{")                                  # no placeholder left
+            self.assertEqual(line == "3.5", "onAutoPreFlush(EventSource" in listener)
+            self.assertEqual(line == "4.0", "PreFlushEventListener" in listener)
+            integrator = d["OpenJpaSemanticsIntegrator.java"]
+            self.assertIn("OpenJpaRemovedReferencesListener", integrator)
+            self.assertIn("setDynamicUpdate(true)", integrator)
+            self.assertIn("disableCreation()", integrator)
+
+    def test_the_key_attribute_fits_the_class(self):
+        Q = '    @Query("select o from Ord o where o.cust.id = 1")\n    List<Ord> q();\n'
+        run = lambda ord: self.fix(sm.fix_reference_keys, repo=Q, ord=ord)
+        mapped = self.ORD.replace("    private String no;\n", '    private String no;\n    @Column(name = "c_no", insertable = false, updatable = false)\n    private Long custNo;\n')
+        o, r, _, _ = run(mapped)
+        self.assertEqual(mapped, o)                                                         # the class has the column already
+        self.assertIn("where o.custNo = 1", r)
+        lombok = self.ORD.replace("import javax.persistence.*;", "import javax.persistence.*;\nimport lombok.*;").replace("@Entity", "@Entity\n@Data")
+        o = run(lombok)[0]
+        for a in ("@Getter(AccessLevel.NONE)", "@Setter(AccessLevel.NONE)", "@ToString.Exclude", "@EqualsAndHashCode.Exclude"):
+            self.assertIn(a, o)
+        built = lombok.replace("@Data", "@Data\n@AllArgsConstructor")                       # one more field, one more argument
+        o, r, _, _ = self.fix(sm.fix_reference_keys, repo=Q, ord=built, dao='    Ord n() { return new Ord(1L, "a", null, null); }\n')
+        self.assertEqual((built, True), (o, "o.cust.id = 1" in r))
+        getters = """package a;
+import javax.persistence.*;
+@Entity
+public class Ord {
+    private Long id;
+    private Cust cust;
+    @Id
+    public Long getId() { return id; }
+    public void setId(Long i) { id = i; }
+    @ManyToOne
+    @JoinColumn(name = "C_NO")
+    public Cust getCust() { return cust; }
+    public void setCust(Cust c) { cust = c; }
+}
+"""
+        o, r, _, _ = run(getters)
+        self.assertIn('@Access(AccessType.FIELD)\n    @Column(name = "C_NO", insertable = false, updatable = false)\n    private Long custId;', o)
+        self.assertIn("o.custId = 1", r)
+
+
+class SpringLevelTest(unittest.TestCase):
+    """Differences that come from Spring with the other provider: exceptions, read-only transactions, repositories."""
+    B = "src/main/java/a/"
+    ENTITY = ("package a;\nimport java.util.Date;\nimport javax.persistence.*;\n@Entity\npublic class Ord {\n    @Id private Long id;\n    private String name;\n"
+              "    @Temporal(TemporalType.DATE) private Date placed;\n    @ManyToOne private Ord prev;\n"
+              "    public Long getId() { return id; }\n    public String getName() { return name; }\n    public void setName(String n) { name = n; }\n"
+              "    public Ord getPrev() { return prev; }\n}\n")
+
+    def fix(self, fixer, svc="", repo="", head="", **extra):
+        svc = f"package a;\nimport java.util.*;\n{head}public class Svc {{\n    private OrdRepository repo;\n    private Other other;\n    private EntityManager em;\n{svc}}}\n"
+        pr = Project({"pom.xml": pom(), self.B + "Ord.java": self.ENTITY, self.B + "Svc.java": svc,
+                      self.B + "OrdRepository.java": "package a;\nimport java.util.*;\npublic interface OrdRepository extends JpaRepository<Ord, Long> {\n" + repo + "}\n",
+                      **{self.B + k + ".java": v for k, v in extra.items()}})
+        self.addCleanup(pr.close)
+        changes, todo = fixer(pr.root)
+        self.assertEqual([], fixer(pr.root)[0])
+        return pr[self.B + "Svc.java"], pr[self.B + "OrdRepository.java"], todo, pr
+
+    def test_jpa_system_exception(self):
+        s, _, _, _ = self.fix(sm.fix_spring_exceptions, "    void a() { try { repo.flush(); } catch (JpaSystemException e) { log(e); } }\n")
+        self.assertIn("catch (JpaSystemException | DataIntegrityViolationException e)", s)
+        self.assertIn("import org.springframework.dao.DataIntegrityViolationException;", s)
+        for body in ("try { x(); } catch (DataIntegrityViolationException e) { log(e); } catch (JpaSystemException e) { log(e); }",
+                     "try { x(); } catch (JpaSystemException e) { log(e); } catch (DataIntegrityViolationException e) { log(e); }"):
+            s, _, _, _ = self.fix(sm.fix_spring_exceptions, f"    void a() {{ {body} }}\n")
+            self.assertIn(body, s)                                                          # has a handler of its own
+
+    def test_jpa_system_exception_handlers(self):
+        adv = ("package a;\npublic class Adv {\n    @ExceptionHandler(%s)\n    @ResponseStatus(HttpStatus.CONFLICT)\n"
+               "    public ResponseEntity<String> bad(JpaSystemException e, WebRequest r) { return body(e.getMessage()); }\n%s}\n")
+        out = self.fix(sm.fix_spring_exceptions, Adv=adv % ("JpaSystemException.class", ""))[3][self.B + "Adv.java"]
+        self.assertIn("@ExceptionHandler({JpaSystemException.class, DataIntegrityViolationException.class})", out)
+        self.assertIn("bad(DataAccessException e, WebRequest r)", out)
+        out = self.fix(sm.fix_spring_exceptions, Adv=adv % ("{A.class, JpaSystemException.class}", ""))[3][self.B + "Adv.java"]
+        self.assertIn("@ExceptionHandler({A.class, JpaSystemException.class, DataIntegrityViolationException.class})", out)
+        own = adv % ("JpaSystemException.class", "    @ExceptionHandler(DataIntegrityViolationException.class)\n    public void dup() {}\n")
+        self.assertEqual(own, self.fix(sm.fix_spring_exceptions, Adv=own)[3][self.B + "Adv.java"])
+
+    def test_sql_exception_in_the_causes(self):
+        body = ("    int a() {\n        try { repo.flush(); } catch (%s e) {\n            if (e.getCause().getCause() instanceof SQLException) {\n"
+                "                return ((SQLException) e.getCause().getCause()).getErrorCode();\n            }\n        }\n        return 0;\n    }\n")
+        s, _, _, _ = self.fix(sm.fix_spring_exceptions, body % "DataIntegrityViolationException")
+        self.assertIn("if (NestedExceptionUtils.getMostSpecificCause(e) instanceof SQLException) {", s)
+        self.assertIn("((SQLException) NestedExceptionUtils.getMostSpecificCause(e)).getErrorCode()", s)
+        self.assertIn("import org.springframework.core.NestedExceptionUtils;", s)
+        s, _, _, _ = self.fix(sm.fix_spring_exceptions, body % "IOException")
+        self.assertIn(body % "IOException", s)
+
+    def test_delete_of_a_missing_row(self):
+        body = ("    void a(Long id) {\n        try {\n            %s.deleteById(id);\n        } catch (%s e) {\n            throw new NotFound();\n        }\n    }\n"
+                "    void b(Long id) { repo.deleteById(id); }\n")
+        s, _, _, _ = self.fix(sm.fix_delete_missing, body % ("repo", "EmptyResultDataAccessException"))
+        self.assertIn('            if (!repo.existsById(id)) {\n                throw new EmptyResultDataAccessException("No row with id " + id + " exists", 1);\n'
+                      "            }\n            repo.deleteById(id);\n", s)
+        self.assertIn("void b(Long id) { repo.deleteById(id); }", s)
+        for args in (("other", "EmptyResultDataAccessException"), ("repo", "IllegalStateException")):
+            self.assertIn(body % args, self.fix(sm.fix_delete_missing, body % args)[0])
+        s, _, _, _ = self.fix(sm.fix_delete_missing, body % ("repo", "IllegalStateException"),
+                              Adv="package a;\npublic class Adv { @ExceptionHandler(EmptyResultDataAccessException.class) void x() {} }\n")
+        self.assertEqual(2, s.count("existsById(id)"))                                      # a handler for all controllers
+
+    def test_read_only_transactions(self):
+        body = ("    public String name(Long id) { return repo.findById(id).get().getName(); }\n"
+                "    public void rename(Long id, String n) {\n        Ord o = repo.findById(id).get();\n        o.setName(n);\n    }\n")
+        head = ("import org.springframework.stereotype.Service;\nimport org.springframework.transaction.annotation.Transactional;\n"
+                "@Service\n@Transactional(readOnly = true)\n")
+        s, _, _, _ = self.fix(sm.fix_read_only_transactions, body, head=head)
+        self.assertIn("@Transactional\n    public void rename(", s)
+        self.assertIn("@Transactional(readOnly = true)\npublic class Svc", s)
+        self.assertNotIn("@Transactional\n    public String name", s)
+
+    def test_repository_rows_are_not_dropped(self):
+        _, r, _, _ = self.fix(sm.fix_dropped_duplicates, repo='    @Query("select o.prev from Ord o")\n    List<Ord> prevs();\n\n'
+                                                              '    @Query("select o from Ord o")\n    List<Ord> every();\n')
+        self.assertRegex(r, r"default List<Ord> prevs\(\) \{")
+        self.assertIn("Stream<Ord> ", r)
+        self.assertIn('    @Query("select o from Ord o")\n    List<Ord> every();\n', r)
+
+    def test_dates_in_query_results(self):
+        dto = ("package a;\nimport java.util.Date;\npublic class Dto {\n    private final Date placed;\n    public Dto(Date placed) {\n"
+               "        this.placed = placed;\n    }\n}\n")
+        _, _, _, pr = self.fix(sm.fix_projected_dates, '    List<Dto> d() { return em.createQuery("select new a.Dto(o.placed) from Ord o", Dto.class).getResultList(); }\n', Dto=dto)
+        self.assertIn("placed == null ? null : new Date(placed.getTime())", pr[self.B + "Dto.java"])
+        _, _, _, pr = self.fix(sm.fix_projected_dates, '    List<Ord> d() { return em.createQuery("select o from Ord o", Ord.class).getResultList(); }\n', Dto=dto)
+        self.assertEqual(dto, pr[self.B + "Dto.java"])

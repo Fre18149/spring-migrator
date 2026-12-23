@@ -37,11 +37,22 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.10.1"
+__version__ = "2.11.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.11.0", "OpenJPA -> Hibernate, differences found by running the same Spring services and repositories on both. Writes in "
+               "@Transactional(readOnly = true) were stored by OpenJPA and are silently lost with Hibernate: readOnly goes from "
+               "methods that write. Removing an entity that others still refer to works again (generated "
+               "OpenJpaRemovedReferencesListener). --openjpa-missing-references null: an UPDATE overwrote the key of a missing row "
+               "with NULL (up to 2.10.1; only changed columns are written now), and queries by the id of a reference or by the "
+               "entity find these rows again (the key column becomes a read-only attribute). `select x.ref.id` leaves out rows "
+               "without the reference; deleteBy<Ref>Id after deleting the parent finds the children on Boot 2.7/3.5; "
+               "java.util.Date values in query results; lists of repository queries keep repeated entities; findBy<Ref>IsNull with "
+               "@NotFound on Boot 4; catch (JpaSystemException), SQLExceptions read from the causes, "
+               "catch (EmptyResultDataAccessException) around deleteById; no foreign keys in schemas Hibernate generates, also for "
+               "references without @JoinColumn. Entities with annotated getters are analysed like those with annotated fields"),
     ("2.10.1", "Early persist: save(x) was also moved behind the code that changes x where Spring Data merges x (assigned id, id set "
                "by the code, x loaded before, no transaction). Those later changes were never stored; after the move they were. Such "
                "calls stay where they are now - on a branch migrated with an earlier version, check the lines its report lists as "
@@ -812,14 +823,20 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             gc_, gt_ = fix_proxy_getclass_lookups(root, hibernate5=False)
             changes += gc_
             todo_extra += gt_
+        dm_, dmt_ = fix_delete_missing(root)
+        changes += dm_
+        todo_extra += dmt_
         jd_, jdt_ = fix_fetch_join_distinct(root)      # before fix_distinct_order_by: the DISTINCT is Hibernate 5's
         changes += jd_
         todo_extra += jdt_
         if boot_line.startswith("4"):
             pc7_, _ = fix_paged_fetch_plan_cache(root)
             changes += pc7_
+            nf_, nft_ = fix_null_reference_finders(root)
+            changes += nf_
+            todo_extra += nft_
         if migrated_from_openjpa(root):
-            for fn in _OPENJPA_CODE_FIXERS:
+            for fn in _OPENJPA_CODE_FIXERS + (fix_reference_comparisons,):
                 bc_, bt_ = fn(root)
                 changes += bc_
                 todo_extra += bt_
@@ -2079,6 +2096,169 @@ public class OpenJpaDeleteReferencesListener implements FlushEntityEventListener
 }}
 '''
 
+_SEM_REMOVED_REFS = '''package {pkg};
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import org.hibernate.collection.spi.PersistentCollection;
+import org.hibernate.engine.spi.CascadingActions;
+import org.hibernate.engine.spi.CollectionEntry;
+import org.hibernate.engine.spi.EntityEntry;
+import org.hibernate.engine.spi.PersistenceContext;
+import org.hibernate.engine.spi.Status;
+import org.hibernate.event.spi.AutoFlushEvent;
+import org.hibernate.event.spi.AutoFlushEventListener;
+import org.hibernate.event.spi.EventSource;
+import org.hibernate.event.spi.FlushEvent;
+import org.hibernate.event.spi.FlushEventListener;
+{import7}import org.hibernate.persister.collection.CollectionPersister;
+import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.proxy.HibernateProxy;
+import org.hibernate.type.CompositeType;
+import org.hibernate.type.Type;
+
+/**
+ * {marker} - Hibernate {variant}. spring-migrate keeps this file up to date (also without this line).
+ *
+ * <p>An entity in the session that still references an entity removed in the same transaction (the parent is removed first,
+ * a row keeps the id of a removed one, a loaded collection still contains it): OpenJPA leaves its rows as they are,
+ * Hibernate refuses to flush ("references an unsaved transient instance"). The reference becomes a proxy of the removed
+ * entity: Hibernate then only looks at its id, the foreign key column keeps its value and the removed entity can still be
+ * read through the reference. A reference that was changed to a removed entity still fails, as with OpenJPA.
+ * Registered by OpenJpaSemanticsIntegrator.
+ */
+public class OpenJpaRemovedReferencesListener implements FlushEventListener, AutoFlushEventListener{implements7} {{
+
+    @Override
+    public void onFlush(FlushEvent event) {{
+        keepReferences(event.getSession());
+    }}
+
+    @Override
+    public void onAutoFlush(AutoFlushEvent event) {{
+        keepReferences(event.getSession());
+    }}
+{pre_flush}
+    private static void keepReferences(EventSource session) {{
+        if (session.getActionQueue().numberOfDeletions() == 0) {{
+            return;
+        }}
+        PersistenceContext context = session.{pc}();
+        for (Map.Entry<Object, EntityEntry> managed : context.reentrantSafeEntityEntries()) {{
+            EntityEntry entry = managed.getValue();
+            Object[] loaded = entry.getLoadedState();
+            if (loaded == null || entry.getStatus() != Status.MANAGED) {{
+                continue;
+            }}
+            EntityPersister persister = entry.getPersister();
+            Type[] types = persister.getPropertyTypes();
+            for (int i = 0; i < types.length && i < loaded.length; i++) {{
+                if (types[i].isEntityType()) {{
+                    Object proxy = proxyOfRemoved(loaded[i], context, session);
+                    if (proxy != null && persister.getPropertyValue(managed.getKey(), i) == loaded[i]) {{
+                        persister.setPropertyValue(managed.getKey(), i, proxy);
+                        loaded[i] = proxy;
+                    }}
+                }} else if (types[i].isComponentType() && loaded[i] != null) {{
+                    keepReferences((CompositeType) types[i], loaded[i], persister.getPropertyValue(managed.getKey(), i), context, session);
+                }} else if (types[i].isCollectionType()) {{
+                    keepElements(persister.getPropertyValue(managed.getKey(), i),
+                            persister.getPropertyCascadeStyles()[i].doCascade(CascadingActions.PERSIST_ON_FLUSH), context, session);
+                }}
+            }}
+        }}
+    }}
+
+    /** The references of an embeddable. */
+    private static void keepReferences(CompositeType type, Object loaded, Object current, PersistenceContext context,
+            EventSource session) {{
+        Type[] types = type.getSubtypes();
+        Object[] before = type.getPropertyValues(loaded, session);
+        Object[] now = current == null ? null : type.getPropertyValues(current, session);
+        boolean changed = false;
+        for (int i = 0; now != null && i < types.length; i++) {{
+            if (types[i].isEntityType()) {{
+                Object proxy = proxyOfRemoved(before[i], context, session);
+                if (proxy != null && now[i] == before[i]) {{
+                    before[i] = proxy;
+                    now[i] = proxy;
+                    changed = true;
+                }}
+            }} else if (types[i].isComponentType() && before[i] != null) {{
+                keepReferences((CompositeType) types[i], before[i], now[i], context, session);
+            }} else if (types[i].isCollectionType()) {{
+                keepElements(now[i], true, context, session);
+            }}
+        }}
+        if (changed) {{
+            type.setPropertyValues(loaded, before{entity_mode});
+            type.setPropertyValues(current, now{entity_mode});
+        }}
+    }}
+
+    /** A loaded collection that still contains a removed entity: its rows stay, and a persist cascade does not insert it again. */
+    @SuppressWarnings("unchecked")
+    private static void keepElements(Object value, boolean cascade, PersistenceContext context, EventSource session) {{
+        if (!(value instanceof PersistentCollection) || !((PersistentCollection{g}) value).wasInitialized()) {{
+            return;
+        }}
+        PersistentCollection{g} collection = (PersistentCollection{g}) value;
+        CollectionEntry entry = context.getCollectionEntry(collection);
+        CollectionPersister persister = entry == null ? null : entry.getLoadedPersister();
+        boolean checked = {checked}
+        if (persister == null || !persister.getElementType().isEntityType() || !checked && !cascade) {{
+            return;
+        }}
+        boolean dirty = collection.isDirty();
+        if (value instanceof List) {{
+            List<Object> list = (List<Object>) value;
+            for (int i = 0; i < list.size(); i++) {{
+                Object proxy = proxyOfElement(list.get(i), checked, context, session);
+                if (proxy != null) {{
+                    list.set(i, proxy);
+                }}
+            }}
+        }} else if (value instanceof Map) {{
+            for (Map.Entry<Object, Object> element : ((Map<Object, Object>) value).entrySet()) {{
+                Object proxy = proxyOfElement(element.getValue(), checked, context, session);
+                if (proxy != null) {{
+                    element.setValue(proxy);
+                }}
+            }}
+        }} else if (value instanceof Collection) {{
+            Collection<Object> elements = (Collection<Object>) value;
+            for (Object element : elements.toArray()) {{
+                Object proxy = proxyOfElement(element, checked, context, session);
+                if (proxy != null) {{
+                    elements.remove(element);
+                    elements.add(proxy);
+                }}
+            }}
+        }}
+        if (!dirty) {{
+            collection.clearDirty(); // the rows are the same as before
+        }}
+    }}
+
+    /** Unless Hibernate checks the elements: only those it would take for new ones after the flush (ids it does not generate). */
+    private static Object proxyOfElement(Object element, boolean checked, PersistenceContext context, EventSource session) {{
+        EntityEntry entry = checked || element == null || element instanceof HibernateProxy ? null : context.getEntry(element);
+        return entry != null && entry.getPersister().isTransient(element, session) != null ? null : proxyOfRemoved(element, context, session);
+    }}
+
+    private static Object proxyOfRemoved(Object reference, PersistenceContext context, EventSource session) {{
+        EntityEntry entry = reference == null || reference instanceof HibernateProxy ? null : context.getEntry(reference);
+        if (entry == null || entry.getStatus() != Status.DELETED && entry.getStatus() != Status.GONE || !entry.getPersister().hasProxy()) {{
+            return null;
+        }}
+        HibernateProxy proxy = (HibernateProxy) entry.getPersister().createProxy(entry.getId(), session);
+        proxy.getHibernateLazyInitializer().setImplementation(reference);
+        return proxy;
+    }}
+}}
+'''
+
 _SEM_INTEGRATOR = '''package {pkg};
 
 import java.net.URL;
@@ -2121,7 +2301,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         }}
         LOG.info("OpenJPA update semantics: UPDATE writes only changed columns (dynamic-update switched on for "
                 + dynamicUpdate + " entities)");
-{not_found_call}        URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
+{not_found_call}{foreign_keys}        URL properties = OpenJpaSemanticsIntegrator.class.getClassLoader().getResource("hibernate.properties");
         LOG.info("OpenJPA persist semantics active (values set after persist() go into the INSERT; "
                 + "hibernate.check_nullability was " + configured + ", now false; org.hibernate.flushMode="
                 + sessionFactory.getProperties().get("org.hibernate.flushMode") + "; hibernate.properties: " + properties + ")");
@@ -2130,13 +2310,18 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
         registry.prependListeners(EventType.FLUSH_ENTITY, listener);
         registry.prependListeners(EventType.PRE_INSERT, listener);
         registry.prependListeners(EventType.PRE_DELETE, listener);
-        // after ALL integrators ran: another one may have replaced the listener groups (setListeners) - re-check
+        OpenJpaRemovedReferencesListener removedReferences = new OpenJpaRemovedReferencesListener();
+        registry.prependListeners(EventType.FLUSH, removedReferences);
+        registry.prependListeners(EventType.AUTO_FLUSH, removedReferences);
+{pre_flush_listener}        // after ALL integrators ran: another one may have replaced the listener groups (setListeners) - re-check
         sessionFactory.addObserver(new SessionFactoryObserver() {{
             @Override
             public void sessionFactoryCreated(SessionFactory factory) {{
                 ensure(registry, EventType.FLUSH_ENTITY, listener);
                 ensure(registry, EventType.PRE_INSERT, listener);
                 ensure(registry, EventType.PRE_DELETE, listener);
+                ensure(registry, EventType.FLUSH, removedReferences);
+                ensure(registry, EventType.AUTO_FLUSH, removedReferences);
                 replaceDefaultMerge(registry);
                 replaceDefaultPersist(registry);
                 replaceDefaultLoad(registry);
@@ -2155,7 +2340,7 @@ public class OpenJpaSemanticsIntegrator implements Integrator {{
             }}
         }}
         LOG.warning("OpenJPA persist semantics: another integrator replaced the " + type + " listeners "
-                + names(registry, type) + " - registering OpenJpaInsertStateListener again");
+                + names(registry, type) + " - registering " + listener.getClass().getSimpleName() + " again");
         registry.prependListeners(type, listener);
     }}
 
@@ -2371,17 +2556,30 @@ public class OpenJpaMergeEventListener extends DefaultMergeEventListener {{
 # when the owner is loaded, so these references are no longer lazy.
 _NOT_FOUND_CALL = """        // --openjpa-missing-references null: a reference to a missing row reads as null, like OpenJPA (not lazy any more)
         int notFound = 0;
+        java.util.Set<String> referencing = new java.util.HashSet<>();
         for (org.hibernate.mapping.PersistentClass entity : metadata.getEntityBindings()) {{
 {loop}
+            if (references > 0) {{
+                referencing.add(entity.getEntityName());
+            }}
+            notFound += references;
+        }}
+        // such an entity is updated with its changed columns only: the id of a missing row stays, all columns would write null
+        for (org.hibernate.mapping.PersistentClass entity : metadata.getEntityBindings()) {{
+            for (org.hibernate.mapping.PersistentClass type = entity; type != null; type = type.getSuperclass()) {{
+                if (referencing.contains(type.getEntityName())) {{
+                    entity.setDynamicUpdate(true);
+                }}
+            }}
         }}
         LOG.info("OpenJPA reference semantics: a reference to a missing row reads as null (not-found=ignore on "
                 + notFound + " references; they are loaded together with their owner)");
 """
 _NOT_FOUND_LOOP = {
-    True: "            notFound += ignoreNotFound(entity.getPropertyIterator());",
-    False: ("            notFound += ignoreNotFound(entity.getProperties());\n"
+    True: "            int references = ignoreNotFound(entity.getPropertyIterator());",
+    False: ("            int references = ignoreNotFound(entity.getProperties());\n"
             "            for (org.hibernate.mapping.Join join : entity.getJoins()) {{\n"
-            "                notFound += ignoreNotFound(join.getProperties());\n"
+            "                references += ignoreNotFound(join.getProperties());\n"
             "            }}"),
 }
 _NOT_FOUND_METHOD = {
@@ -2389,7 +2587,7 @@ _NOT_FOUND_METHOD = {
         int n = 0;
         while (properties.hasNext()) {{
             org.hibernate.mapping.Value value = ((org.hibernate.mapping.Property) properties.next()).getValue();
-            if (value instanceof org.hibernate.mapping.ManyToOne && !((org.hibernate.mapping.ManyToOne) value).isIgnoreNotFound()) {{
+            if (value instanceof org.hibernate.mapping.ManyToOne) {{
                 ((org.hibernate.mapping.ManyToOne) value).setIgnoreNotFound(true);
                 n++;
             }} else if (value instanceof org.hibernate.mapping.Component) {{
@@ -2404,7 +2602,7 @@ _NOT_FOUND_METHOD = {
         int n = 0;
         for (org.hibernate.mapping.Property property : properties) {{
             org.hibernate.mapping.Value value = property.getValue();
-            if (value instanceof org.hibernate.mapping.ManyToOne && !((org.hibernate.mapping.ManyToOne) value).isIgnoreNotFound()) {{
+            if (value instanceof org.hibernate.mapping.ManyToOne) {{
                 ((org.hibernate.mapping.ManyToOne) value).setIgnoreNotFound(true);
                 n++;
             }} else if (value instanceof org.hibernate.mapping.Component) {{
@@ -2481,6 +2679,7 @@ import org.hibernate.event.spi.EventSource;
 import org.hibernate.event.spi.PersistEvent;
 import org.hibernate.persister.entity.EntityPersister;
 import org.hibernate.proxy.HibernateProxy;
+import org.hibernate.proxy.LazyInitializer;
 
 /**
  * {marker} - Hibernate {variant}. spring-migrate keeps this file up to date (also without this line).
@@ -2528,16 +2727,26 @@ public class OpenJpaPersistEventListener extends DefaultPersistEventListener {{
     /** remove(child) while a loaded collection of its parent still contains it: the child is deleted, as with OpenJPA
      * (Hibernate's flush cascade would silently cancel the deletion). */
     static boolean isRemoved(PersistEvent event) {{
-        EntityEntry entry = event.getObject() == null ? null : event.getSession().{pc}().getEntry(event.getObject());
+        Object entity = event.getObject();
+        if (entity instanceof HibernateProxy) {{
+            LazyInitializer initializer = ((HibernateProxy) entity).getHibernateLazyInitializer();
+            entity = initializer.isUninitialized() ? null : initializer.getImplementation();
+        }}
+        EntityEntry entry = entity == null ? null : event.getSession().{pc}().getEntry(entity);
         return entry != null && entry.getStatus() == Status.DELETED;
     }}
 
     static boolean isDetached(PersistEvent event) {{
         Object entity = event.getObject();
-        if (entity == null || entity instanceof HibernateProxy) {{
+        if (entity == null) {{
             return false;
         }}
         EventSource source = event.getSession();
+        if (entity instanceof HibernateProxy) {{
+            // an initialized proxy stands for a row: one that this session does not know (any more) is not a new object
+            LazyInitializer initializer = ((HibernateProxy) entity).getHibernateLazyInitializer();
+            return !initializer.isUninitialized() && source.{pc}().getEntry(initializer.getImplementation()) == null;
+        }}
         if (source.{pc}().getEntry(entity) != null) {{
             return false;
         }}
@@ -2729,6 +2938,10 @@ SEMANTICS_FEATURES = {
         ("load listener installed (objects already in the session win)", r"OpenJpaLoadEventListener"),
         ("UPDATE writes only changed columns (dynamic-update)", r"setDynamicUpdate\(\s*true"),
         ("references to missing rows read as null", r"setIgnoreNotFound\(\s*true"),
+        ("removed references listener installed", r"OpenJpaRemovedReferencesListener"),
+    ],
+    "OpenJpaRemovedReferencesListener.java": [
+        ("removing an entity others still refer to", r"numberOfDeletions"),
     ],
     "OpenJpaInsertStateListener.java": [
         ("values set after persist() go into the INSERT", r"onPreInsert"),
@@ -2752,7 +2965,8 @@ SEMANTICS_FEATURES = {
     ],
 }
 SEMANTICS_CLASSES = ("OpenJpaSemanticsIntegrator.java", "OpenJpaInsertStateListener.java", "OpenJpaMergeEventListener.java",
-                     "OpenJpaPersistEventListener.java", "OpenJpaLoadEventListener.java", "OpenJpaDeleteReferencesListener.java")
+                     "OpenJpaPersistEventListener.java", "OpenJpaLoadEventListener.java", "OpenJpaDeleteReferencesListener.java",
+                     "OpenJpaRemovedReferencesListener.java")
 
 
 
@@ -2794,10 +3008,11 @@ def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hiberna
     return changes, todo
 
 
-def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = False, deferred: bool = True,
+def _semantics_sources(pkg: str, version: int, missing_refs_null: bool = False, deferred: bool = True,
                        global_dynamic: bool = True, merge_listener: bool = True) -> dict:
-    """The generated classes. deferred: early persist() emulation (insert state at flush, check_nullability off);
+    """The generated classes for Hibernate 5 (5.6), 6 (6.6) or 7. deferred: early persist() emulation (insert state at flush, check_nullability off);
     global_dynamic: dynamic-update for every entity. Both off in --openjpa-compat code once the code no longer needs them."""
+    hibernate5 = version == 5
     if hibernate5:
         lv = dict(variant="5.6", flush_factory="event.getSession().getFactory()", insert_factory="event.getSession().getFactory()",
                   pc="getPersistenceContext", values="getPropertyValues")
@@ -2810,6 +3025,8 @@ def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = Fal
         iv = dict(variant="6/7", boot_import="import org.hibernate.boot.spi.BootstrapContext;\n",
                   integrate_params="Metadata metadata, BootstrapContext bootstrapContext, SessionFactoryImplementor sessionFactory",
                   registry="sessionFactory.getServiceRegistry().getService(EventListenerRegistry.class)")
+    iv["foreign_keys"] = _NO_FOREIGN_KEYS
+    iv["pre_flush_listener"] = "        registry.prependListeners(EventType.PRE_FLUSH, removedReferences);\n" if version == 7 else ""
     mv = dict(variant="5.6", ctx_type="java.util.Map", ctx_put="((org.hibernate.event.internal.MergeContext) copyCache)",
               ctx_class="org.hibernate.event.internal.MergeContext") if hibernate5 \
         else dict(variant="6/7", ctx_type="org.hibernate.event.spi.MergeContext", ctx_put="copyCache",
@@ -2822,6 +3039,16 @@ def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = Fal
                   persister="source.getFactory().getMappingMetamodel().getEntityDescriptor(event.getEntityClassName())")
     raw = _semantics_raw(pkg, mv, pv, lv, iv, hibernate5, missing_refs_null)
     raw["OpenJpaLoadEventListener.java"] = _SEM_LOAD.format(pkg=pkg, marker=SEMANTICS_MARKER, **ldv)
+    raw["OpenJpaRemovedReferencesListener.java"] = _SEM_REMOVED_REFS.format(
+        pkg=pkg, marker=SEMANTICS_MARKER, variant={5: "5.6", 6: "6", 7: "7"}[version], pc=lv["pc"],
+        entity_mode=", org.hibernate.EntityMode.POJO" if hibernate5 else "",
+        g="" if hibernate5 else "<?>",
+        checked="false; // Hibernate 5.6 does not check the elements" if hibernate5 else "persister != null && !persister.isInverse();",
+        import7="import org.hibernate.event.spi.PreFlushEvent;\nimport org.hibernate.event.spi.PreFlushEventListener;\n" if version == 7 else "",
+        implements7=", PreFlushEventListener" if version == 7 else "",
+        pre_flush="" if hibernate5 else "\n    /** Before a query: Hibernate checks the references here already. */\n    @Override\n"
+                  + ("    public void onAutoPreFlush(PreFlushEvent event) {\n        keepReferences(event.getSession());\n    }\n" if version == 7 else
+                     "    public void onAutoPreFlush(EventSource session) {\n        keepReferences(session);\n    }\n"))
     integ = raw["OpenJpaSemanticsIntegrator.java"]
     if not global_dynamic:
         integ = _cut_part(integ, _INTEG_DYNAMIC, "")
@@ -2847,6 +3074,18 @@ def _semantics_sources(pkg: str, hibernate5: bool, missing_refs_null: bool = Fal
     return {k: organize_imports(v) for k, v in raw.items()}
 
 
+# Hibernate applies hibernate.hbm2ddl.default_constraint_mode only to a @JoinTable (5.6 also: only to a @JoinColumn) written in the mapping
+_NO_FOREIGN_KEYS = """        if ("NO_CONSTRAINT".equalsIgnoreCase(String.valueOf(sessionFactory.getProperties().get("hibernate.hbm2ddl.default_constraint_mode")))) {
+            // Hibernate applies the setting only to a @JoinColumn/@JoinTable written in the mapping, not to the default names
+            for (org.hibernate.mapping.Table table : metadata.collectTableMappings()) {
+                for (org.hibernate.mapping.ForeignKey key : table.getForeignKeys().values()) {
+                    if (key.getName() == null || key.getName().matches("FK[0-9a-z]{20,30}")) { // no name of its own
+                        key.disableCreation();
+                    }
+                }
+            }
+        }
+"""
 _INTEG_DYNAMIC = (
     "        int dynamicUpdate = 0;\n"
     "        for (org.hibernate.mapping.PersistentClass entity : metadata.getEntityBindings()) {\n"
@@ -2965,11 +3204,12 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         merges = fix_redundant_merges(root, apply=False)[1]
         deferred, global_dynamic = bool(early), False
     merge_listener = compat == "listeners" or bool(merges)
-    variants = [_semantics_sources(pkg, h5, rn, d, g, ml) for h5 in (True, False) for rn in (True, False)
+    variants = [_semantics_sources(pkg, v, rn, d, g, ml) for v in (5, 6, 7) for rn in (True, False)
                 for d in (True, False) for g in (True, False) for ml in (True, False)]
-    generated = _semantics_sources(pkg, hibernate5, refs_null, deferred, global_dynamic, merge_listener)
+    version = 5 if hibernate5 else 7 if boot_line.startswith("4") else 6
+    generated = _semantics_sources(pkg, version, refs_null, deferred, global_dynamic, merge_listener)
     for name, text in generated.items():
-        c_, t_ = write_generated(src_dir / name, text, root, f"OpenJPA semantics for Hibernate {'5.6' if hibernate5 else '6/7'}",
+        c_, t_ = write_generated(src_dir / name, text, root, f"OpenJPA semantics for Hibernate {'5.6' if hibernate5 else version}",
                                  SEMANTICS_FEATURES.get(name, []), tuple(v[name] for v in variants if name in v))
         changes += c_
         todo += t_
@@ -2991,7 +3231,8 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         if changes:
             todo.append("OpenJPA compatibility that is still generated, because no code change can replace it safely: "
                         "OpenJpaDeleteReferencesListener (delete without nulling NOT NULL references, no foreign keys in the "
-                        "database), " + ("OpenJpaMergeEventListener (merge() of managed entities only cascades), " if merge_listener else "")
+                        "database), OpenJpaRemovedReferencesListener (an entity that still references a removed one can be flushed), "
+                        + ("OpenJpaMergeEventListener (merge() of managed entities only cascades), " if merge_listener else "")
                         + "OpenJpaPersistEventListener "
                         "(persist cascade onto detached entities), OpenJpaLoadEventListener (objects already in the session win)"
                         + (", not-found=ignore on references (--openjpa-missing-references null)" if refs_null else ""))
@@ -4463,7 +4704,7 @@ class _MethodEffects:
 # that belongs to an existing row it merges: the stored object is the one save() returns, and what the code does to x
 # afterwards is stored by neither provider. Outside a transaction save() commits at once - with the same effect.
 # --------------------------------------------------------------------------- #
-_VARIABLE_RX = re.compile(r"(?<![\w.$@])((?:[a-z][\w$]*\s*\.\s*)*[A-Z][\w$]*|var)(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\]|\s*\.\.\.)?\s+([\w$]+)"
+_VARIABLE_RX = re.compile(r"(?<![\w.$@])((?:[a-z][\w$]*\s*\.\s*)*[A-Z][\w$]*|var|int|long|short|byte|boolean|char|double|float)(?:\s*<[^;{}()=]*>)?(?:\s*\[\s*\]|\s*\.\.\.)?\s+([\w$]+)"
                           r"\s*(=(?!=)|[;,):])")
 _ASSIGNED_RX = re.compile(r"(?<![\w.$])(?:this\s*\.\s*)?([\w$]+)\s*=(?!=)")
 _NO_METHOD = {*_STMT_KEYWORDS, "catch", "return", "new", "else"}
@@ -4502,6 +4743,13 @@ class _Variables:
 
     def cls(self, pos: int):
         return max((c for c in self.classes if c[0] < pos < c[1]), default=None)
+
+    def field(self, name: str) -> str | None:
+        """The type of the field name (a declaration outside of methods)."""
+        for at, typ, kind, _ in self.declared.get(name, ()):
+            if kind in "=;" and (self.method(at) is None):
+                return typ
+        return None
 
     def has(self, name: str, n: int) -> bool:
         """Does the source declare a method name with n parameters?"""
@@ -4634,8 +4882,7 @@ class _SaveCalls:
         lo = m[0] if m else 0
         decls = [d for d in x.declared.get(v, ()) if lo <= d[0] < pos]
         if not decls:                                 # a field, or the parameter of a lambda
-            d = next(iter(x.declared.get(v, ())), None)
-            return None, d[1] if d else None
+            return None, x.field(v)
         at, typ, kind, end = decls[-1]
         exprs = [mask[a:mask.find(";", a)].strip() for a in x.assigned.get(v, ()) if at < a <= pos]
         exprs = [e for e in exprs if e != "null"]
@@ -4668,7 +4915,7 @@ class _SaveCalls:
         if m:
             c = _match_close(e, m.end() - 1)
             info = self.entity(m.group(1))
-            return (self._constructor(m.group(1), split_top_level(e[m.end():c]), info["ids"]) if info else None) \
+            return (self._constructor(m.group(1), _call_arguments(e, m.end() - 1), info["ids"]) if info else None) \
                 if c == len(e) - 1 else None, m.group(1)
         m = re.match(r"([A-Z]\w*)\s*\.\s*(?:builder|toBuilder)\s*\(\s*\)", e)
         if m:
@@ -4681,7 +4928,7 @@ class _SaveCalls:
             return self.origin(mask, pos, e, depth + 1)
         m = re.match(r"(?:(?:this|[\w$]+)\s*\.\s*)?([\w$]+)\s*\(", e)
         if m and _match_close(e, m.end() - 1) == len(e) - 1 and depth < 4:
-            return self._factory(mask, e, m.group(1), len(split_top_level(e[m.end():-1])), depth)
+            return self._factory(mask, e, m.group(1), len(_call_arguments(e, m.end() - 1)), depth)
         return None, None
 
     def _sources(self) -> list[str]:
@@ -4720,7 +4967,7 @@ class _SaveCalls:
                     before = mask[max(0, m.start() - 60):m.start()]
                     if re.search(r"[\w>\]]\s+$", before) and not re.search(r"\b(?:return|throw|else|case|yield|do)\s+$", before):
                         continue                      # its declaration, or new name(..)
-                    args = split_top_level(mask[m.end():_match_close(mask, m.end() - 1)])
+                    args = _call_arguments(mask, m.end() - 1)
                     if len(args) == n:
                         out.append((mask, m.start(), args))
             self._sites[key] = out
@@ -5265,6 +5512,14 @@ _WS_RX = re.compile(r"\s*")
 _CLASS_KEYWORD_RX = re.compile(r"class\s+\w")
 
 
+def _call_arguments(mask: str, o: int) -> list[str]:
+    """The arguments of the call whose `(` is at o in a masked source; a string literal, blanked out there, is ''."""
+    inner = mask[o + 1:_match_close(mask, o)]
+    if not inner.strip():
+        return [""] if len(inner) > 1 else []
+    return split_top_level(inner) + ([""] if inner.rstrip().endswith(",") else [])
+
+
 def _bracket_closes(mask: str, pair: str = "()") -> dict[int, int]:
     """{index of each opening bracket: index of its closing one} for one kind of bracket in a masked source - what
     _match_close finds, for all of them in one pass. Brackets that are never closed are left out."""
@@ -5516,6 +5771,370 @@ def fix_redundant_merges(root: Path, apply: bool = True) -> tuple[list[str], lis
                 "persist": f"merge({v}) of a new entity -> persist({v}) (merge() would insert a copy)"}[kind])
         if apply and new != t:
             write_file(p, new)
+    return changes, todo
+
+
+# --------------------------------------------------------------------------- #
+# @Transactional(readOnly = true): OpenJPA does not know the flag and writes what the method changed at commit. With
+# Hibernate Spring switches the flush off and loads the entities read-only: the changes are lost without a word.
+# --------------------------------------------------------------------------- #
+_CALL_RX = re.compile(r"(?<![\w$])(?P<name>[A-Za-z_$][\w$]*)\s*\(")
+_CALL_RECEIVER_RX = re.compile(r"(?:(?P<this>\bthis\s*\.\s*)?(?<![\w$.])(?P<var>[\w$]+)|(?P<call>[\w$]+)\s*\(\s*\)|(?P<chain>[)\]>\w$]))\s*\.\s*$")
+_EM_TYPES = {"EntityManager", "Session", "StatelessSession", "OpenJPAEntityManager", "JpaTemplate", "HibernateTemplate"}
+_EM_NAME_RX = re.compile(r"(?:get)?(?:em|entityManager|(?:current)?session)$", re.I)
+_OWN_TX_RX = re.compile(r"\b(?:REQUIRES_NEW|NOT_SUPPORTED|NEVER)\b")
+_COLLECTION_CHANGE = r"(?:add|addAll|addFirst|addLast|remove|removeAll|removeIf|retainAll|clear|put|putAll|set|sort|replaceAll)"
+_READ_ONLY_RX = re.compile(r"\breadOnly\s*=\s*true\b")
+
+
+class _Writes:
+    """Which methods of the project change stored data, themselves or in a method they call in the same transaction."""
+
+    def __init__(self, root: Path):
+        self.root, self.saves = root, _SaveCalls(root)
+        self.types: dict[str, dict] = {}
+        self.methods: dict[tuple[str, str, int], list] = {}
+        self.setters: dict[str, set[bool]] = {}       # setter name -> is its class an entity
+        self._facts: dict = {}
+        self._reasons: dict = {}
+        self._modifying: dict[str, set[str]] = {}
+        for p in java_sources(root, main_only=True):
+            mask = java_code_mask(read(p) or "")
+            x = _variables(mask)
+            for c in x.classes:
+                names = re.findall(r"[\w.]+", " ".join(re.split(r"\b(?:extends|implements|permits)\b", re.sub(r"<(?:[^<>]|<[^<>]*>)*>", "", c[4]))[1:]))
+                self.types.setdefault(c[2], {"path": p, "mask": mask, "body": c[:2], "ann": c[3], "supertypes": [s.rsplit(".", 1)[-1] for s in names],
+                                             "interface": c[4].startswith("interface"),
+                                             "entity": bool(re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass|Embeddable)\b", c[3]))})
+            for m in x.methods:
+                c = x.cls(m[0])
+                if c:
+                    n = len(split_top_level(m[3].group("params")))
+                    self.methods.setdefault((c[2], m[3].group("name"), n), []).append((mask, m, c[2]))
+                    if m[3].group("name").startswith("set"):
+                        self.setters.setdefault(m[3].group("name"), set()).add(self.types[c[2]]["entity"])
+        self.subtypes: dict[str, set[str]] = {}
+        for name, info in self.types.items():
+            for s in info["supertypes"]:
+                self.subtypes.setdefault(s, set()).add(name)
+            if info["entity"] and re.search(r"@(?:lombok\.)?(?:Data|Setter)\b", info["mask"]):
+                for f in _variables(info["mask"]).declared:
+                    self.setters.setdefault("set" + f[:1].upper() + f[1:], set()).add(True)
+
+    def _closure(self, typ: str, up: bool) -> list[str]:
+        out, todo = [], [typ]
+        while todo:
+            c = todo.pop(0)
+            if c not in out:
+                out.append(c)
+                todo += self.types.get(c, {}).get("supertypes", []) if up else sorted(self.subtypes.get(c, ()))
+        return out
+
+    def _repository(self, typ: str | None) -> bool:
+        """A Spring Data repository interface."""
+        return bool(typ) and (typ not in self.types and typ.endswith("Repository") or self.types.get(typ, {}).get("interface", False) and any(
+            re.fullmatch(r"(?:Jpa|Crud|ListCrud|PagingAndSorting|ListPagingAndSorting)?Repository|JpaSpecificationExecutor", s)
+            for s in self._closure(typ, True)[1:]))
+
+    def _modifies(self, typ: str, name: str) -> bool:
+        """Does the repository method write: save*, delete*, remove* or @Modifying?"""
+        if typ not in self._modifying:
+            got = set()
+            for s in self._closure(typ, True):
+                mask = self.types.get(s, {}).get("mask", "")
+                for i, j in _member_prefixes(mask) if "Modifying" in mask else ():
+                    nm = re.match(r"[^;(){]*?(\w+)\s*\(", mask[j:j + 400]) if re.search(r"@(?:[\w.]+\.)?Modifying\b", mask[i:j]) else None
+                    if nm:
+                        got.add(nm.group(1))
+            self._modifying[typ] = got
+        return bool(re.match(r"(?:save|delete|remove)(?![a-z])", name)) or name in self._modifying[typ]
+
+    def _type(self, mask: str, pos: int, v: str) -> str | None:
+        """The declared type of the variable v at pos - a local variable, a parameter, a field of the class or an inherited one."""
+        x = _variables(mask)
+        m = x.method(pos)
+        got = [d for d in x.declared.get(v, ()) if m and m[0] <= d[0] < pos]
+        if got:
+            return got[-1][1]
+        if x.field(v):
+            return x.field(v)
+        c = x.cls(pos)
+        for s in self._closure(c[2], True)[1:] if c else ():
+            typ = _variables(self.types[s]["mask"]).field(v) if s in self.types else None
+            if typ:
+                return typ
+        return None
+
+    def _managed(self, mask: str, pos: int, v: str, setter: str | None) -> bool:
+        """Can v be an entity of the persistence context here (setter: name of the setter called on it)?"""
+        x = _variables(mask)
+        m = x.method(pos)
+        if m and re.search(rf"\.\s*(?:detach|evict)\s*\(\s*{re.escape(v)}\s*\)|\bclear\s*\(\s*\)", mask[m[1]:pos]):
+            return False
+        state, made = self.saves.origin(mask, pos, v)
+        typ = made or self._type(mask, pos, v)
+        if typ in (None, "var"):
+            return bool(setter) and self.setters.get(setter) == {True}
+        return self.types.get(typ, {}).get("entity", False) and state not in ("new", "id")
+
+    def _transient(self, typ: str | None, attr: str) -> bool:
+        for s in self._closure(typ, True) if typ else ():
+            mask = self.types.get(s, {}).get("mask", "")
+            if re.search(rf"@(?:[\w.]+\.)?Transient\b[^;{{}}]*?\b{re.escape(attr)}\s*[;=]|\btransient\s+[^;{{}}()]*?\b{re.escape(attr)}\s*[;=]", mask):
+                return True
+        return False
+
+    def facts(self, mask: str, m, cls: str) -> tuple[str | None, list]:
+        """(the write the method m itself makes or None, the methods it calls [(source, method, class, through a bean?)])"""
+        key = (mask, m[0])
+        if key not in self._facts:
+            self._facts[key] = self._scan(mask, m, cls)
+        return self._facts[key]
+
+    def _scan(self, mask: str, m, cls: str) -> tuple[str | None, list]:
+        a, b = m[1], m[2]
+        body, calls = mask[a:b], []
+        if self.types.get(cls, {}).get("entity") and not re.match(r"(?:get|is|has)(?![a-z])", m[3].group("name")):
+            params = {x.split()[-1] for x in split_top_level(m[3].group("params")) if x.split()}
+            for fm in re.finditer(r"(?<![\w$.])(this\s*\.\s*)?([\w$]+)\s*(?:=(?!=)|\+\+|--|[-+*/]=|\.\s*" + _COLLECTION_CHANGE + r"\s*\()", body):
+                f = fm.group(2)
+                if (fm.group(1) or f not in params) and _variables(mask).field(f) and not self._transient(cls, f):
+                    return f"{m[3].group('name')}() changes {f}", []
+        for sm_ in re.finditer(r"(?<![\w$.])([\w$]+)\s*\.\s*(?:(set[A-Z]\w*)\s*\(|([a-z]\w*)\s*=(?!=)|(get[A-Z]\w*)\s*\(\s*\)\s*\.\s*(?:" + _COLLECTION_CHANGE
+                               + r"\s*\(|set[A-Z]\w*\s*\())", body):
+            v, setter = sm_.group(1), sm_.group(2)
+            if v in ("this", "super") or not self._managed(mask, a + sm_.start(), v, setter):
+                continue
+            attr = setter[3].lower() + setter[4:] if setter else sm_.group(3)
+            if attr and self._transient(self.saves.origin(mask, a + sm_.start(), v)[1] or self._type(mask, a + sm_.start(), v), attr):
+                continue
+            return f"{v}.{setter + '()' if setter else sm_.group(3) + ' =' if sm_.group(3) else sm_.group(4) + '() changed'}", []
+        for cm in re.finditer(r"\)\s*\.\s*(set[A-Z]\w*)\s*\(", body):           # repo.findById(id).get().setX(..)
+            start = max(body.rfind(c, 0, cm.start()) for c in ";{}") + 1
+            if self.setters.get(cm.group(1)) == {True} and _LOADED_RX.search(body[start:cm.start()]):
+                return f"{cm.group(1)}() on a loaded entity", []
+        for rm in re.finditer(r"(?<![\w$.])([\w$]+)\s*::\s*([\w$]+)", body):     # em::remove, repo::save, this::rename
+            var, name = rm.group(1), rm.group(2)
+            typ = cls if var == "this" else self._type(mask, a + rm.start(), var) or (var if var in self.types else None)
+            if typ in _EM_TYPES and name in ("persist", "merge", "remove") or typ in self.types and self._repository(typ) and self._modifies(typ, name):
+                return f"{var}::{name}", []
+            calls += [(*y, y[2] != cls) for c in (self._closure(typ, False) if typ in self.types else ()) for (c2, m2, _), ys in self.methods.items()
+                      if c2 == c and m2 == name for y in ys]
+        for cm in _CALL_RX.finditer(body):
+            name, pos = cm.group("name"), a + cm.start()
+            if name in _NO_METHOD or name in ("this", "super"):
+                continue
+            before = mask[max(a, pos - 120):pos]
+            if re.search(r"\bnew\s+(?:[\w$]+\s*\.\s*)*$", before):
+                continue
+            if name == "executeUpdate":
+                return "executeUpdate()", []
+            rm = _CALL_RECEIVER_RX.search(before) if before.rstrip().endswith(".") else None
+            var = rm and rm.group("var")
+            if rm and not var:
+                if name in ("persist", "merge", "remove") and rm.group("call") and _EM_NAME_RX.match(rm.group("call")):
+                    return f"{name}()", []
+                continue                              # a call on the result of another one: its type is not known
+            typ = None
+            if var in ("this", "super"):
+                var = None
+            if var:
+                typ = self._type(mask, pos, var) or (var if var in self.types else None)
+                if typ in _EM_TYPES or not typ and _EM_NAME_RX.match(var):
+                    if name in ("persist", "merge", "remove", "save", "update", "saveOrUpdate", "delete"):
+                        return f"{name}()", []
+                    continue
+                if typ and re.search(r"Jdbc(?:Template|Operations|Client|Insert|Call)$", typ):
+                    if name in ("update", "batchUpdate", "execute", "executeBatch", "call"):
+                        return f"{var}.{name}()", []
+                    continue
+                if self._repository(typ) or not typ and re.search(r"repo(?:sitory)?$", var, re.I):
+                    if typ in self.types and self._modifies(typ, name) or typ not in self.types and re.match(r"(?:save|delete|remove)(?![a-z])", name):
+                        return f"{var}.{name}()", []
+                    if typ not in self.types:
+                        continue
+                if name in ("copyProperties", "map", "updateValue"):           # fills its last / second argument
+                    args = _call_arguments(mask, cm.end() + a - 1)
+                    if len(args) > 1 and re.fullmatch(r"[\w$]+", args[1]) and self._managed(mask, pos, args[1], None):
+                        return f"{name}(.., {args[1]})", []
+                if typ in self.types and self.types[typ]["entity"] and not self._managed(mask, pos, var, None):
+                    continue
+                if typ not in self.types:
+                    continue
+            n = len(_call_arguments(mask, cm.end() + a - 1))
+            family = self._closure(typ, False) if typ else [cls]
+            got = [y for c in family for y in self.methods.get((c, name, n), ())]
+            got = got or [y for c in self._closure(typ or cls, True)[1:] for y in self.methods.get((c, name, n), ())]
+            calls += [(*y, bool(var) and y[2] != cls) for y in got]
+        return None, calls
+
+    def reason(self, mask: str, m, cls: str) -> str | None:
+        """The write that happens in the transaction of the method m, or None."""
+        start = (mask, m[0])
+        if start not in self._reasons:
+            graph, callers, todo = {}, {}, [(mask, m, cls)]
+            while todo:                               # everything the method reaches; each method is looked at once
+                y = todo.pop()
+                key = (y[0], y[1][0])
+                if key in graph or key in self._reasons:
+                    continue
+                direct, calls = self.facts(*y)
+                graph[key] = (direct, f"{y[2]}.{y[1][3].group('name')}()")
+                for mask2, m2, cls2, bean in calls:
+                    if bean and _OWN_TX_RX.search(m2[3].group("pre") + ("" if "@Transactional" in m2[3].group("pre") else self.types.get(cls2, {}).get("ann", ""))):
+                        continue                      # a transaction of its own
+                    callers.setdefault((mask2, m2[0]), []).append(key)
+                    todo.append((mask2, m2, cls2))
+            queue = [(k, d) for k, d in graph.items() if d[0]] + [(k, self._reasons[k]) for k in callers if self._reasons.get(k)]
+            for k in graph:
+                self._reasons[k] = None
+            for k, found in queue:                    # from the writers back to their callers
+                if self._reasons.get(k) and k in graph and self._reasons[k] is not found:
+                    continue
+                self._reasons[k] = found
+                queue += [(c, found) for c in callers.get(k, ()) if not self._reasons.get(c)]
+        got = self._reasons[start]
+        return got and got[0] + ("" if got[1] == f"{cls}.{m[3].group('name')}()" else f" in {got[1]}")
+
+
+def _without_read_only(args: str) -> str:
+    """The arguments of @Transactional without readOnly = true, with their parentheses."""
+    kept = [x for x in split_top_level(args) if not re.fullmatch(r"readOnly\s*=\s*true", x.strip())]
+    return f"({', '.join(kept)})" if kept else ""
+
+
+def _read_only_annotations(root: Path) -> set[str]:
+    """The project's own annotations that stand for @Transactional(readOnly = true)."""
+    out = set()
+    for p in java_sources(root):
+        t = read(p) or ""
+        if "@interface" in t and _READ_ONLY_RX.search(t):
+            m = re.search(r"@(?:[\w.]+\.)?Transactional\s*\([^()]*\breadOnly\s*=\s*true\b[^()]*\)[^{};]*@interface\s+(\w+)", java_code_mask(t))
+            out |= {m.group(1)} if m else set()
+    return out
+
+
+def _fix_read_only_advice(root: Path, writes: _Writes, changes: list[str], todo: list[str]):
+    """<tx:method name="get*" read-only="true"/>: the methods it covers that write get an entry of their own - Spring takes
+    the entry with the exact name first."""
+    for p in walk(root):
+        if p.suffix != ".xml" or "/target/" in p.as_posix() or "/build/" in p.as_posix():
+            continue
+        t = read(p) or ""
+        if "read-only" not in t or not re.search(r"<(?:\w+:)?attributes\b", t):
+            continue
+        edits = []
+        for am in re.finditer(r"<((?:\w+:)?)attributes\b[^>]*>(.*?)</\1attributes>", t, re.S):
+            entries = [(m, dict(re.findall(r"([\w-]+)\s*=\s*\"([^\"]*)\"", m.group(0)))) for m in re.finditer(r"<(?:\w+:)?method\b[^>]*?/?>", am.group(2))]
+            names = [e.get("name", "") for _, e in entries]
+            for name in sorted({k[1] for k in writes.methods}):
+                hit = max((k for k, n in enumerate(names) if fnmatch.fnmatchcase(name, n)), key=lambda k: (names[k] == name, len(names[k])), default=None)
+                if hit is None or entries[hit][1].get("read-only") != "true":
+                    continue
+                why = next(((y, w) for (c, m, _), ys in writes.methods.items() if m == name for y in ys
+                            if not writes.types[c]["entity"] and not writes.types[c]["interface"] and re.search(r"@(?:[\w.]+\.)?(?:Service|Component|Named|Stateless)\b|Service|Manager|Facade|Bean|Impl", writes.types[c]["ann"] + c)
+                            and "private" not in y[1][3].group("pre") and (w := writes.reason(*y))), None)
+                if not why:
+                    continue
+                m, attrs = entries[hit]
+                at = am.start(2) + m.start()
+                if names[hit] == name:
+                    edits.append((at, at + len(m.group(0)), re.sub(r"\s*\bread-only\s*=\s*\"true\"", "", m.group(0))))
+                else:
+                    own = re.sub(r"\s*\bread-only\s*=\s*\"true\"", "", m.group(0)).replace(f'"{names[hit]}"', f'"{name}"', 1)
+                    ls = t.rfind("\n", 0, at) + 1
+                    edits.append((at, at, own + ("\n" + t[ls:at] if not t[ls:at].strip() else "")))
+                changes.append(f"{rel(p, root)}:{_line_of(t, at)}: {why[0][2]}.{name}() writes ({why[1]}) - no read-only transaction for it: Spring does "
+                               f"not flush one with Hibernate, OpenJPA stored the change")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+
+
+def fix_read_only_transactions(root: Path) -> tuple[list[str], list[str]]:
+    """@Transactional(readOnly = true) on methods that write: readOnly goes (from the method, or the method gets a
+    @Transactional of its own when the class or interface says it). Methods that only read keep it."""
+    changes: list[str] = []
+    todo: list[str] = []
+    own_annotations = _read_only_annotations(root)
+    if not any(_READ_ONLY_RX.search(t) or "read-only" in t or "setReadOnly" in t for t in
+               (read(p) or "" for p in walk(root) if p.suffix in (".java", ".xml") and "/target/" not in p.as_posix())):
+        return changes, todo
+    writes = _Writes(root)
+    ann_rx = re.compile(r"@(?:[\w.]+\.)?(Transactional" + "".join("|" + a for a in sorted(own_annotations)) + r")\b\s*(\()?")
+    edits: dict[Path, list] = {}
+
+    def annotation(mask: str, start: int, prefix: str):
+        """(start, end, arguments) of the @Transactional in the prefix of a member that starts at start, or None."""
+        am = ann_rx.search(prefix)
+        if not am:
+            return None
+        a = start + am.start()
+        if am.group(1) != "Transactional":
+            return a, start + am.start() + len(am.group(0).split("(")[0].rstrip()), "readOnly = true"
+        if not am.group(2):
+            return a, start + am.start(1) + len(am.group(1)), ""
+        c = _match_close(mask, start + am.end() - 1)
+        return a, c + 1, mask[start + am.end():c]
+
+    def rewritten(t: str, span) -> str:
+        """The annotation at span without readOnly."""
+        raw = t[span[0]:span[1]]
+        if "Transactional" not in raw.split("(", 1)[0].rsplit(".", 1)[-1] or raw.split("(", 1)[0].lstrip("@").rsplit(".", 1)[-1] in own_annotations:
+            return "@Transactional"
+        head, _, args = raw.partition("(")
+        return head.rstrip() + _without_read_only(args[:-1])
+    for name, info in writes.types.items():
+        p, mask = info["path"], info["mask"]
+        if info["entity"] or not (_READ_ONLY_RX.search(mask) or own_annotations and ann_rx.search(mask)):
+            continue
+        t = read(p) or ""
+        cm = next(c for c in _variables(mask).classes if c[:2] == info["body"])
+        head = annotation(mask, mask.rfind(cm[3], 0, info["body"][0]), cm[3]) if cm[3] else None
+        head = head if head and _READ_ONLY_RX.search(head[2]) else None
+        repository = writes._repository(name)
+        for i, j in _member_prefixes(mask):
+            if not info["body"][0] < i < info["body"][1] or _variables(mask).cls(i)[2] != name:
+                continue
+            hm = re.compile(rf"(?:{_GENERIC}\s*)?[\w$.]+(?:\s*{_GENERIC})?(?:\s*\[\s*\])*\s+(\w+)\s*\(").match(mask, j)
+            if not hm or re.search(r"\bprivate\b", mask[i:j]):
+                continue
+            own = annotation(mask, i, mask[i:j])
+            if own and not _READ_ONLY_RX.search(own[2]) or not own and not head:
+                continue
+            n = len(split_top_level(mask[hm.end():_match_close(mask, hm.end() - 1)]))
+            if repository:
+                why = f"{hm.group(1)}()" if writes._modifies(name, hm.group(1)) else None
+            else:
+                targets = [y for c in (writes._closure(name, False) if info["interface"] else [name]) for y in writes.methods.get((c, hm.group(1), n), ())]
+                targets = [y for y in targets if info["interface"] or y[1][0] == j]
+                why = next((w for w in (writes.reason(*y) for y in targets) if w), None)
+            if not why:
+                continue
+            if own:
+                new = rewritten(t, own)
+                edits.setdefault(p, []).append((own[0], own[1], new))
+            else:
+                ls = t.rfind("\n", 0, i) + 1
+                ind = re.match(r"[ \t]*", t[ls:]).group(0)
+                new = rewritten(t, head)
+                edits.setdefault(p, []).append((i, i, new + (f"\n{ind}" if not t[ls:i].strip() else " ")))
+            changes.append(f"{rel(p, root)}:{_line_of(mask, i)}: {hm.group(1)}(): readOnly = true removed - it writes ({why}): Spring does not flush a "
+                           f"read-only transaction with Hibernate, OpenJPA stored the change")
+    for p, ed in edits.items():
+        t = _apply_edits(read(p) or "", ed)
+        if any(e[2].startswith("@Transactional") for e in ed) and not re.search(r"import\s+[\w.]+\.(?:Transactional|annotation\.\*)\s*;", t):
+            t = add_import(t, "org.springframework.transaction.annotation.Transactional")
+        write_file(p, t)
+    _fix_read_only_advice(root, writes, changes, todo)
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "setReadOnly" not in t:
+            continue
+        mask = java_code_mask(t)
+        for m in re.finditer(r"([\w$]+)\s*\.\s*setReadOnly\s*\(\s*true\s*\)", mask):
+            if re.search(r"Transaction(?:Template|Definition|Attribute)\b", mask) and not re.search(r"(?:query|q)$", m.group(1), re.I):
+                todo.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {m.group(1)}.setReadOnly(true): with Hibernate nothing is written in this "
+                            f"transaction (OpenJPA ignored the setting) - use it only for code that reads")
     return changes, todo
 
 
@@ -12828,11 +13447,31 @@ class EntityModel:
                             ids.append(None)
                         elif re.search(r"@(?:[\w.]+\.)?Id\b", ann):
                             ids.append(attr)
+                    if _MAPPING_ON_GETTER_RX.search(mask) and not any(_MAPPING_ON_GETTER_RX.search(a) for a in anns.values()):
+                        self._from_getters(t, mask, fields, anns, ids)
                 # the classes of a file share one dict (only read later); a name declared in two files gets both
                 self.fields[name] = {**self.fields[name], **fields} if name in self.fields else fields
                 self.anns[name] = {**self.anns[name], **anns} if name in self.anns else anns
                 if ids:                              # a second @Id or an @EmbeddedId: composite
                     self.ids[name] = ids[0] if len(ids) == 1 and ids[0] is not None and name not in self.ids else None
+
+    @staticmethod
+    def _from_getters(t: str, mask: str, fields: dict, anns: dict, ids: list) -> None:
+        """Property access: the mapping annotations are on the getters."""
+        for _, name, _ in _annotated_classes(mask):
+            for m in (_class_parts(t, mask, name) or {"methods": ()})["methods"]:
+                gm = re.fullmatch(r"(?:get|is)([A-Z]\w*)", m["name"])
+                tm = re.search(r"([\w.]+(?:\s*<[^()]*>)?(?:\s*\[\s*\])*)\s+" + re.escape(m["name"]) + r"\s*\(\s*\)", m["head"]) if gm else None
+                if not tm or not _MAPPING_ON_GETTER_RX.search(m["ann"]):
+                    continue
+                attr, ann = gm.group(1)[0].lower() + gm.group(1)[1:], t[m["start"]:m["start"] + len(m["ann"].strip())]
+                temporal = re.search(r"@Temporal\s*\(\s*(?:TemporalType\.)?(\w+)", ann)
+                anns[attr] = ann
+                fields[attr] = (tm.group(1).replace(" ", ""), temporal.group(1) if temporal else None)
+                if re.search(r"@(?:[\w.]+\.)?EmbeddedId\b", ann):
+                    ids.append(None)
+                elif re.search(r"@(?:[\w.]+\.)?Id\b", ann):
+                    ids.append(attr)
 
     def field(self, cls: str, name: str):
         seen = set()
@@ -12881,11 +13520,12 @@ class EntityModel:
 
 def _jpql_aliases(query: str, model: EntityModel) -> dict:
     aliases = {}
-    for m in re.finditer(r"\bfrom\s+([\w.]+)\s+(?:as\s+)?(\w+)", query, re.I):
-        ent = m.group(1).rsplit(".", 1)[-1]
-        cls = model.entity.get(ent) or (ent if ent in model.fields else None)
-        if cls and m.group(2).lower() not in ("where", "join", "left", "inner", "order", "group"):
-            aliases[m.group(2)] = cls
+    for rx in (r"\b(?:from|update)\s+([\w.]+)\s+(?:as\s+)?(\w+)", r",\s*([A-Za-z_][\w.]*)\s+(?:as\s+)?(\w+)"):
+        for m in re.finditer(rx, query, re.I):       # after a comma: another range variable (from A a, B b)
+            ent = m.group(1).rsplit(".", 1)[-1]
+            cls = model.entity.get(ent) or (ent if ent in model.fields and rx[0] == "\\" else None)
+            if cls and m.group(2).lower() not in ("where", "join", "left", "right", "inner", "cross", "order", "group", "set", "from"):
+                aliases.setdefault(m.group(2), cls)
     # joins may refer to aliases declared before them: resolve in order, twice for forward references
     for _ in range(2):
         for m in re.finditer(r"\bjoin\s+(?:fetch\s+)?(\w+(?:\.\w+)+)\s+(?:as\s+)?(\w+)", query, re.I):
@@ -15606,6 +16246,255 @@ def fix_entity_dates(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+_UTIL_DATE = r"(?:java\.util\.)?Date"
+
+
+def _uses_util_date(t: str) -> bool:
+    """Does `Date` mean java.util.Date in this source?"""
+    imps = java_imports(t)
+    return "java.sql.Date" not in imps and ("java.util.Date" in imps or "java.util.*" in imps)
+
+
+def _date_items(query: str, model: "EntityModel") -> tuple[list[int], list[tuple[str, int, list[int]]]]:
+    """The select items of a JPQL query that are java.util.Date attributes: (their positions, [(class, number of arguments,
+    positions of the dates)] of the constructor expressions)."""
+    q = _mask_jpql_strings(query)
+    sel = _jpql_select_list(q)
+    if not sel:
+        return [], []
+    aliases = _jpql_aliases(query, model)
+
+    def is_date(item: str) -> bool:
+        m = re.fullmatch(r"(?:(?:min|max)\s*\(\s*)?(\w+(?:\.\w+)+)\s*\)?(?:\s+(?:as\s+)?\w+)?", item.strip(), re.I)
+        ft = model.path_type(aliases, m.group(1)) if m else None
+        return bool(ft and (ft[0] == "java.util.Date" or ft[0] == "Date" and ft[1]))
+    plain, ctors = [], []
+    for n, (a, b) in enumerate(_item_spans(q[sel[0]:sel[1]], sel[0])):
+        item = q[a:b]
+        cm = re.match(r"new\s+([\w.$]+)\s*\(", item, re.I)
+        if cm:
+            o = cm.end() - 1
+            args = split_top_level(item[cm.end():_match_close(item, o)])
+            dates = [i for i, x in enumerate(args) if is_date(x)]
+            if dates:
+                ctors.append((re.split(r"[.$]", cm.group(1))[-1], len(args), dates))
+        elif is_date(item):
+            plain.append(n)
+    return plain, ctors
+
+
+def _plain_date(var: str) -> str:
+    return f"{var} == null ? null : new Date({var}.getTime())"
+
+
+def _date_constructor_edits(t: str, name: str, n: int, dates: list[int]) -> list:
+    """The constructor name(n arguments) a query calls stores java.util.Date copies of its date arguments. With Lombok's
+    constructor the getters return them."""
+    mask = java_code_mask(t)
+    parts = _class_parts(t, mask, name)
+    if not parts or not _uses_util_date(t):
+        return []
+    edits, found = [], False
+    for ct in parts["ctors"]:
+        o = mask.index("(", ct["start"] + mask[ct["start"]:].index(ct["head"][:20]))
+        params = split_top_level(mask[o + 1:_match_close(mask, o)])
+        if len(params) != n or ct["open"] is None or not all(re.fullmatch(rf"(?:@[\w.]+\s+)*(?:final\s+)?{_UTIL_DATE}\s+\w+", params[i].strip()) for i in dates):
+            continue
+        found = True
+        for i in dates:
+            v = params[i].split()[-1]
+            for m in re.finditer(rf"(?<=[=(,])\s*\b{re.escape(v)}\b\s*(?=[;,)])", mask[ct["open"]:ct["close"]]):
+                a = ct["open"] + m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+                edits.append((a, a + len(v), _plain_date(v)))
+    if found or parts["ctors"] and not re.search(r"@(?:lombok\.)?AllArgsConstructor\b", mask):
+        return edits
+    if not re.search(r"@(?:lombok\.)?(?:AllArgsConstructor|Value)\b", mask):
+        return []
+    fields = [f for f in parts["fields"] if "static" not in f["mods"] and not ("final" in f["mods"] and f["init"])]
+    if len(fields) != n:
+        return []
+    have = {m["name"]: m for m in parts["methods"]}
+    ind, unit = _indent_of(t, parts["start"], parts["end"])
+    for i in dates:
+        f = fields[i]
+        getter = "get" + f["var"][:1].upper() + f["var"][1:]
+        if not re.fullmatch(_UTIL_DATE, f["type"]):
+            continue
+        if getter in have:
+            m = have[getter]
+            rm = re.search(rf"\breturn\s+(?:this\s*\.\s*)?({re.escape(f['var'])})\s*;", mask[m["open"]:m["close"]]) if m["open"] is not None else None
+            if rm:
+                edits.append((m["open"] + rm.start(1), m["open"] + rm.end(1), _plain_date(f["var"])))
+        elif re.search(r"@(?:lombok\.)?(?:Data|Value|Getter)\b", mask):
+            edits.append(_member_at_end(t, parts["end"], f"{ind}public {f['type']} {getter}() {{\n{ind}{unit}return {_plain_date(f['var'])};\n{ind}}}"))
+    return edits
+
+
+def _date_value_methods(t: str, sites: list[int]) -> tuple[list, set, list]:
+    """@Query methods that return a date (Date / Optional<Date> / List<Date>): (edits, imports, names) - the method becomes a
+    default method that returns java.util.Date copies, the query moves to nameValue(..)."""
+    mask = java_code_mask(t)
+    taken = set(re.findall(r"\b(\w+)\s*\(", mask))
+    edits, imports, done = [], set(), []
+    for at in sites:
+        sig = _method_signature(t, mask, at)
+        if not sig:
+            continue
+        start, ret_start, name, o, _, end, params = sig
+        ret = " ".join(re.sub(r"\b(?:public|abstract)\s+", "", t[ret_start:o]).rsplit(name, 1)[0].split())
+        rm = re.fullmatch(rf"(?:(?:java\.util\.)?(Optional|List|Collection)\s*<\s*)?({_UTIL_DATE})\s*>?", ret)
+        new = name + "Value"
+        if not rm or rm.group(2) == "Date" and not _uses_util_date(t) or new in taken \
+                or name.endswith("Value") and re.search(rf"\bdefault\s[^;{{}}]*\b{name[:-5]}\s*\(", mask):
+            continue
+        taken.add(new)
+        date = rm.group(2)
+        ls = t.rfind("\n", 0, start) + 1
+        ind = re.match(r"[ \t]*", t[ls:]).group(0)
+        unit = "\t" if ind.startswith("\t") else "    "
+        call = f"{new}({', '.join(p[3] for p in params)})"
+        if rm.group(1) == "Optional":
+            body = f"{ind}{unit}return {call}.map(value -> new {date}(value.getTime()));\n"
+        elif rm.group(1):
+            body = f"{ind}{unit}return {call}.stream().map(value -> value == null ? null : new {date}(value.getTime())).collect(Collectors.toList());\n"
+            imports.add("java.util.stream.Collectors")
+        else:
+            var = "value" if "value" not in {p[3] for p in params} else "result"
+            body = f"{ind}{unit}{date} {var} = {call};\n{ind}{unit}return {var} == null ? null : new {date}({var}.getTime());\n"
+        plain = ", ".join(re.sub(r"\s+", " ", re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*", "", t[a:b])).strip() for a, b, *_ in params)
+        edits.append((start, end, f"default {ret} {name}({plain}) {{\n{ind}{unit}// Hibernate returns java.sql.Date/Timestamp\n{body}{ind}}}\n\n"
+                                  f"{ind}{t[start:ret_start]}{ret} {new}{t[o:end]}"))
+        done.append(f"{name}()")
+    return edits, imports, done
+
+
+def _date_single_results(t: str, mask: str, util: bool, sites) -> list:
+    """`return (Date) em.createQuery("select max(o.placed) ..").getSingleResult();` -> Optional.ofNullable(..).map(new Date)."""
+    edits = []
+    for at, plain in sites:
+        if plain != [0]:
+            continue
+        a = max(mask.rfind(ch, 0, at) for ch in ";{}") + 1
+        b = mask.find(";", at)
+        m = re.match(r"\s*(?:return\b|(?:final\s+)?[\w.$]+\s+\w+\s*=(?!=)|(?:this\s*\.\s*)?\w+\s*=(?!=))\s*", mask[a:b]) if b != -1 else None
+        if not m or not re.search(r"\.\s*getSingleResult\s*\(\s*\)\s*$", mask[a:b]) or not re.match(r"[\w$(]", mask[a + m.end():]):
+            continue
+        expr = t[a + m.end():b].rstrip()
+        cm = re.match(rf"\(\s*({_UTIL_DATE})\s*\)", expr)
+        km = re.search(rf"\b({_UTIL_DATE})\s*\.\s*class\s*\)", expr)
+        typ = (cm or km).group(1) if cm or km else None
+        if not typ or typ == "Date" and not util:
+            continue
+        meth = _variables(mask).method(at)
+        used = set(re.findall(r"\w+", mask[meth[0]:meth[2]] if meth else mask))
+        v = next(x for x in ("date", "value", "dbDate", "queryDate") if x not in used or x == "queryDate")
+        edits.append((a + m.end(), a + m.end() + len(expr), f"Optional.ofNullable({expr}).map({v} -> new {typ}({v}.getTime())).orElse(null)"))
+    return edits
+
+
+def fix_projected_dates(root: Path) -> tuple[list[str], list[str]]:
+    """java.util.Date attributes in a select list (`select new Dto(o.no, o.placed)`, `select o.no, o.placed`): OpenJPA returns
+    java.util.Date, Hibernate java.sql.Date / Time / Timestamp - toInstant() of a java.sql.Date throws, JSON and toString()
+    differ, a Timestamp never equals a Date. The constructor and the code that reads the rows store a java.util.Date."""
+    changes, todo = [], []
+    if not any(re.search(r"\bDate\b", read(p) or "") and _ENTITY_ANN_RX.search(read(p) or "") for p in java_sources(root, main_only=True)):
+        return changes, todo
+    model = EntityModel(root)
+    days = any(re.sub(r"^java\.util\.", "", typ) == "Date" and temporal in ("DATE", "TIME") for fs in model.fields.values() for typ, temporal in fs.values())
+    ctors, by_method = {}, {}
+    rows: dict[Path, list] = {}                       # source -> [(position of the query, date positions)]
+    values: dict[Path, list] = {}                     # source -> [position of a @Query that returns a date]
+    for p, _, sites in _all_query_files(root, r"\bselect\b"):
+        for s in sites:
+            if s["kind"] == "count":
+                continue
+            plain, new = _date_items(s["query"], model)
+            for name, n, dates in new:
+                ctors.setdefault((name, n), set()).update(dates)
+            if s["kind"] == "repository" and s.get("name") and re.search(r"\bObject\s*\[", s.get("ret") or ""):
+                by_method.setdefault(s["name"], []).append(plain)
+            elif s["kind"] == "repository" and plain == [0] and re.search(rf"\b{_UTIL_DATE}\b(?:\s*>)?\s*$", s.get("ret") or ""):
+                values.setdefault(p, []).append(s["ann"][0])
+            elif s["kind"] == "query" and p.suffix == ".java":
+                rows.setdefault(p, []).append((s["ann"][0], plain))
+    names = {n for n, _ in ctors}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if names and names & set(re.findall(r"\b(?:class|record)\s+(\w+)", t)):
+            edits, what = [], []
+            for (name, n), dates in sorted(ctors.items()):
+                got = _date_constructor_edits(t, name, n, sorted(dates)) if re.search(rf"\bclass\s+{name}\b", t) else []
+                edits += got
+                what += [name] if got else []
+            if edits:
+                t = _apply_edits(t, sorted(set(edits)))
+                write_file(p, t)
+                changes.append(f"{rel(p, root)}: {', '.join(what)}: the dates of the query result are stored as java.util.Date - Hibernate passes "
+                               f"java.sql.Date/Timestamp (toInstant() fails, equals and JSON differ)")
+        if p in values:
+            edits, imports, done = _date_value_methods(t, values[p])
+            if edits:
+                t = _with_imports(_apply_edits(t, edits), imports)
+                write_file(p, t)
+                changes.append(f"{rel(p, root)}: {', '.join(done)}: returns java.util.Date - Hibernate returns java.sql.Date/Timestamp (toInstant() "
+                               f"fails, equals and JSON differ)")
+        if not re.search(r"\(\s*(?:java\.util\.)?Date\s*\)|\bDate\s*\.\s*class\b|toInstant", t):
+            continue
+        mask, edits, lines = java_code_mask(t), [], []
+        util = _uses_util_date(t)
+        singles = _date_single_results(t, mask, util, rows.get(p, ()))
+        edits += singles
+        lines += [_line_of(t, e[0]) for e in singles]
+        cast = re.compile(r"(?:(?<=[=(,])|(?<=\breturn)|(?<=->))\s*\(\s*(" + _UTIL_DATE + r")\s*\)\s*(\w+)\s*\[\s*(\d+)\s*\]\s*(?=[;,)])")
+        if (p in rows or by_method) and cast.search(mask):
+            for h in _method_heads(mask):
+                a, b = h.end() - 1, _block_end(mask, h.end())
+                got = [d for at, d in rows.get(p, ()) if a < at < b]
+                got += [d for name, ds in by_method.items() if re.search(rf"\.\s*{name}\s*\(", mask[a:b]) for d in ds]
+                if not got:
+                    continue
+                for m in cast.finditer(mask, a, b):
+                    if m.group(1) == "Date" and not util or not all(int(m.group(3)) in d for d in got):
+                        continue
+                    k = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+                    if mask[k - 1] == "(" and mask[m.end():m.end() + 1] == ")" and not re.search(r"[\w$]\s*$", mask[a:k - 1]):
+                        continue                      # ((Date) row[1]).getTime(): works with every date
+                    row = f"{m.group(2)}[{m.group(3)}]"
+                    edits.append((k, m.end(3) + mask[m.end(3):].index("]") + 1, f"{row} == null ? null : new {m.group(1)}((({m.group(1)}) {row}).getTime())"))
+                    lines.append(_line_of(t, k))
+        if edits:
+            t = _apply_edits(t, sorted(set(edits)))
+            write_file(p, add_import(t, "java.util.Optional") if singles else t)
+            changes.append(f"{rel(p, root)}: line {', '.join(map(str, sorted(set(lines))))}: dates of the query result read as java.util.Date - Hibernate "
+                           f"returns java.sql.Date/Timestamp (toInstant() fails, equals and JSON differ)")
+    if days:
+        getters = {k for k, v in _getter_types(root).items() if re.fullmatch(_UTIL_DATE, v)}
+        for p in java_sources(root, main_only=True):
+            t = read(p) or ""
+            if "toInstant" not in t:
+                continue
+            mask, edits = java_code_mask(t), []
+            util, x = _uses_util_date(t), _variables(mask)
+            for m in re.finditer(r"(?<![\w$.)\]])((?:[\w$]+(?:\s*\(\s*\))?\s*\.\s*)*?)([\w$]+)(\s*\(\s*\))?\s*\.\s*toInstant\s*\(\s*\)", mask):
+                if m.group(3):
+                    ok = m.group(2) in getters
+                elif re.sub(r"\s", "", m.group(1)) not in ("", "this."):
+                    ok = False
+                else:
+                    meth = x.method(m.start())
+                    decl = [d for d in x.declared.get(m.group(2), ()) if meth and meth[0] <= d[0] < m.start()]
+                    at = decl[-1][0] if decl else next((d[0] for d in x.declared.get(m.group(2), ()) if x.method(d[0]) is None), None)
+                    ok = at is not None and bool(re.match(rf"java\.util\.Date\b|Date\b" if util else r"java\.util\.Date\b", mask[at:]))
+                if ok:
+                    e = m.end(3) if m.group(3) else m.end(2)
+                    edits.append((m.start(), m.end(), f"Instant.ofEpochMilli({t[m.start():e]}.getTime())"))
+            if edits:
+                write_file(p, add_import(_apply_edits(t, edits), "java.time.Instant"))
+                changes.append(f"{rel(p, root)}: {len(edits)}x date.toInstant() -> Instant.ofEpochMilli(date.getTime()) - a query result of Hibernate "
+                               f"can be a java.sql.Date, whose toInstant() throws UnsupportedOperationException")
+    return changes, todo
+
+
 _COPY_OF = {"List": "ArrayList", "Collection": "ArrayList", "Set": "LinkedHashSet", "SortedSet": "TreeSet", "Map": "LinkedHashMap",
             "SortedMap": "TreeMap", "Iterable": "ArrayList"}
 _ANY_COLLECTION_RX = re.compile(r"^(?:java\.util\.)?(List|Set|Collection|SortedSet|Map|SortedMap)\s*<.*>$", re.S)
@@ -16130,8 +17019,8 @@ def fix_ddl_foreign_keys(root: Path) -> tuple[list[str], list[str]]:
     if any(re.search(r"ForeignKeys\s*=\s*true", v, re.I) for k, v in original_openjpa_settings(root).items() if "Synchronize" in k):
         return [], []
     key = "hibernate.hbm2ddl.default_constraint_mode"
-    if not _persistence_module(root) or any(key in (read(p) or "") for p in walk(root)
-                                            if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java")):
+    if not _persistence_module(root) or any(key in (read(p) or "") for p in walk(root) if p.name not in SEMANTICS_CLASSES
+                                            and p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java")):
         return [], []
     state = read_state(root)
     if state.get("no_foreign_keys"):
@@ -16515,6 +17404,991 @@ def _missing_refs_null(root: Path) -> bool:
                for p in java_sources(root, main_only=True))
 
 
+# --- a reference that may point to a missing row: queries by its id use the foreign key column ---
+
+_KEY_TYPES = {"Long", "Integer", "Short", "String", "BigDecimal", "BigInteger", "UUID"}
+_AT = r"@(?:[\w.]+\.)?"
+
+
+class _ReferenceKeys:
+    """The foreign key column of a reference as an attribute of its own (`custId` for `cust`): one the class already has, or
+    a new one that is only read."""
+
+    def __init__(self, root: Path, model: "EntityModel"):
+        self.root, self.model, self.prop = root, model, _property_access_classes(root)
+        self.classes = {name: (p, head) for p, _, _, head, name in _managed_classes(root)}
+        self.overridden, self.built, self.fields_visible = set(), set(), False
+        for p in java_sources(root):
+            t = read(p) or ""
+            for _, _, args in annotation_spans(t, "AssociationOverride") if "AssociationOverride" in t else ():
+                self.overridden.add((unquote_java(ann_attr(args, "name")) or "").rsplit(".", 1)[-1])
+            for m in re.finditer(r"\bnew\s+([A-Z]\w*)\s*\(\s*[^)\s]|\b([A-Z]\w*)\s*::\s*new\b", t):
+                self.built.add(m.group(1) or m.group(2))
+            self.fields_visible = self.fields_visible or bool(re.search(r"\bPropertyAccessor\s*\.\s*(?:FIELD|ALL)\b", t))
+        self.found: dict[tuple, str | None] = {}
+        self.new: dict[str, dict] = {}                # class -> {attribute: (reference, type, column)}
+
+    def _chain(self, cls: str) -> list[str]:
+        out = []
+        while cls and cls not in out:
+            out.append(cls)
+            cls = self.model.parent.get(cls)
+        return out
+
+    def of(self, cls: str | None, ref: str, exact: bool = False) -> str | None:
+        """The attribute for the key column of cls.ref; exact: it has to be called like the derived queries call it (refId)."""
+        key = (cls, ref, exact)
+        if key not in self.found:
+            self.found[key] = self._find(cls, ref, exact) if cls else None
+        return self.found[key]
+
+    def _find(self, cls: str, ref: str, exact: bool) -> str | None:
+        model, ann, ft = self.model, self.model.annotations(cls, ref), self.model.field(cls, ref)
+        if not ft or ref in self.overridden or not re.search(_AT + r"(?:ManyToOne|OneToOne)\b", ann) or re.search(
+                r"\bmappedBy\b|" + _AT + r"(?:JoinTable|JoinFormula|JoinColumnsOrFormulas|MapsId|PrimaryKeyJoinColumns?|Id|Transient)\b", ann):
+            return None
+        target = ft[0].rsplit(".", 1)[-1]
+        rid = model.id_of(target)
+        it, ia = (model.field(target, rid), model.annotations(target, rid)) if rid else (None, "")
+        typ = _PRIMITIVE_BOX.get(it[0], it[0]).rsplit(".", 1)[-1] if it else None
+        if typ not in _KEY_TYPES or re.search(_AT + r"(?:Convert|Type|Enumerated|Temporal|Lob|JdbcTypeCode)\b", ia):
+            return None
+        idc = next((ann_attr(a, "name") for _, _, a in annotation_spans(ia, "Column")), None) or f'"{rid}"'
+        joins = [a for _, _, a in annotation_spans(ann, "JoinColumn")]
+        if len(joins) > 1 or joins and ann_attr(joins[0], "table"):
+            return None
+        rc = ann_attr(joins[0], "referencedColumnName") if joins else None
+        if rc and rc.strip('" ').upper() != idc.strip('" ').upper():
+            return None                               # not the id: x.ref.id needs the row
+        column = ann_attr(joins[0], "name") if joins else None
+        if not column:
+            if unquote_java(idc) is None:
+                return None
+            column = f'"{ref}_{unquote_java(idc)}"'
+        norm = lambda c: re.sub(r"\s", "", c).strip('"').upper()
+        chain, name = self._chain(cls), ref + rid[0].upper() + rid[1:]
+        for c in chain:
+            for attr, a in model.anns.get(c, {}).items():
+                ca = next((ann_attr(x, "name") for _, _, x in annotation_spans(a, "Column")), None)
+                at = model.field(c, attr)[0]
+                if ca and norm(ca) == norm(column) and _PRIMITIVE_BOX.get(at, at).rsplit(".", 1)[-1] == typ and (attr == name or not exact) \
+                        and not re.search(_AT + r"(?:Transient|Convert|Type|Enumerated|Temporal|Id)\b", a):
+                    return attr                       # the class maps the column already
+        dc = next((c for c in chain if ref in self._own_fields(c)), None)
+        if not dc or dc not in self.classes:
+            return None
+        if self.new.get(dc, {}).get(name):
+            return name
+        family = {c for c in model.fields if dc in self._chain(c)} | set(chain)
+        if any(name in self._own_fields(c) for c in family):
+            return None
+        if dc in self.built and re.search(_AT + r"(?:AllArgsConstructor|Value)\b", self.classes[dc][1]):
+            return None                               # one more field, one more constructor argument
+        self.new.setdefault(dc, {})[name] = (ref, typ, column)
+        return name
+
+    def _own_fields(self, cls: str) -> dict:
+        """The fields a class declares itself (the model knows all fields of a file for each of its classes)."""
+        if cls not in self.classes:
+            return {}
+        cache = self.__dict__.setdefault("_fields", {})
+        if cls not in cache:
+            t = read(self.classes[cls][0]) or ""
+            parts = _class_parts(t, java_code_mask(t), cls)
+            cache[cls] = {f["var"]: f for f in parts["fields"]} if parts else {}
+        return cache[cls]
+
+    def has_metamodel(self, cls: str) -> bool:
+        """A metamodel class (Cust_) among the sources: it would not know the new attribute."""
+        return any(p.stem == cls + "_" for p in java_sources(self.root))
+
+    def write(self) -> list[str]:
+        """Add the new attributes to their classes."""
+        changes = []
+        for cls, attrs in sorted(self.new.items()):
+            p, head = self.classes[cls]
+            t = read(p) or ""
+            mask, persistence, imports = java_code_mask(t), persistence_pkg(t), set()
+            parts = _class_parts(t, mask, cls)
+            ind, _ = _indent_of(t, parts["start"], parts["end"])
+            has = lambda *names: re.search(_AT + rf"(?:{'|'.join(names)})\b", head)
+            extra = []
+            if has("Data", "Value", "Getter"):
+                extra.append("@Getter(AccessLevel.NONE)")
+                imports |= {"lombok.Getter", "lombok.AccessLevel"}
+            if has("Data", "Setter"):
+                extra.append("@Setter(AccessLevel.NONE)")
+                imports |= {"lombok.Setter", "lombok.AccessLevel"}
+            if has("Data", "Value", "EqualsAndHashCode") and "onlyExplicitlyIncluded" not in head:
+                extra.append("@EqualsAndHashCode.Exclude")
+                imports.add("lombok.EqualsAndHashCode")
+            if has("Data", "Value", "ToString") and "onlyExplicitlyIncluded" not in head:
+                extra.append("@ToString.Exclude")
+                imports.add("lombok.ToString")
+            if re.search(r"\bXmlAccessType\s*\.\s*FIELD\b|XmlAccessorType\s*\(\s*(?:value\s*=\s*)?FIELD\b", head):
+                extra.append("@XmlTransient")
+                imports.add(("jakarta" if "jakarta.xml.bind" in t else "javax") + ".xml.bind.annotation.XmlTransient")
+            if self.fields_visible or has("JsonAutoDetect"):
+                extra.append("@JsonIgnore")
+                imports.add("com.fasterxml.jackson.annotation.JsonIgnore")
+            access = ""
+            if cls in self.prop:
+                access = "@Access(AccessType.FIELD)\n" + ind
+                imports |= {persistence + ".Access", persistence + ".AccessType"}
+            edits = []
+            for name, (ref, typ, column) in sorted(attrs.items()):
+                f = next(x for x in parts["fields"] if x["var"] == ref)
+                eol = t.find("\n", f["end"])
+                at = eol if eol != -1 and not mask[f["end"] + 1:eol].strip() else f["end"] + 1
+                edits.append((at, at, f"\n\n{ind}/** The column of {{@link #{ref}}} for queries by the id, read only - they also find a reference to a missing row. */\n"
+                                      f"{ind}{access}@Column(name = {column}, insertable = false, updatable = false)\n"
+                              + (f"{ind}{' '.join(extra)}\n" if extra else "") + f"{ind}private {typ} {name};"))
+                if typ in ("BigDecimal", "BigInteger", "UUID"):
+                    imports.add({"UUID": "java.util.UUID"}.get(typ, f"java.math.{typ}"))
+            new = _apply_edits(t, edits)
+            for imp in sorted(imports | {persistence + ".Column"}):
+                new = add_import(new, imp)
+            write_file(p, new)
+            changes.append(f"{rel(p, self.root)}: {cls}.{', '.join(sorted(attrs))}: the foreign key column as a read-only attribute, for queries by the id "
+                           f"of a reference that may point to a missing row (Hibernate joins such a reference and loses the row, OpenJPA did not)")
+        return changes
+
+
+def _key_path(model: "EntityModel", keys: _ReferenceKeys, cls: str | None, parts: list[str], exact: bool = False) -> tuple[str | None, bool]:
+    """(the attribute for the key, by id) when the path a.b.ref or a.b.ref.id from cls ends in a reference or its id; by id: the
+    id itself was given. (None, ..) for every other path."""
+    owners = []
+    for part in parts:
+        ft = model.field(cls, part) if cls else None
+        if not ft:
+            return None, False
+        owners.append((cls, part))
+        cm = _COLLECTION_RX.match(ft[0])
+        cls = (cm.group(1) if cm else ft[0]).rsplit(".", 1)[-1]
+    entities = set(model.entity.values())
+    if cls in entities and not cm:
+        return keys.of(*owners[-1], exact), False
+    if len(owners) > 1 and owners[-1][0] in entities and parts[-1] == model.id_of(owners[-1][0]):
+        c, ref = owners[-2]
+        if not _COLLECTION_RX.match(model.field(c, ref)[0]):
+            return keys.of(c, ref, exact), True
+    return None, False
+
+
+_JPQL_CLAUSE_RX = re.compile(r"[()]|(?<![\w.:])(select|from|where|group\s+by|having|order\s+by|on|set|when|then|else|end)\b(?!\s*\.)", re.I)
+
+
+def _jpql_clauses(q: str) -> list[tuple[int, str, int]]:
+    """[(position, clause that starts there, number of the select / update / delete it belongs to)] of a masked JPQL query. The
+    condition of a `case when` counts as `when`; behind it the clause around it goes on."""
+    out, stack, cur, n = [(0, "", 0)], [], ("", 0), 0
+    for m in _JPQL_CLAUSE_RX.finditer(q):
+        word = re.sub(r"\s+", " ", (m.group(1) or "").lower())
+        if m.group(0) == "(":
+            stack.append(cur)
+            if re.match(r"\(\s*select\b", q[m.start():m.start() + 40], re.I):
+                n += 1
+                cur = ("", n)
+        elif m.group(0) == ")":
+            cur = stack.pop() if stack else cur
+        elif word == "when":
+            stack.append(cur)                         # until its `then`
+            cur = ("when", cur[1])
+        elif word == "then":
+            cur = stack.pop() if stack and cur[0] == "when" else cur
+        elif word in ("else", "end"):
+            continue
+        else:
+            cur = (word, cur[1])
+        out.append((m.start(), *cur))
+    return out
+
+
+# functions whose argument OpenJPA selects through a join; in any other expression (`+`, case, concat, nullif, ...) it reads the column
+_JOINING_FUNCTIONS = {"count", "max", "min", "sum", "avg", "abs", "sqrt", "upper", "lower", "length", "coalesce"}
+
+
+def _selected_as_it_is(q: str, a: int, b: int, lo: int, hi: int) -> bool:
+    """Is the path q[a:b] a value of the item q[lo:hi] - on its own, in a constructor or in a function that OpenJPA joins for?"""
+    while True:
+        left, right = q[lo:a].rstrip(), q[b:hi].lstrip()
+        left = re.sub(r"(?:^|(?<=[\s(]))distinct$", "", left, flags=re.I).rstrip()
+        if not left and (not right or re.fullmatch(r"(?:as\s+)?\w+", right, re.I)):
+            return True
+        if left[-1:] not in ("(", ",") or right[:1] not in (")", ","):
+            return False
+        depth, k = 0, lo + len(left) - 1              # the bracket around it and the name in front of the bracket
+        while k >= lo and not (q[k] == "(" and depth == 0):
+            depth += (q[k] == ")") - (q[k] == "(")
+            k -= 1
+        close = _match_close(q, k) if k >= lo else -1
+        if close == -1 or close >= hi:
+            return False
+        fm = re.search(r"(?:\bnew\s+([\w.]+)|(?<![\w.])(\w+))\s*$", q[lo:k], re.I)
+        if fm and fm.group(2) and fm.group(2).lower() not in _JOINING_FUNCTIONS | {"distinct"}:
+            return False
+        a, b = lo + fm.start() if fm and (fm.group(1) or fm.group(2).lower() != "distinct") else k, close + 1
+
+
+def _projected_references(q: str, model: "EntityModel", aliases: dict) -> dict[tuple[int, str], list[tuple[int, int, str, str]]]:
+    """{(query number, `x.ref`): [(start, end, attribute of the id, clause)]}: the ids of references a query selects or groups by.
+    OpenJPA joins such a reference with an inner join: no row without it."""
+    starts, out, entities = _jpql_clauses(q), {}, set(model.entity.values())
+    at = [x[0] for x in starts]
+    for m in _PATH_RX.finditer(q):
+        k = bisect.bisect_right(at, m.start()) - 1
+        _, clause, n = starts[k]
+        alias, *parts = m.group(1).split(".")
+        if clause not in ("select", "group by") or alias not in aliases or len(parts) < 2:
+            continue
+        ft = model.path_type({alias: aliases[alias]}, ".".join([alias] + parts[:-1]))
+        target = ft[0].rsplit(".", 1)[-1] if ft and not _COLLECTION_RX.match(ft[0]) else None
+        if target not in entities or parts[-1] != model.id_of(target):
+            continue
+        first = next(x for x in starts if x[2] == n and x[1] == clause)
+        lo = first[0] + len(re.match(r"select|group\s+by", q[first[0]:], re.I).group(0))
+        hi = next((x[0] for x in starts if x[0] > m.start() and (x[2] == n and x[1] != clause or x[2] != n and q[x[0]] == ")")), len(q.rstrip()))
+        item = next(((x, y) for x, y in _item_spans(q[lo:hi], lo) if x <= m.start() < y), None)
+        if item and (clause == "group by" and item == m.span(1) or _selected_as_it_is(q, *m.span(1), *item)):
+            out.setdefault((n, m.group(1).rsplit(".", 1)[0]), []).append((m.start(), m.end(), parts[-1], clause))
+    return out
+
+
+def _key_query_edits(query: str, model: "EntityModel", keys: _ReferenceKeys) -> tuple[list, list[str]]:
+    """`x.ref.id` -> `x.refId`, `x.ref is [not] null` -> `x.refId is [not] null` in the conditions and the order of a JPQL query."""
+    q = _mask_jpql_strings(query)
+    aliases = starts = None
+    edits, what = [], []
+    for m in _PATH_RX.finditer(q):
+        if starts is None:
+            aliases, starts = _jpql_aliases(query, model), _jpql_clauses(q)
+            joined, at = {x for x in _projected_references(q, model, aliases)}, [x[0] for x in starts]
+        _, clause, n = starts[bisect.bisect_right(at, m.start()) - 1]
+        alias, *parts = m.group(1).split(".")
+        if clause in ("", "from", "set") or alias not in aliases:
+            continue
+        null = re.match(r"\s+is\s+(?:not\s+)?null\b", q[m.end():], re.I)
+        if (n, m.group(1).rpartition(".")[0]) in joined or null and (n, m.group(1)) in joined or not null and len(parts) < 2:
+            continue                                  # a selected id: every row has the reference anyway
+        key, by_id = _key_path(model, keys, aliases[alias], parts)
+        if not key or not by_id and not null:
+            continue
+        new = ".".join([alias] + parts[:-2 if by_id else -1] + [key])
+        edits.append((m.start(), m.end(), new))
+        what.append(f"`{m.group(1)}` -> `{new}`")
+    return edits, list(dict.fromkeys(what))
+
+
+def _projected_key_edits(query: str, model: "EntityModel", only_left: bool = False) -> tuple[list, list[str]]:
+    """`select x.ref.id from X x` -> `select x_ref.id from X x join x.ref x_ref`: with OpenJPA the rows without the reference are not in
+    the result, Hibernate reads the foreign key column and returns them with null - `y.id not in (select x.ref.id ..)` finds nothing.
+    only_left: only where the query has a left join of the reference (with not-found=ignore Hibernate joins by itself, but reuses that one)."""
+    q = _mask_jpql_strings(query)
+    aliases = _jpql_aliases(query, model)
+    refs = _projected_references(q, model, aliases)
+    if not refs:
+        return [], []
+    starts, qp = _jpql_clauses(q), _QueryPaths(query, model, False)
+    depth, d = [], 0
+    for ch in q:
+        depth.append(d)
+        d += (ch == "(") - (ch == ")")
+    used, edits, what = {x.lower() for x in re.findall(r"\w+", q)}, [], []
+    joins = {}                                        # position -> joins to add there
+    for (n, ref), uses in refs.items():
+        steps = qp.steps(ref, whole=True)
+        if steps and steps[0] and qp.required(ref, steps[0]):
+            continue
+        first = {}
+        for x in starts:
+            if x[2] == n and x[1]:
+                first.setdefault(x[1], x[0])
+        if "from" not in first or "select" not in first:
+            continue
+        level = depth[first["from"]]
+        if level and re.search(r"(?<!not)\s+in\s*\(\s*$", q[:first["select"]], re.I) and not re.search(r"\bnot\b", q[:first["select"]], re.I):
+            continue                                  # `x in (.., null)`: null changes nothing
+        after = [x[0] for x in starts if x[0] > first["from"] and (x[2] == n and x[1] not in ("from", "on") or x[2] != n and q[x[0]] == ")" and depth[x[0]] <= level)]
+        end = min(after, default=len(q))
+        text = q[first["from"]:end]
+        root = re.escape(ref.split(".", 1)[0])
+        left = re.search(rf"\bleft\s+(?:outer\s+)?join\s+(?:fetch\s+)?{re.escape(ref)}(?![\w.])", text, re.I)
+        inner = re.search(rf"(?:^|[^\w\s]|\w)\s+(?:inner\s+)?join\s+(?:fetch\s+)?{re.escape(ref)}(?![\w.])",
+                          re.sub(r"\b(?:left|right)\s+(?:outer\s+)?join\s+(?:fetch\s+)?[\w.]+", " x ", text, flags=re.I), re.I)
+        decl = re.search(rf"[\w.]+\s+(?:as\s+)?{root}(?![\w.])", text)
+        if inner or only_left and not left or not decl:
+            continue
+        items = _item_spans(q[first["select"] + 6:first["from"]], first["select"] + 6)
+        if len(uses) == 1 and uses[0][3] == "select" and len(items) == 1 and not left and re.fullmatch(
+                rf"\s*(?:count|max|min|sum|avg)\s*\(\s*(?:distinct\s+)?{re.escape(ref)}\.\w+\s*\)\s*(?:(?:as\s+)?\w+\s*)?",
+                q[items[0][0]:items[0][1]], re.I):
+            continue                                  # one aggregate over the ids: null does not count anyway
+        rid = uses[0][2]
+        if "where" in first and not left:             # `where x.ref.id = :id and ..`: no row without the reference anyway
+            stop = min((x[0] for x in starts if x[0] > first["where"] and (x[2] == n and x[1] != "where" and depth[x[0]] == level
+                                                                           or x[2] != n and q[x[0]] == ")" and depth[x[0]] <= level)), default=len(q))
+            cond = "".join(ch if depth[first["where"] + k] == level else " " for k, ch in enumerate(q[first["where"]:stop]))
+            path = rf"(?<![\w.]){re.escape(ref)}\.{rid}(?![\w.])"
+            if not re.search(r"\bor\b", cond, re.I) and re.search(
+                    rf"{path}\s*(?:=|<|>|!=|in\b|not\s+in\b|between\b|like\b|is\s+not\s+null\b)|[=<>]\s*{path}(?!\s*[-+*/])", cond, re.I):
+                continue
+        # behind the range variable and its joins
+        comma = next((k for k in range(decl.end(), len(text)) if text[k] == "," and depth[first["from"] + k] == level), len(text.rstrip()))
+        at = first["from"] + len(text[:comma].rstrip())
+        alias = ref.replace(".", "_")
+        while alias.lower() in used:
+            alias += "_"
+        used.add(alias.lower())
+        for m in re.finditer(rf"(?<![\w.:#]){re.escape(ref)}\.{rid}" + _NOT_A_PATH, q):
+            if starts[max(i for i, x in enumerate(starts) if x[0] <= m.start())][2] == n:
+                edits.append((m.start(), m.end(), f"{alias}.{rid}"))
+        joins[at] = joins.get(at, "") + f" {'JOIN' if q[first['from']:first['from'] + 4].isupper() else 'join'} {ref} {alias}"
+        what.append(f"`{ref}.{rid}` through `join {ref} {alias}`")
+    return edits + [(at, at, text) for at, text in joins.items()], what
+
+
+_DERIVED_METHOD_RX = re.compile(r"(find|read|get|query|search|stream|count|exists|delete|remove)(\w*?)By([A-Z]\w*)")
+
+
+def _derived_path(model: "EntityModel", cls: str | None, prop: str) -> list[str] | None:
+    """The attributes of a derived query's property as Spring Data reads it: CustId -> [custId] or [cust, id], Cust_Id -> [cust, id]."""
+    if "_" in prop:
+        out = []
+        for part in prop.split("_"):
+            sub = _derived_path(model, cls, part) if part else None
+            if not sub:
+                return None
+            out += sub
+            for name in sub:
+                ft = model.field(cls, name)
+                cm = _COLLECTION_RX.match(ft[0])
+                cls = (cm.group(1) if cm else ft[0]).rsplit(".", 1)[-1]
+        return out
+    name = prop[:1].lower() + prop[1:]
+    if model.field(cls, name):
+        return [name]
+    for k in range(len(prop) - 1, 0, -1):
+        if prop[k].isupper():
+            ft = model.field(cls, prop[:1].lower() + prop[1:k])
+            if ft:
+                cm = _COLLECTION_RX.match(ft[0])
+                sub = _derived_path(model, (cm.group(1) if cm else ft[0]).rsplit(".", 1)[-1], prop[k:])
+                if sub:
+                    return [prop[:1].lower() + prop[1:k]] + sub
+    return None
+
+
+def _derived_pieces(name: str) -> tuple[str, list, str] | None:
+    """findTop3ByCustIdInOrNoOrderByNo -> ('findTop3By', [('CustId', 'In', ''), 'Or', ('No', '', '')], 'OrderByNo')."""
+    m = _DERIVED_METHOD_RX.fullmatch(name)
+    if not m:
+        return None
+    pred, _, order = re.sub(r"OrderBy(?=[A-Z])", "\x00", m.group(3), count=1).partition("\x00")
+    out = []
+    for k, piece in enumerate(re.split(r"((?:And|Or)(?=[A-Z]))", pred)):
+        if k % 2:
+            out.append(piece)
+            continue
+        im = re.search(r"(?:AllIgnoreCase|AllIgnoringCase|IgnoreCase|IgnoringCase)$", piece)
+        body = piece[:im.start()] if im else piece
+        op = next((s for s, _ in _DERIVED_OPS if body.endswith(s) and len(body) > len(s)), "")
+        out.append((body[:len(body) - len(op)], op, im.group(0) if im else ""))
+    return f"{m.group(1)}{m.group(2)}By", out, f"OrderBy{order}" if order else ""
+
+
+def _selected_argument(mask: str, i: int) -> bool:
+    """Is position i an argument of select(..), multiselect(..), groupBy(..) - on its own or in an aggregate?"""
+    for _ in range(8):
+        o = _open_paren_around(mask, i, annotation=False)
+        nm = re.search(r"(\w+)\s*$", mask[max(0, o - 60):o]) if o else None
+        if nm and nm.group(1) in ("select", "multiselect", "groupBy", "construct", "tuple", "array"):
+            return True
+        if not nm or nm.group(1) not in ("count", "countDistinct", "max", "min", "sum", "avg", "greatest", "least", "coalesce", "asList", "of"):
+            return False
+        i = o - 1                                     # outside of this bracket
+    return False
+
+
+def _in_projection(mask: str, a: int, b: int) -> bool:
+    """Is the criteria path mask[a:b] selected or grouped by - directly or through a variable?"""
+    if _selected_argument(mask, a):
+        return True
+    start = max(mask.rfind(c, 0, a) for c in ";{}") + 1
+    v = re.match(r"\s*(?:final\s+)?[\w.]+(?:\s*<[^;=]*>)?\s+(\w+)\s*=(?!=)[^;(]*$", mask[start:a])
+    if not v or not re.match(r"\s*;", mask[b:]):
+        return False
+    end = _block_end(mask, b)
+    return any(_selected_argument(mask, b + u.start()) for u in re.finditer(rf"(?<![\w$.]){v.group(1)}(?![\w$])", mask[b:end]))
+
+
+def _criteria_projection_edits(t: str, mask: str, model: "EntityModel") -> tuple[list, list[str]]:
+    """cq.select(root.get("ref").get("id")) -> root.join("ref").get("id"): OpenJPA joins a reference whose id is selected or grouped by."""
+    edits, what = [], []
+    entities = set(model.entity.values())
+    for m in re.finditer(r'(?<![\w$.])(\w+)\s*\.\s*(get)\s*\(\s*("(\w+)"|(\w+)_\s*\.\s*(\w+))\s*\)\s*\.\s*(?:<[\w.]+>\s*)?get\s*\(\s*("(\w+)"|\w+_\s*\.\s*(\w+))\s*\)', t):
+        if mask[m.start(2):m.end(2)] != "get":
+            continue
+        ref, rid = m.group(4) or m.group(6), m.group(8) or m.group(9)
+        dm = re.match(r"(?:[\w.]+\.)?(?:Root|From|(?:List|Set|Map|Collection)?Join)\s*<(.*)>$", _declared_type(mask[:m.start()], m.group(1)) or "")
+        cls = split_top_level(dm.group(1))[-1].strip().rsplit(".", 1)[-1] if dm else None
+        ft = model.field(cls, ref) if cls in entities else None
+        target = ft[0].rsplit(".", 1)[-1] if ft else None
+        if target not in entities or rid != model.id_of(target) or not _in_projection(mask, m.start(), m.end()) or re.search(
+                r"\boptional\s*=\s*false\b|\bnullable\s*=\s*false\b", model.annotations(cls, ref)):
+            continue
+        edits.append((m.start(2), m.end(2), "join"))
+        what.append(f"{m.group(1)}.get({m.group(3)}) -> {m.group(1)}.join({m.group(3)})")
+    return edits, list(dict.fromkeys(what))
+
+
+def _criteria_key_edits(t: str, mask: str, model: "EntityModel", keys: _ReferenceKeys, repositories: dict[str, str]) -> tuple[list, list[str]]:
+    """Criteria API and Sort: get("ref").get("id") -> get("refId"), get("ref").isNull() -> get("refId").isNull(), "ref.id" as a sort
+    property -> "refId" - for the entities this source works with."""
+    edits, what, known = [], [], None
+    entities = set(model.entity.values())
+
+    def attribute(ref: str, rid: str | None) -> str | None:
+        nonlocal known
+        if known is None:
+            words = set(re.findall(r"\b[A-Z]\w*", mask))
+            known = {c for c in entities if c in words} | {e for r, e in repositories.items() if r in words}
+        owners = [c for c in sorted(known) for ft in [model.field(c, ref)] if ft and ft[0].rsplit(".", 1)[-1] in entities]
+        names = {keys.of(c, ref, True) if rid is None or rid == model.id_of(model.field(c, ref)[0].rsplit(".", 1)[-1]) else None for c in owners}
+        return names.pop() if len(names) == 1 else None
+    get = r"\s*\.\s*(?:(<[\w.]+>)\s*)?get\s*\(\s*"
+    for m in re.finditer(get + r'"(\w+)"\s*\)' + get + r'"(\w+)"\s*\)', t):
+        name = attribute(m.group(2), m.group(4)) if (mask[m.start():m.start() + 1].strip() or mask[m.start():].lstrip()[:1] == ".") and \
+            not _in_projection(mask, m.start(), m.end()) else None
+        if name:
+            edits.append((m.start(), m.end(), f'.{m.group(3) or ""}get("{name}")'))
+            what.append(f'get("{m.group(2)}").get("{m.group(4)}") -> get("{name}")')
+    done = [e[:2] for e in edits]
+    for m in re.finditer(get + r"(\w+)_\s*\.\s*(\w+)\s*\)" + get + r"(\w+)_\s*\.\s*(\w+)\s*\)", mask):
+        cls, ref, target, rid = m.group(2), m.group(3), m.group(5), m.group(6)
+        name = keys.of(cls, ref, True) if cls in entities and model.id_of(target) == rid and not keys.has_metamodel(cls) and \
+            not _in_projection(mask, m.start(), m.end()) else None
+        if name:
+            edits.append((m.start(), m.end(), f".{m.group(4) or ''}get({cls}_.{name})"))
+            what.append(f"get({cls}_.{ref}).get({target}_.{rid}) -> get({cls}_.{name})")
+    nulls = r"(?=\s*\.\s*is(?:Not)?Null\s*\(\s*\))"
+    for m in list(re.finditer(r'\bget\s*\(\s*"(\w+)"\s*\)' + nulls, t)) + list(re.finditer(
+            r'(?<=[(\s])(?:cb|builder|criteriaBuilder|\w*[bB]uilder)\s*\.\s*is(?:Not)?Null\s*\(\s*\w+\s*\.\s*(get\s*\(\s*"(\w+)"\s*\))\s*\)', t)):
+        ref, (a, b) = (m.group(1), m.span()) if m.re.groups == 1 else (m.group(2), m.span(1))
+        if not mask[a:a + 3].strip() or any(x <= a < y for x, y in done):
+            continue
+        name = attribute(ref, None)
+        if name:
+            edits.append((a, b, f'get("{name}")'))
+            what.append(f'get("{ref}").is(Not)Null -> get("{name}")')
+    if re.search(r"\b(?:Sort|PageRequest|PageableDefault|SortDefault)\b", mask):
+        for m in re.finditer(r'"(\w+)\.(\w+)"', t):
+            before = mask[:m.start()].rstrip()[-1:]
+            stmt = mask[max(mask.rfind(c, 0, m.start()) for c in ";{}") + 1:m.start()]
+            if before in ("(", ",", "=", "{") and re.search(r"\bSort\s*\.\s*by\s*\(|\bOrder\s*\.\s*(?:asc|desc|by)\s*\(|\bnew\s+(?:Sort\s*\.\s*)?Order\s*\(|\bPageRequest\s*\.\s*of\s*\("
+                                                                r"|@(?:[\w.]+\.)?(?:PageableDefault|SortDefault)\s*\(", stmt):
+                name = attribute(m.group(1), m.group(2))
+                if name:
+                    edits.append((m.start(), m.end(), f'"{name}"'))
+                    what.append(f'sort by "{m.group(1)}.{m.group(2)}" -> "{name}"')
+    return edits, list(dict.fromkeys(what))
+
+
+def _key_delegate(t: str, sig, name: str, plain: list[str], args: list[str], declare: list[str] | None) -> tuple[int, int, str]:
+    """The method becomes a default method that calls `name(args)`; declare: the parameters of `name` when it has to be declared."""
+    ann_start, ret_start, old, o, c, end, _ = sig
+    mask = java_code_mask(t)
+    ls = t.rfind("\n", 0, ann_start) + 1
+    ind = re.match(r"[ \t]*", t[ls:]).group(0)
+    unit = "\t" if ind.startswith("\t") else "    "
+    kept, moved, k, anns = [], [], 0, t[ann_start:ret_start]
+    while k < len(anns):                              # @Transactional, @Override and @Deprecated belong to the method itself
+        am = re.match(r"\s*@[\w.]+", anns[k:])
+        if not am:
+            break
+        e = k + am.end()
+        pm = re.match(r"\s*\(", mask[ann_start + e:ret_start])
+        if pm:
+            e = _match_close(mask, ann_start + e + pm.end() - 1) + 1 - ann_start
+        (kept if re.search(_AT + r"(?:Transactional|Override|Deprecated)\b", am.group(0)) else moved).append(anns[k:e].strip())
+        k = e
+    ret = " ".join(re.sub(r"\b(?:public|abstract)\s+", "", t[ret_start:o]).rsplit(old, 1)[0].split())
+    text = "".join(f"{a}\n{ind}" for a in (kept if declare is not None else kept + moved)) + f"default {ret} {old}({', '.join(plain)}) {{\n" \
+        f"{ind}{unit}{'' if ret == 'void' else 'return '}{name}({', '.join(args)});\n{ind}}}"
+    if declare is not None:
+        text += f"\n\n{ind}" + "".join(f"{a}\n{ind}" for a in moved) + f"{ret} {name}({', '.join(declare)});"
+    return ann_start, end, text
+
+
+def _plain_parameters(t: str, params) -> list[str]:
+    return [" ".join(re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*", "", t[a:b]).split()) for a, b, *_ in params]
+
+
+def _key_repository_edits(t: str, model: "EntityModel", keys: _ReferenceKeys) -> tuple[list, list[str], bool]:
+    """Derived queries by the id of a reference (findByCustId, ..OrderByCustId): Spring Data takes the attribute custId as soon as the
+    entity has it, only findByCust_Id has to be called without the underscore. (edits, notes, any such method)"""
+    mask = java_code_mask(t)
+    entity = _repository_entity(mask)
+    if not entity or entity not in model.fields:
+        return [], [], False
+    edits, notes, taken, some = [], [], set(re.findall(r"\b(\w+)\s*\(", mask)), False
+    for i, _ in _member_prefixes(mask):
+        sig = _method_signature(t, mask, i)
+        d = _derived_pieces(sig[2]) if sig else None
+        if not d or re.search(_AT + r"Query\b", mask[sig[0]:sig[1]]) or re.search(r"\b(?:default|static)\b", t[sig[1]:sig[3]]):
+            continue
+        head, pieces, order = d
+        named = list(pieces)
+        for k, piece in enumerate(pieces):
+            if isinstance(piece, str):
+                continue
+            path = _derived_path(model, entity, piece[0])
+            key, by_id = _key_path(model, keys, entity, path, True) if path else (None, False)
+            some = some or bool(key and by_id)
+            if key and by_id and "_" in piece[0] and piece[0].rsplit("_", 1)[-1].lower() == path[-1].lower():
+                named[k] = (piece[0].rsplit("_", 1)[0] + piece[0].rsplit("_", 1)[1],) + piece[1:]
+        for om in re.finditer(r"(\w+?)(?:Asc|Desc)(?=[A-Z]|$)|(\w+)$", order[len("OrderBy"):]):
+            path = _derived_path(model, entity, om.group(1) or om.group(2))
+            key, by_id = _key_path(model, keys, entity, path, True) if path else (None, False)
+            some = some or bool(key and by_id)
+        if named != pieces:
+            new = head + "".join(x if isinstance(x, str) else "".join(x) for x in named) + order
+            edits.append(_key_delegate(t, sig, new, _plain_parameters(t, sig[6]), [x[3] for x in sig[6]],
+                                       None if new in taken else [t[a:b].strip() for a, b, *_ in sig[6]]))
+            taken.add(new)
+            notes.append(f"{sig[2]}() -> {new}()")
+    return edits, notes, some
+
+
+def fix_projected_keys(root: Path) -> tuple[list[str], list[str]]:
+    """`select k.parent.id from Kid k`, also grouped by it or in a subquery: OpenJPA joins the parent (no row for a kid without one),
+    Hibernate takes the foreign key column and returns null for these rows (verified against OpenJPA 3.2 on 5.6/6.6/7.2). The join is
+    written into the query. References with not-found=ignore are joined by Hibernate as well - unless the query has a left join."""
+    changes, todo = [], []
+    model = missing = None
+    for p, t, sites in _all_query_files(root, r"\bselect\b"):
+        if model is None:
+            model, missing = EntityModel(root), _missing_refs_null(root)
+        edits = []
+        for s in sites:
+            qe, what = _projected_key_edits(s["query"], model, missing)
+            if not qe:
+                continue
+            fe, where = _site_edits(s, qe), f"{rel(p, root)}:{s['line']}"
+            if fe is None:
+                todo.append(f"{where}: JPQL {'; '.join(what)} needed - OpenJPA returns no row without the reference, Hibernate returns null for it")
+                continue
+            edits += fe
+            changes.append(f"{where}: JPQL {'; '.join(what)} - as in OpenJPA no row without the reference; Hibernate would return null for it")
+        if edits:
+            write_file(p, _apply_edits(t, sorted(set(edits))))
+    for p in java_sources(root, main_only=True) if not missing else ():
+        t = read(p) or ""
+        if not re.search(r"\b(?:multiselect|select|groupBy)\s*\(", t) or not re.search(r"\bget\s*\([^()]*\)\s*\.\s*(?:<[\w.]+>\s*)?get\s*\(", t):
+            continue
+        if missing is None:
+            model, missing = model or EntityModel(root), _missing_refs_null(root)
+            if missing:
+                break
+        fe, what = _criteria_projection_edits(t, java_code_mask(t), model)
+        if fe:
+            write_file(p, _apply_edits(t, fe))
+            changes.append(f"{rel(p, root)}: {'; '.join(what)} - as in OpenJPA no row without the reference; Hibernate would return null for it")
+    return changes, todo
+
+
+def _delete_by_key(root: Path) -> list[str]:
+    """deleteByCustId(id) after the customer was deleted: Spring Data 2.7/3.5 read the rows with a left join and find none any more -
+    they stay, without any message. With the key column as an attribute the method uses that (Boot 4 does so by itself)."""
+    model = keys = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\binterface\s+\w+[^{]*Repository\s*<", t) or not re.search(r"\b(?:delete|remove)\w*By[A-Z]\w*\s*\(", t):
+            continue
+        model = model or EntityModel(root)
+        keys = keys or _ReferenceKeys(root, model)
+        mask = java_code_mask(t)
+        entity = _repository_entity(mask)
+        for i, _ in _member_prefixes(mask) if entity in model.fields else ():
+            sig = _method_signature(t, mask, i)
+            d = _derived_pieces(sig[2]) if sig and re.match("delete|remove", sig[2]) and not re.search(_AT + r"Query\b", mask[sig[0]:sig[1]]) else None
+            for piece in d[1] if d else ():
+                path = _derived_path(model, entity, piece[0]) if isinstance(piece, tuple) and "_" not in piece[0] else None
+                if path and len(path) > 1:
+                    _key_path(model, keys, entity, path, True)
+    return keys.write() if keys else []
+
+
+def fix_reference_keys(root: Path) -> tuple[list[str], list[str]]:
+    """References that may point to a missing row (--openjpa-missing-references null, Hibernate's not-found=ignore): Hibernate joins
+    them for every `x.ref.id` - in a condition a row whose reference points to a missing row is not found, a `delete` by the id of a
+    parent that is gone deletes nothing, on 5.6 a bulk statement fails. OpenJPA used the foreign key column. The column becomes a
+    read-only attribute (custId for cust, or one the class has already), which JPQL, derived queries, criteria and sorts use instead
+    (verified on 5.6/6.6/7.2 against OpenJPA 3.2)."""
+    changes, todo = [], []
+    if not _missing_refs_null(root):
+        return _delete_by_key(root), todo
+    model = EntityModel(root)
+    keys = _ReferenceKeys(root, model)
+    out: dict[Path, tuple[list, list]] = {}
+    for p, t, sites in _all_query_files(root, r"\b(?:from|update)\s"):
+        for s in sites:
+            edits, what = _key_query_edits(s["query"], model, keys)
+            if not edits:
+                continue
+            fe, where = _site_edits(s, edits), f"{rel(p, root)}:{s['line']}"
+            if fe is None:
+                todo.append(f"{where}: JPQL {'; '.join(what)} needed - Hibernate joins a reference that may point to a missing row, OpenJPA used "
+                            f"the foreign key column")
+                continue
+            out.setdefault(p, ([], []))[0].extend(fe)
+            out[p][1].append(f"{where}: JPQL {'; '.join(what)}")
+    repositories = {}
+    for p in java_sources(root):
+        t = read(p) or ""
+        if re.search(r"\binterface\s+\w+[^{]*Repository\s*<", t):
+            entity = _repository_entity(java_code_mask(t))
+            if entity:
+                repositories[p.stem] = entity
+    for p in java_sources(root):
+        t = read(p) or ""
+        if p.stem in repositories:
+            fe, what, _ = _key_repository_edits(t, model, keys)
+        elif re.search(r"\bget\s*\(\s*(?:\"\w+\"|\w+_\s*\.)|\bSort\b|\bPageableDefault\b", t):
+            fe, what = _criteria_key_edits(t, java_code_mask(t), model, keys, repositories)
+        else:
+            continue
+        if fe:
+            out.setdefault(p, ([], []))[0].extend(fe)
+            out[p][1].append(f"{rel(p, root)}: {'; '.join(what)}")
+    changes += keys.write()
+    for p, (edits, notes) in out.items():
+        write_file(p, _apply_edits(read(p) or "", sorted(set(edits))))
+        changes += [n + " - the foreign key column itself, as in OpenJPA; Hibernate joins the reference and loses rows without or with a missing "
+                        "target" for n in notes]
+    return changes, todo
+
+
+_ENTITY_OPS = {"": 1, "Is": 1, "Equals": 1, "Not": 1, "IsNot": 1, "In": 2, "IsIn": 2, "NotIn": 2, "IsNotIn": 2, "IsNull": 0, "Null": 0, "IsNotNull": 0, "NotNull": 0}
+_COLLECTION_PARAM_RX = re.compile(r"(?:java\.util\.)?(Collection|List|Set|Iterable)\s*<\s*(?:\?\s*extends\s+)?([\w.]+)\s*>")
+
+
+def _id_getter(model: "EntityModel", keys: _ReferenceKeys, cls: str) -> str | None:
+    """`getId` when the entity has a public getter for its simple id."""
+    rid = model.id_of(cls)
+    if not rid:
+        return None
+    name = "get" + rid[0].upper() + rid[1:]
+    for c in keys._chain(cls):
+        if c in keys.classes:
+            p, head = keys.classes[c]
+            t = read(p) or ""
+            if re.search(rf"\bpublic\s+[\w.]+\s+{name}\s*\(\s*\)", t):
+                return name
+            if rid in keys._own_fields(c) and (re.search(_AT + r"(?:Data|Getter)\b", head) or re.search(_AT + r"Getter\b(?!\s*\(\s*(?:AccessLevel\.)?(?!PUBLIC))",
+                                                                                                        keys._own_fields(c)[rid]["ann"])):
+                return name
+    return None
+
+
+def _entity_comparison_sites(query: str, model: "EntityModel", keys: _ReferenceKeys) -> dict[str, list | None]:
+    """parameter -> [(start, end of `x.ref`, the key's path, start, end of the parameter, in a list, class)] for the parameters that are only
+    compared with references (None: also used for something else)."""
+    q, aliases, out = _mask_jpql_strings(query), None, {}
+    for m in _PARAM_REF_RX.finditer(q):
+        key, before, after, hit = m.group(1) or m.group(2), q[:m.start()], q[m.end():], None
+        lm = re.search(_JPQL_PATH + r"\s*(?:=|<>|!=|(?:not\s+)?in\s*\(?)\s*$", before, re.I)
+        rm = re.match(r"\s*(?:=|<>|!=)\s*([A-Za-z_]\w*(?:\.\w+)+)(?=" + _JPQL_ENDS + ")", after, re.I) if re.search(_JPQL_STARTS, before, re.I) else None
+        a, b, path = (lm.start(1), lm.end(1), lm.group(1)) if lm and re.match(_JPQL_ENDS, after, re.I) else \
+            (m.end() + rm.start(1), m.end() + rm.end(1), rm.group(1)) if rm else (0, 0, "")
+        if path:
+            aliases = aliases if aliases is not None else _jpql_aliases(query, model)
+            alias, *parts = path.split(".")
+            name, by_id = _key_path(model, keys, aliases.get(alias), parts) if parts else (None, False)
+            if name and not by_id:
+                is_in = bool(lm and re.search(r"\bin\s*\(?\s*$", before, re.I))
+                hit = (a, b, ".".join([alias] + parts[:-1] + [name]), m.start(), m.end(), is_in, model.path_type(aliases, path)[0].rsplit(".", 1)[-1])
+        if hit and out.get(key, []) is not None:
+            out.setdefault(key, []).append(hit)
+        else:
+            out[key] = None
+    return out
+
+
+def _entity_id_of(value: str, cls: str, getter: str, is_in: bool, mask: str, at: int, meth: dict | None, keys: _ReferenceKeys,
+                  getters: dict[str, str]) -> str | None:
+    """Java expression for the id(s) of an entity (a list of entities) that a parameter was bound to; an id stays as it is (OpenJPA
+    compares a reference with an id as well). None where the type of the value is not certain."""
+    v, model = value.strip(), keys.model
+    simple = lambda typ: re.sub(r"<.*", "", typ or "").rsplit(".", 1)[-1]
+    is_entity = lambda typ: simple(typ) in keys._chain(cls) or cls in keys._chain(simple(typ))
+    id_type = _PRIMITIVE_BOX.get(model.field(cls, model.id_of(cls))[0], simple(model.field(cls, model.id_of(cls))[0]))
+    if re.fullmatch(r"-?\d+L?|\"(?:[^\"\\]|\\.)*\"", v):
+        return v
+    ref = re.fullmatch(r"(?:\w+\s*\.\s*)?(?:getReference|find)\s*\(\s*([\w.]+)\.class\s*,\s*([\w.]+(?:\(\))?)\s*\)", v)
+    if ref and not is_in:                             # em.getReference(Dep.class, id)
+        return ref.group(2) if is_entity(ref.group(1)) else None
+    if re.fullmatch(r"\w+", v) and v not in ("null", "this"):
+        typ = _declared_type(mask[:at], v)
+    elif re.fullmatch(r"\w+(?:\.\w+\(\))+", v):
+        typ = getters.get(re.search(r"(\w+)\(\)$", v).group(1))
+    else:
+        typ = cls if v == "this" and re.search(rf"\bclass\s+{re.escape(cls)}\b", mask) else None
+    if not typ:
+        return None
+    if is_in:
+        cm = _COLLECTION_PARAM_RX.fullmatch(typ.strip())
+        if not cm or cm.group(1) == "Iterable":
+            return None
+        return f"{v}.stream().map({cls}::{getter}).collect(Collectors.toList())" if is_entity(cm.group(2)) else \
+            v if simple(cm.group(2)) == id_type else None
+    if _PRIMITIVE_BOX.get(typ, simple(typ)) == id_type:
+        return v
+    if not is_entity(typ):
+        return None
+    before = mask[meth["open"]:at] if meth else ""
+    if v == "this" or not re.fullmatch(r"\w+", v) or re.search(
+            rf"(?<![\w$.]){re.escape(v)}\s*(?:\.|=\s*new\b|=[^;]*\borElseThrow\s*\()", before):
+        return f"{v}.{getter}()"
+    return f"{v} == null ? null : {v}.{getter}()"
+
+
+def _entity_repository_edits(t: str, model: "EntityModel", keys: _ReferenceKeys) -> tuple[list, list[str], set[str]]:
+    """findByCust(Cust c) and findByCustIsNull() compare the key: default methods that call findByCustId(..) / findByCustIdIsNull()."""
+    mask = java_code_mask(t)
+    entity = _repository_entity(mask)
+    if not entity or entity not in model.fields:
+        return [], [], set()
+    signature = lambda sig: (" ".join(t[sig[1]:sig[3]].rsplit(sig[2], 1)[0].split()), [re.sub(r"\s", "", x[2]) for x in sig[6]])
+    sigs = [x for i, _ in _member_prefixes(mask) for x in [_method_signature(t, mask, i)] if x]
+    declared: dict[str, list] = {}
+    for sig in sigs:
+        declared.setdefault(sig[2], []).append((*signature(sig), t[sig[0]:sig[1]].strip()))
+    taken, edits, notes, imports = set(re.findall(r"\b(\w+)\s*\(", mask)), [], [], set()
+    for sig in sigs:
+        d = _derived_pieces(sig[2])
+        if not d or re.search(_AT + r"Query\b", mask[sig[0]:sig[1]]) or re.search(r"\b(?:default|static)\b", t[sig[1]:sig[3]]):
+            continue
+        head, pieces, order = d
+        named, params, args, at, ok = list(pieces), list(sig[6]), [x[3] for x in sig[6]], 0, True
+        decl = [t[a:b].strip() for a, b, *_ in params]
+        types = [re.sub(r"\s", "", x[2]) for x in params]
+        for k, piece in enumerate(pieces):
+            if isinstance(piece, str):
+                continue
+            prop, op, ic = piece
+            path = _derived_path(model, entity, prop)
+            key, by_id = _key_path(model, keys, entity, path, True) if path else (None, False)
+            n = dict(_DERIVED_OPS).get(op, 1)
+            n = 1 if n == 3 else n
+            if key and not by_id and op in _ENTITY_OPS and not ic:
+                target = model.path_type({"x": entity}, ".".join(["x"] + path))[0].rsplit(".", 1)[-1]
+                rid, getter = model.id_of(target), _id_getter(model, keys, target)
+                typ = _PRIMITIVE_BOX.get(model.field(target, rid)[0], model.field(target, rid)[0]).rsplit(".", 1)[-1]
+                named[k] = (prop + rid[0].upper() + rid[1:], op, ic)
+                if _ENTITY_OPS[op]:
+                    x = params[at] if at < len(params) else None
+                    cm = _COLLECTION_PARAM_RX.fullmatch(x[2]) if x else None
+                    if not x or not getter or (cm.group(2) if cm else x[2]).rsplit(".", 1)[-1] != target or bool(cm) != (_ENTITY_OPS[op] == 2):
+                        ok = False
+                        break
+                    name = x[3] + ("Ids" if cm else "Id")
+                    decl[at] = f"Collection<{typ}> {name}" if cm else f"{typ} {name}"
+                    types[at] = f"Collection<{typ}>" if cm else typ
+                    v = "e" if x[3] != "e" else "x"
+                    args[at] = (f"{x[3]}.stream().map({target}::{getter}).collect(Collectors.toList())" if cm and cm.group(1) != "Iterable" else
+                                f"StreamSupport.stream({x[3]}.spliterator(), false).map({target}::{getter}).collect(Collectors.toList())" if cm else
+                                f"{x[3]} == null ? null : {x[3]}.{getter}()")
+                    imports |= {"java.util.Collection", "java.util.stream.Collectors"} | ({"java.util.stream.StreamSupport"} if cm.group(1) == "Iterable" else set()) if cm else set()
+                    if typ in ("BigDecimal", "BigInteger", "UUID"):
+                        imports.add({"UUID": "java.util.UUID"}.get(typ, f"java.math.{typ}"))
+                    del v
+            at += n
+        if not ok or named == pieces:
+            continue
+        new = head + "".join(x if isinstance(x, str) else "".join(x) for x in named) + order
+        moved = re.sub(_AT + r"(?:Transactional|Override|Deprecated)\b(?:\s*\((?:[^()]|\([^()]*\))*\))?", "", t[sig[0]:sig[1]]).strip()
+        same = any(d_[0] == signature(sig)[0] and d_[1] == types and d_[2] == moved for d_ in declared.get(new, []))
+        if new in taken and not same:
+            new = _derived_rename(new, taken)
+            if not new:
+                continue
+        edits.append(_key_delegate(t, sig, new, _plain_parameters(t, params), args, None if same else decl))
+        if not same:
+            taken.add(new)
+            declared.setdefault(new, []).append((signature(sig)[0], types, moved))
+        notes.append(f"{sig[2]}() -> {new}()")
+    return edits, notes, imports if edits else set()
+
+
+def fix_reference_comparisons(root: Path) -> tuple[list[str], list[str]]:
+    """`x.ref = :entity`, findByRef(entity), findByRefIsNull() with not-found=ignore on Hibernate 6/7: the reference is joined, so nothing is
+    found for a row that is gone (a parent removed before its children) and `is null` also finds references to missing rows. OpenJPA and
+    Hibernate 5.6 compare the foreign key column: the queries take the id."""
+    changes, todo = [], []
+    if not _missing_refs_null(root):
+        return changes, todo
+    model = EntityModel(root)
+    keys, flow = _ReferenceKeys(root, model), None
+    norm = lambda q: " ".join(q.split())
+    wanted: dict[str, dict] = {}                      # query run by the code itself -> {parameter: its comparisons}
+    edits: dict[Path, list] = {}
+    imports: dict[Path, set] = {}
+    notes: dict[Path, list] = {}
+    own_sites = []
+    for p, t, sites in _all_query_files(root, r"\b(?:from|update)\s"):
+        mask = java_code_mask(t) if p.suffix == ".java" else ""
+        for s in sites:
+            comps = {k: v for k, v in _entity_comparison_sites(s["query"], model, keys).items() if v}
+            if not comps:
+                continue
+            if s["kind"] not in ("repository", "count"):
+                wanted.setdefault(norm(s["query"]), {}).update(comps)
+                own_sites.append((p, s, comps))
+                continue
+            sig = _method_signature(t, mask, s["ann"][0])
+            for name, uses in comps.items() if sig else ():
+                bindable = [x for x in sig[6] if not _SPECIAL_REPO_PARAMS.match(x[2])]
+                x = (bindable[int(name) - 1] if int(name) <= len(bindable) else None) if name.isdigit() else next(
+                    (y for y in sig[6] if (y[4] or y[3]) == name), None)
+                cm = _COLLECTION_PARAM_RX.fullmatch(x[2]) if x else None
+                cls, is_in = uses[0][6], uses[0][5]
+                if not x or bool(cm) != is_in or (cm.group(2) if cm else x[2]).rsplit(".", 1)[-1] != cls or not _id_getter(model, keys, cls) or len(
+                        {u[5:] for u in uses}) != 1:
+                    continue
+                ref = f"[{sig[6].index(x)}]" if name.isdigit() else f"#{name}"
+                rid = model.id_of(cls)
+                spel = ("?" if name.isdigit() else ":") + "#{" + (f"{ref}?.![{rid}]" if is_in else f"{ref}?.{rid}") + "}"
+                fe = _site_edits(s, [e for a, b, new, c, d, *_ in uses for e in ((a, b, new), (c, d, spel))])
+                if fe:
+                    edits.setdefault(p, []).extend(fe)
+                    notes.setdefault(p, []).append(f"{rel(p, root)}:{s['line']}: `{_mask_jpql_strings(s['query'])[uses[0][0]:uses[0][1]]}` compared with the id of {name}")
+    if wanted:
+        flow, named, getters = _NullFlow(root), _named_queries(root), _getter_types(root)
+        bound: dict[tuple, list] = {}
+        for p in java_sources(root):
+            t = read(p) or ""
+            if re.search(r"\.\s*create(?:Named)?Query\s*\(", t):
+                mask = java_code_mask(t)
+                for query, key, so, sc, value, meth in _parameter_bindings(t, mask, named, flow, p):
+                    if key in wanted.get(norm(query), {}):
+                        bound.setdefault((norm(query), key), []).append((p, t, mask, so, sc, value, meth))
+        for p, s, comps in own_sites:
+            for name, uses in comps.items():
+                calls, cls, is_in = bound.get((norm(s["query"]), name), []), uses[0][6], uses[0][5]
+                getter = _id_getter(model, keys, cls)
+                values = [_entity_id_of(c[5], cls, getter, is_in, c[2], c[3], c[6], keys, getters) for c in calls] if getter else []
+                fe = _site_edits(s, [(a, b, new) for a, b, new, *_ in uses]) if values and None not in values else None
+                if not fe:
+                    todo.append(f"{rel(p, root)}:{s['line']}: `{_mask_jpql_strings(s['query'])[uses[0][0]:uses[0][1]]} = :{name}` - compare the id "
+                                f"(`{uses[0][2]}`): Hibernate 6/7 join a reference that may be missing and find nothing for a row that is gone")
+                    continue
+                edits.setdefault(p, []).extend(fe)
+                for (bp, bt, _, so, sc, value, _), new in zip(calls, values):         # the value is the last argument
+                    at = so + 1 + len(bt[so + 1:sc].rstrip()) - len(value)
+                    edits.setdefault(bp, []).append((at, at + len(value), new))
+                    if "Collectors" in new:
+                        imports.setdefault(bp, set()).add("java.util.stream.Collectors")
+                notes.setdefault(p, []).append(f"{rel(p, root)}:{s['line']}: `{_mask_jpql_strings(s['query'])[uses[0][0]:uses[0][1]]}` compared with the id of {name}")
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if re.search(r"\binterface\s+\w+[^{]*Repository\s*<", t):
+            fe, what, imps = _entity_repository_edits(t, model, keys)
+            if fe:
+                edits.setdefault(p, []).extend(fe)
+                imports.setdefault(p, set()).update(imps)
+                notes.setdefault(p, []).append(f"{rel(p, root)}: {', '.join(what)}")
+    if edits:
+        changes += keys.write()
+    for p, fe in edits.items():
+        new = _apply_edits(read(p) or "", sorted(set(fe)))
+        for imp in sorted(imports.get(p, set())):
+            new = add_import(new, imp)
+        write_file(p, new)
+    for p, xs in notes.items():
+        changes += [x + " - the foreign key column, as in OpenJPA; Hibernate 6/7 join a reference that may be missing and find nothing for a row "
+                        "that is gone" for x in xs]
+    return changes, todo
+
+
+def fix_null_reference_finders(root: Path) -> tuple[list[str], list[str]]:
+    """findByCustomerIdIsNull() / findByCustomerId(null) on Boot 4: Spring Data 4 writes `o.customer.id is null`, which Hibernate
+    joins with an inner join when the reference carries @NotFound - no row at all. The reference itself is tested instead
+    (findByCustomerIsNull), a left join on every version."""
+    changes, todo = [], []
+    if not any("NotFoundAction" in (read(p) or "") for p in java_sources(root, main_only=True)):
+        return changes, todo
+    model, nulls = EntityModel(root), None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\binterface\s+\w+[^{]*Repository\s*<", t):
+            continue
+        mask = java_code_mask(t)
+        entity = _repository_entity(mask)
+        if not entity:
+            continue
+        taken, edits, done = set(re.findall(r"\b(\w+)\s*\(", mask)), [], []
+        for i, _ in _member_prefixes(mask):
+            sig = _method_signature(t, mask, i)
+            m = re.fullmatch(r"(find|read|get|query|search|stream|count|exists)(\w*?)By([A-Z]\w*)", sig[2]) if sig else None
+            if not m or re.search(r"@(?:[\w.]+\.)?Query\b", mask[sig[0]:sig[1]]) or re.search(r"\b(?:default|static)\b", t[sig[1]:sig[3]]):
+                continue
+            pred, _, order = re.sub(r"OrderBy(?=[A-Z])", "\x00", m.group(3), count=1).partition("\x00")
+            pieces, params = re.split(r"((?:And|Or)(?=[A-Z]))", pred), [x for x in sig[6]]
+            bindable = [x for x in params if not _SPECIAL_REPO_PARAMS.match(x[2])]
+            at, always, sometimes = 0, False, []
+            named = list(pieces)
+            for k in range(0, len(pieces), 2):
+                op, prop = next(((s, pieces[k][:-len(s)]) for s, _ in _DERIVED_OPS if pieces[k].endswith(s) and len(pieces[k]) > len(s)), ("", pieces[k]))
+                n = {s: c for s, c in _DERIVED_OPS}.get(op, 1)
+                n = 1 if n == 3 else n
+                cut = next((c for c in range(len(prop) - 1, 0, -1) if prop[c].isupper() and model.field(entity, prop[:1].lower() + prop[1:c])), None)
+                head = prop[:1].lower() + prop[1:cut] if cut else ""
+                target = model.field(entity, head)[0].rsplit(".", 1)[-1] if cut else None
+                if cut and "NotFound" in model.annotations(entity, head) and model.id_of(target) == prop[cut:cut + 1].lower() + prop[cut + 1:]:
+                    if op in ("IsNull", "Null"):
+                        named[k] = pieces[k] = prop[:cut] + "IsNull"
+                        always = True
+                    elif op in ("", "Is", "Equals") and at < len(bindable):
+                        nulls = nulls if nulls is not None else _NullFlow(root).params
+                        if (sig[2], len(params), params.index(bindable[at])) in nulls:
+                            sometimes.append((k, prop[:cut] + "IsNull", bindable[at]))
+                at += n
+            if not always and len(sometimes) != 1:
+                continue
+            tail = f"OrderBy{order}" if order else ""
+            base = f"{m.group(1)}{m.group(2)}By{''.join(pieces)}{tail}"
+            ls = t.rfind("\n", 0, sig[0]) + 1
+            ind = re.match(r"[ \t]*", t[ls:]).group(0)
+            unit = "\t" if ind.startswith("\t") else "    "
+            ret, decl = " ".join(t[sig[1]:t.index(sig[2], sig[1])].split()), []
+            plain = [" ".join(re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*", "", t[a:b]).split()) for a, b, *_ in params]
+            query = base if always and base not in taken else _derived_rename(base, taken) if not always else base
+            if not query:
+                continue
+            if query not in taken:
+                decl.append((query, params))
+            call = f"{query}({', '.join(x[3] for x in params)})"
+            if sometimes:
+                k, null_part, param = sometimes[0]
+                named[k] = null_part
+                null_name = f"{m.group(1)}{m.group(2)}By{''.join(named)}{tail}"
+                rest = [x for x in params if x is not param]
+                if null_name not in taken:
+                    decl.append((null_name, rest))
+                call = f"{param[3]} == null ? {null_name}({', '.join(x[3] for x in rest)}) : {call}"
+            taken |= {n for n, _ in decl}
+            anns = t[sig[0]:sig[1]]
+            text = f"default {ret} {sig[2]}({', '.join(plain)}) {{\n{ind}{unit}return {call};\n{ind}}}" \
+                + "".join(f"\n\n{ind}{anns}{ret} {n}({', '.join(t[a:b].strip() for a, b, *_ in ps)});" for n, ps in decl)
+            edits.append((sig[0], sig[5], text))
+            done.append(f"{sig[2]}()")
+        if edits:
+            write_file(p, _apply_edits(t, edits))
+            changes.append(f"{rel(p, root)}: {', '.join(done)}: a missing reference is found by the reference (..IsNull), not by its id - with Spring "
+                           f"Data 4 and Hibernate 7 `x.id is null` is an inner join and finds nothing")
+    return changes, todo
+
+
 def fix_null_navigation(root: Path) -> tuple[list[str], list[str]]:
     """`select k.parent from Kid k` and `where k.parent.name = 'x' or ...`: OpenJPA keeps the rows without a parent (outer
     join), Hibernate joins the parent with an inner join and drops them. Written as an explicit left join, which means the
@@ -16625,6 +18499,93 @@ def _repeating_helpers(root: Path, model: "EntityModel") -> dict[Path, set]:
     return out
 
 
+def _derived_repeats(model: "EntityModel", entity: str, name: str) -> bool:
+    """Does the derived query method go through a to-many relation (findByOrdersNo), without Distinct?"""
+    m = re.fullmatch(r"(?:find|read|get|query|search|stream)(\w*?)By([A-Z]\w*)", name)
+    if not m or "Distinct" in m.group(1):
+        return False
+    for part in re.split(r"(?:And|Or)(?=[A-Z])", re.split(r"OrderBy(?=[A-Z])", m.group(2), maxsplit=1)[0]):
+        part = re.sub(r"(?:AllIgnoreCase|IgnoreCase|IgnoringCase)$", "", part)
+        prop = next((part[:-len(s)] for s, _ in _DERIVED_OPS if part.endswith(s) and len(part) > len(s)), part)
+        cur = entity
+        while prop and cur:                           # the longest attribute name first, as Spring Data reads it
+            k = next((k for k in range(len(prop), 0, -1) if (k == len(prop) or prop[k].isupper() or prop[k] == "_")
+                      and model.field(cur, prop[:1].lower() + prop[1:k])), 0)
+            ft = model.field(cur, prop[:1].lower() + prop[1:k]) if k else None
+            if not ft:
+                break
+            cm = _COLLECTION_RX.match(ft[0])
+            if cm and k < len(prop):
+                return True
+            cur, prop = (cm.group(1) if cm else ft[0]).rsplit(".", 1)[-1], prop[k:].lstrip("_")
+    return False
+
+
+def _repository_rows(t: str, model: "EntityModel") -> tuple[list, set, list]:
+    """(edits, imports, [(line, method name)]): the query methods of a Spring Data repository whose list can hold an entity
+    several times read a Stream, which keeps one element per row on every version; the method itself becomes a default
+    method with the same signature (callers and mocks stay as they are)."""
+    mask = java_code_mask(t)
+    entity = _repository_entity(mask)
+    if not entity or not re.search(r"\binterface\b", mask):
+        return [], set(), []
+    edits, done, taken = [], [], set(re.findall(r"\b(\w+)\s*\(", mask))
+    body = mask.index("{", re.search(r"\binterface\s+\w+", mask).end())
+    queries = {s["ann"][0]: s["query"] for s in _jpql_sites(t) if s["kind"] == "repository"}
+    for i, j in _member_prefixes(mask):
+        if i <= body:
+            continue
+        sig = _method_signature(t, mask, i)
+        rm = re.match(r"(?:public\s+|abstract\s+)*(?:java\.util\.)?(List|Collection|Iterable)\s*<\s*([\w.]+)\s*>\s", t[sig[1]:]) if sig else None
+        if not rm:
+            continue
+        ann_start, ret_start, name, o, c, end, params = sig
+        qm = next((q for a, q in queries.items() if ann_start <= a < ret_start), None)
+        elem = rm.group(2).rsplit(".", 1)[-1]
+        if qm is None:
+            if re.search(r"@(?:[\w.]+\.)?Query\b", mask[ann_start:ret_start]) or elem != entity or not _derived_repeats(model, entity, name):
+                continue
+            new = re.sub(r"^(?:find|read|get|query|search)", "stream", name)
+        elif elem not in model.entity.values() or not _may_repeat(qm, model):
+            continue
+        else:
+            new = name + "Rows"
+        if new in taken or re.match(r"(?:stream|default|static)\b", t[ret_start:]):
+            continue
+        taken.add(new)
+        ls = t.rfind("\n", 0, ann_start) + 1
+        ind = re.match(r"[ \t]*", t[ls:]).group(0)
+        unit = "\t" if ind.startswith("\t") else "    "
+        anns, kept, moved = t[ann_start:ret_start], [], []
+        k = 0
+        while k < len(anns):                          # @Transactional, @Override and @Deprecated belong to the method itself
+            am = re.match(r"\s*@[\w.]+", anns[k:])
+            if not am:
+                break
+            e = k + am.end()
+            pm = re.match(r"\s*\(", mask[ann_start + e:ret_start])
+            if pm:
+                e = _match_close(mask, ann_start + e + pm.end() - 1) + 1 - ann_start
+            (kept if re.search(r"@(?:[\w.]+\.)?(?:Transactional|Override|Deprecated)\b", am.group(0)) else moved).append(anns[k:e].strip())
+            k = e
+        foreign = re.search(r"\bimport\s+(?!org\.springframework)[\w.]+\.Transactional\s*;", mask)
+        if not any("Transactional" in a for a in kept):
+            kept.insert(0, "@" + ("org.springframework.transaction.annotation." if foreign else "") + "Transactional(readOnly = true)")
+        args = ", ".join(p[3] for p in params)
+        plain = ", ".join(re.sub(r"\s+", " ", re.sub(r"@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*", "", t[a:b])).strip() for a, b, *_ in params)
+        ret = " ".join(re.sub(r"\b(?:public|abstract)\s+", "", t[ret_start:o]).rsplit(name, 1)[0].split())
+        text = "".join(f"{a}\n{ind}" for a in kept) + f"default {ret} {name}({plain}) {{\n" \
+            + f"{ind}{unit}// one element per row - a list of Hibernate 6+ holds every entity once\n" \
+            + f"{ind}{unit}try (Stream<{rm.group(2)}> rows = {new}({args})) {{\n{ind}{unit * 2}return rows.collect(Collectors.toList());\n{ind}{unit}}}\n{ind}}}\n\n" \
+            + ind + "".join(f"{a}\n{ind}" for a in moved) + f"Stream<{rm.group(2)}> {new}{t[o:end]}"
+        edits.append((ann_start, end, text))
+        done.append((_line_of(t, ann_start), name))
+    imports = {"java.util.stream.Stream", "java.util.stream.Collectors"} if edits else set()
+    if any("\n" in e[2] and "@Transactional(readOnly" in e[2] for e in edits):
+        imports.add("org.springframework.transaction.annotation.Transactional")
+    return edits, imports, done
+
+
 def fix_dropped_duplicates(root: Path) -> tuple[list[str], list[str]]:
     """getResultList() of a query for one entity: Hibernate 6/7 return every entity once (`select k.parent from Kid k`,
     `select p from Parent p join p.kids k`), OpenJPA and Hibernate 5 one element per row - list sizes and counts change.
@@ -16635,18 +18596,23 @@ def fix_dropped_duplicates(root: Path) -> tuple[list[str], list[str]]:
     model = named = None
     for p in java_sources(root):
         t = read(p) or ""
-        if not re.search(r"\.\s*create(?:Named)?Query\s*\(|@(?:[\w.]+\.)?Query\b", t):
+        if not re.search(r"\.\s*create(?:Named)?Query\s*\(|@(?:[\w.]+\.)?Query\b|\binterface\s+\w+[^{]*Repository\s*<", t):
             continue
         if model is None:
             model, named = EntityModel(root), _named_queries(root)
             repeating = _repeating_helpers(root, model)
+        rows, needed, methods = _repository_rows(t, model)
+        if rows:
+            t = _with_imports(_apply_edits(t, rows), needed)
+            write_file(p, t)
+            changes += [f"{rel(p, root)}:{ln}: {name}() reads its rows as a Stream - it can find the same entity several times: Hibernate 6/7 lists "
+                        f"hold it once, OpenJPA returned one element per row" for ln, name in methods]
         mask, consts, edits, imports, lines = java_code_mask(t), None, [], set(), []
         for s in _jpql_sites(t):
-            if s["kind"] == "repository" and re.match(r"(?:[\w.]+\.)?(?:List|Collection|Iterable|Page|Slice)\s*<", s.get("ret") or "") \
-                    and _may_repeat(s["query"], model):
-                todo.append(f"{rel(p, root)}:{s['line']}: {s.get('name')}() can find the same entity several times: OpenJPA and Hibernate 5 "
-                            f"return it once per row, Hibernate 6/7 once - only relevant when the size of the list or the page matters "
-                            f"(then select the id or a second column as well)")
+            if s["kind"] == "repository" and re.match(r"(?:[\w.]+\.)?(?:Page|Slice)\s*<", s.get("ret") or "") and _may_repeat(s["query"], model):
+                todo.append(f"{rel(p, root)}:{s['line']}: {s.get('name')}() can find the same entity several times: a page of OpenJPA holds it once per "
+                            f"row, one of Hibernate 6/7 once and so has fewer elements than its size - select distinct counts and pages "
+                            f"entities instead of rows")
         for m in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
             c = _match_close(mask, m.end() - 1)
             if c < m.end():
@@ -17110,6 +19076,31 @@ def fix_criteria_nulls(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
+def _parameter_bindings(t: str, mask: str, named: dict, flow: "_NullFlow", p: Path):
+    """(query, parameter, open and close bracket of setParameter(..), value, method) for the queries a source runs itself."""
+    consts = None
+    for m in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
+        c = _match_close(mask, m.end() - 1)
+        if c == -1:
+            continue
+        consts = consts if consts is not None else _string_constants(t)
+        query = _query_at(t, mask, m, c, consts, named)
+        if not query:
+            continue
+        calls = _chained_set_parameters(mask, c + 1)
+        start = max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1
+        am = re.match(r"\s*(?:[\w$.]+(?:\s*<[^;{}()=]*>)?\s+)?(\w+)\s*=(?!=)", mask[start:m.start()])
+        semi = mask.find(";", c)
+        if am and semi != -1:
+            calls += _variable_set_parameters(mask, am.group(1), semi + 1, _block_end(mask, semi + 1))
+        meth = flow.method_at(p, m.start())
+        for so, sc in calls:
+            args = split_top_level(t[so + 1:sc])
+            km = re.fullmatch(r'"(\w+)"|(\d+)', args[0].strip()) if len(args) == 2 else None
+            if km:
+                yield query, km.group(1) or km.group(2), so, sc, args[1].strip(), meth
+
+
 def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
     """`x.a = :p` with p = null: OpenJPA compares with IS NULL (`<>`: IS NOT NULL), in Hibernate the comparison is never
     true and the rows are missing. Rewritten where null really arrives: setParameter(.., null), a @Nullable parameter, a
@@ -17142,33 +19133,12 @@ def fix_null_query_parameters(root: Path) -> tuple[list[str], list[str]]:
                 pos += 1
                 if "@Nullable" in mask[a:b] or (sig[2], len(params), i) in nulls:
                     wanted.setdefault(norm(query), set()).update({param_name or pname, str(pos)})
-        consts = None
-        for m in re.finditer(r"\.\s*create(Named)?Query\s*\(", mask):
-            c = _match_close(mask, m.end() - 1)
-            if c == -1:
-                continue
-            consts = consts if consts is not None else _string_constants(t)
-            query = _query_at(t, mask, m, c, consts, named)
-            if not query:
-                continue
-            calls = _chained_set_parameters(mask, c + 1)
-            start = max(mask.rfind(ch, 0, m.start()) for ch in ";{}") + 1
-            am = re.match(r"\s*(?:[\w$.]+(?:\s*<[^;{}()=]*>)?\s+)?(\w+)\s*=(?!=)", mask[start:m.start()])
-            semi = mask.find(";", c)
-            if am and semi != -1:
-                calls += _variable_set_parameters(mask, am.group(1), semi + 1, _block_end(mask, semi + 1))
-            meth = flow.method_at(p, m.start())
-            for so, sc in calls:
-                args = split_top_level(t[so + 1:sc])
-                km = re.fullmatch(r'"(\w+)"|(\d+)', args[0].strip()) if len(args) == 2 else None
-                if not km:
-                    continue
-                key, value = km.group(1) or km.group(2), args[1].strip()
-                can = flow.nullable(value, meth, so)
-                bound.setdefault(norm(query), {}).setdefault(key, []).append((p, sc, value if can or re.fullmatch(
-                    r"[\w.]+(?:\(\))?", value) else "0"))
-                if can:
-                    wanted.setdefault(norm(query), set()).add(key)
+        for query, key, so, sc, value, meth in _parameter_bindings(t, mask, named, flow, p):
+            can = flow.nullable(value, meth, so)
+            bound.setdefault(norm(query), {}).setdefault(key, []).append((p, sc, value if can or re.fullmatch(
+                r"[\w.]+(?:\(\))?", value) else "0"))
+            if can:
+                wanted.setdefault(norm(query), set()).add(key)
     if not wanted:
         return changes, todo
     for p in java_sources(root, main_only=True):
@@ -17286,6 +19256,177 @@ def fix_entity_exists_catches(root: Path) -> tuple[list[str], list[str]]:
                 imports.add(_VIOLATION)
             write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
     return changes, []
+
+
+_SPRING_DAO = "org.springframework.dao."
+_JPA_CAUGHT = {"PersistenceException", "JpaSystemException", "DataIntegrityViolationException", "DataAccessException", "RuntimeException", "Exception",
+               "Throwable", "EntityExistsException", "RollbackException", "TransactionSystemException", "TransactionException",
+               "UncategorizedDataAccessException", "NonTransientDataAccessException", "NestedRuntimeException"}
+
+
+def fix_spring_exceptions(root: Path) -> tuple[list[str], list[str]]:
+    """What Spring makes of the provider's exceptions (measured with OpenJpaVendorAdapter and HibernateJpaVendorAdapter):
+    - a null in a NOT NULL column or a value that is too long: JpaSystemException with OpenJPA, DataIntegrityViolationException with
+      Hibernate - handlers of the first get the second as well, unless there is one for it already;
+    - the SQLException is not at the same depth of the causes: e.getCause().getCause() -> NestedExceptionUtils.getMostSpecificCause(e)."""
+    changes, todo = [], []
+    jpa, dive = "JpaSystemException", "DataIntegrityViolationException"
+    for p in java_sources(root):
+        t = read(p) or ""
+        if jpa not in t and not re.search(r"getCause\s*\(\s*\)", t):
+            continue
+        mask, edits, imports = java_code_mask(t), [], set()
+        line = lambda o: f"{rel(p, root)}:{t.count(chr(10), 0, o) + 1}"
+        if re.search(r"\bimport\s+(?!org\.springframework\.dao\.)[\w.]+\.DataIntegrityViolationException\s*;", mask):
+            continue
+        for m in re.finditer(r"\bcatch\s*\(\s*(?:final\s+)?([\w.|\s]*?\bJpaSystemException\b[\w.|\s]*?)\s+(\w+)\s*\)\s*\{", mask):
+            if dive in m.group(1):
+                continue
+            end = _match_close(mask, m.end() - 1)
+            siblings, at = [], end + 1
+            while (cm := re.match(r"\s*catch\s*\(\s*(?:final\s+)?([\w.|\s]*?)\s+\w+\s*\)\s*\{", mask[at:at + 600])):
+                siblings += re.findall(r"(\w+)\s*(?:\||$)", cm.group(1))
+                at = _match_close(mask, at + cm.end() - 1) + 1
+            at = m.start()
+            while (cm := re.search(r"\}\s*$", mask[max(0, at - 200):at])):          # the catch blocks before this one
+                o = _open_brace_of(mask, max(0, at - 200) + cm.start())
+                pm = re.search(r"\bcatch\s*\(\s*(?:final\s+)?([\w.|\s]*?)\s+\w+\s*\)\s*$", mask[max(0, o - 400):o]) if o is not None else None
+                if not pm:
+                    break
+                siblings += re.findall(r"(\w+)\s*(?:\||$)", pm.group(1))
+                at = max(0, o - 400) + pm.start()
+            if dive in siblings:
+                continue
+            if re.search(rf"\bJpaSystemException\s+(?!{m.group(2)}\b)\w+\s*[,)=]", mask[:m.start()] + mask[end:]) and re.search(
+                    rf"[(,]\s*{m.group(2)}\s*[,)]|=\s*{m.group(2)}\s*;", mask[m.end():end]):
+                todo.append(f"{line(m.start())}: catch (JpaSystemException) - Hibernate reports a null in a NOT NULL column or a value that is too "
+                            f"long as a DataIntegrityViolationException: catch that as well")
+                continue
+            edits.append((m.end(1), m.end(1), f" | {dive}"))
+            imports.add(_SPRING_DAO + dive)
+            changes.append(f"{line(m.start())}: catch (JpaSystemException) also for DataIntegrityViolationException - what Spring makes of "
+                           f"Hibernate's exception for a null in a NOT NULL column or a value that is too long")
+        handled = {n for _, _, a in annotation_spans(mask, "ExceptionHandler") for n in re.findall(r"(\w+)\s*\.\s*class\b", a or "")}
+        for a, b, ann in annotation_spans(t, "ExceptionHandler") if jpa in handled and dive not in handled else ():
+            cm = re.search(r"\{\s*((?:[\w.]+\s*,\s*)*(?:[\w.]+\.)?JpaSystemException\s*\.\s*class\b[^{}]*)\}|(?:[\w.]+\.)?JpaSystemException\s*\.\s*class\b", ann or "")
+            base = t.find("(", a) + 1
+            at = b
+            while (am := re.match(r"\s*@[\w.]+[ \t]*", mask[at:at + 300])):         # further annotations of the method
+                at += am.end()
+                at = _match_close(mask, at) + 1 if mask[at:at + 1] == "(" else at
+            hm = re.match(r"[^;{}()=@]*?\w\s*\(", mask[at:at + 600]) if cm else None
+            if not hm:
+                continue
+            o = at + hm.end() - 1
+            c = _match_close(mask, o)
+            pm = re.search(r"\bJpaSystemException\b(?=\s+\w+\s*[,)])", mask[o:c + 1])
+            body = mask[c:_match_close(mask, mask.find("{", c))] if mask.find("{", c) != -1 else ""
+            var = re.match(r"\s+(\w+)", mask[o + pm.end():c]).group(1) if pm else None
+            if var and re.search(rf"\b(?:[\w$]+\s*\(|=)[^;]*(?<![\w$.]){var}(?![\w$.(])", body) and re.search(rf"\bJpaSystemException\s+(?!{var}\b)\w+\s*[,)]", mask):
+                todo.append(f"{line(a)}: @ExceptionHandler(JpaSystemException.class) - Hibernate reports a null in a NOT NULL column or a value that is "
+                            f"too long as a DataIntegrityViolationException: handle that as well")
+                continue
+            if cm.group(1):
+                edits.append((base + cm.end(1), base + cm.end(1), f", {dive}.class"))
+            else:
+                edits.append((base + cm.start(), base + cm.end(), f"{{{cm.group(0)}, {dive}.class}}"))
+            if pm:
+                edits.append((o + pm.start(), o + pm.end(), "DataAccessException"))
+                imports.add(_SPRING_DAO + "DataAccessException")
+            imports.add(_SPRING_DAO + dive)
+            changes.append(f"{line(a)}: @ExceptionHandler(JpaSystemException.class) also for DataIntegrityViolationException - what Spring makes of "
+                           f"Hibernate's exception for a null in a NOT NULL column or a value that is too long")
+        sql = r"(?:[\w.]+\.)?(?:SQL|Sql|DB2)\w*Exception"
+        for m in re.finditer(rf"(\(\s*{sql}\s*\)\s*)?(?<![\w$.)])(\w+)((?:\s*\.\s*getCause\s*\(\s*\))+)(\s*instanceof\s+{sql}\b)?", mask):
+            if not (m.group(1) or m.group(4)):
+                continue
+            opens = [c for c in re.finditer(rf"\b(?:catch\s*\(\s*(?:final\s+)?([\w.|\s]*?)|((?:[\w.]+\.)?\w*(?:Exception|Throwable)))\s+{m.group(2)}\s*[,)]", mask[:m.start()])]
+            names = re.findall(r"(\w+)\s*(?:\||$)", (opens[-1].group(1) or opens[-1].group(2)).strip()) if opens else []
+            if not names or not set(names) <= _JPA_CAUGHT:
+                continue
+            edits.append((m.start(2), m.end(3), f"NestedExceptionUtils.getMostSpecificCause({m.group(2)})"))
+            imports.add("org.springframework.core.NestedExceptionUtils")
+            changes.append(f"{line(m.start())}: {' '.join(t[m.start(2):m.end(3)].split())} -> NestedExceptionUtils.getMostSpecificCause({m.group(2)}) - the "
+                           f"SQLException is at another depth of the causes with Hibernate")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    return changes, todo
+
+
+def fix_delete_missing(root: Path) -> tuple[list[str], list[str]]:
+    """catch (EmptyResultDataAccessException) around deleteById(id): Spring Data 3 ignores a missing row (2.x threw this exception), the
+    handler for "not found" never runs. The check comes back in front of the call, where such a handler exists."""
+    changes, todo, repositories, handler = [], [], None, None
+    name = "EmptyResultDataAccessException"
+    sources = [(p, t) for p in java_sources(root, main_only=True) for t in [read(p) or ""]]
+    for p, t in sources:
+        if not re.search(r"\.\s*deleteById\s*\(", t):
+            continue
+        if repositories is None:
+            repositories = {q.stem for q, u in sources if re.search(r"\binterface\s+\w+[^{]*Repository\s*<", u) and _repository_entity(java_code_mask(u))}
+            handler = any(re.search(rf"@(?:[\w.]+\.)?ExceptionHandler\s*\([^)]*\b{name}\s*\.\s*class", u) for _, u in sources if name in u)
+        mask, edits = java_code_mask(t), []
+        for m in re.finditer(r"(?<![\w$.])((?:this\s*\.\s*)?(\w+))\s*\.\s*deleteById\s*(\()", mask):
+            c = _match_close(mask, m.end() - 1)
+            arg = t[m.end():c].strip()
+            typ = (_declared_type(mask, m.group(2)) or "").rsplit(".", 1)[-1].split("<")[0]
+            start = max(mask.rfind(x, 0, m.start()) for x in ";{}") + 1
+            if typ not in repositories or mask[start:m.start()].strip() or not re.match(r"\s*;", mask[c + 1:]):
+                continue
+            if not (handler or _caught_around(mask, m.start(), name)):
+                continue
+            if not re.fullmatch(r"[\w.]+(?:\.(?:get|is)\w+\(\))*|\w+\(\)", arg):
+                todo.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: deleteById({' '.join(arg.split())}) - Spring Data 3 no longer throws "
+                            f"EmptyResultDataAccessException for a missing row, but the code handles it: check existsById(..) first")
+                continue
+            if re.search(rf"existsById\s*\(\s*{re.escape(arg)}\s*\)[^;]*\{{[^{{}}]*\}}\s*$", t[max(0, start - 600):m.start()]):
+                continue
+            ls = t.rfind("\n", 0, m.start()) + 1
+            ind = re.match(r"[ \t]*", t[ls:]).group(0)
+            unit = "\t" if "\t" in ind else "    "
+            at = start + len(mask[start:m.start()]) - len(mask[start:m.start()].lstrip()) if mask[start:m.start()].strip() else m.start()
+            edits.append((at, at, f"if (!{m.group(1)}.existsById({arg})) {{\n{ind}{unit}throw new {name}(\"No row with id \" + {arg} + \" exists\", 1);\n{ind}}}\n{ind}"))
+            changes.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: deleteById({arg}) checks existsById first - Spring Data 3 ignores a missing "
+                           f"row, the code handles EmptyResultDataAccessException")
+        if edits:
+            write_file(p, add_import(_apply_edits(t, edits), _SPRING_DAO + name))
+    return changes, todo
+
+
+def _open_brace_of(mask: str, i: int) -> int | None:
+    """The '{' that the '}' at i closes."""
+    depth = 0
+    for j in range(i, -1, -1):
+        if mask[j] == "}":
+            depth += 1
+        elif mask[j] == "{":
+            depth -= 1
+            if depth == 0:
+                return j
+    return None
+
+
+def _caught_around(mask: str, i: int, name: str) -> bool:
+    """Is position i in a try block with catch (name ..)?"""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        if mask[j] == "}":
+            depth += 1
+        elif mask[j] == "{":
+            if depth:
+                depth -= 1
+                continue
+            if not re.search(r"\btry\s*(?:\([^{}]*\)\s*)?$", mask[max(0, j - 400):j]):
+                if re.search(r"\)\s*(?:throws\s+[\w.,\s]+)?$", mask[max(0, j - 200):j]) and not re.search(
+                        r"\b(?:if|for|while|switch|synchronized|catch)\s*\([^{}]*\)\s*$", mask[max(0, j - 400):j]):
+                    return False                      # the method itself
+                continue
+            at = _match_close(mask, j) + 1
+            while (cm := re.match(r"\s*catch\s*\(\s*(?:final\s+)?([\w.|\s]*?)\s+\w+\s*\)\s*\{", mask[at:at + 600])):
+                if re.search(rf"\b{name}\b", cm.group(1)):
+                    return True
+                at = _match_close(mask, at + cm.end() - 1) + 1
+    return False
 
 
 _CHAR_CONVERTER = """package {pkg};
@@ -17435,7 +19576,7 @@ def fix_derived_ids(root: Path) -> tuple[list[str], list[str]]:
                 continue
             owner = _enclosing_class(new, s)
             raw = new[s:e]
-            part = unquote_java(ann_attr(raw[raw.index("(") + 1:-1], "value")) if args is not None else None
+            part = unquote_java(ann_attr(raw[raw.index("(") + 1:-1], "value")) if args is not None and "(" in raw else None
             target = fld[0].rsplit(".", 1)[-1]
             if model.id_of(target) is None:
                 todo.append(f"{rel(p, root)}: {fld[1]}: @MapsId to {target}, whose id is composite - name the key columns with "
@@ -17640,58 +19781,6 @@ def fix_null_removes(root: Path) -> tuple[list[str], list[str]]:
         if edits:
             write_file(p, _with_imports(_apply_edits(t, edits), imports))
     return changes, []
-
-
-def fix_removed_references(root: Path) -> tuple[list[str], list[str]]:
-    """em.remove(kid.getParent()) while the kid stays: OpenJPA (without foreign keys) leaves the reference, Hibernate 6/7
-    refuse to flush an entity that references a removed one ("references an unsaved transient instance"). The reference is
-    cleared in the same step."""
-    changes, todo = [], []
-    model = None
-    for p in java_sources(root, main_only=True):
-        t = read(p) or ""
-        if not re.search(r"\.\s*(?:remove|delete)\s*\(", t):
-            continue
-        if model is None:
-            model = EntityModel(root)
-            entities, sources = set(model.entity.values()), {c: x for c, (_, x) in _entity_classes(root).items()}
-        mask, edits, spans = java_code_mask(t), [], None
-        for m in re.finditer(r"(?<=[;{}])\s*(?:this\s*\.\s*)?(\w+)\s*\.\s*(?:remove|delete)\s*\(\s*(\w+)\s*(?:\.\s*get(\w+)\s*\(\s*\)\s*)?\)\s*;", mask):
-            if not re.search(r"(?i)^em$|entityManager$|repo(?:sitory)?$|dao$", m.group(1)):
-                continue
-            spans = spans if spans is not None else _method_spans(mask)
-            meth = _span_at(spans, m.start(1))
-            if not meth:
-                continue
-            v, prop = m.group(2), m.group(3)
-            if not prop:                              # Par p = k.getPar(); em.remove(p);
-                d = re.search(rf"(?<=[;{{}}])\s*(?:final\s+)?[\w.]+\s+{re.escape(v)}\s*=\s*(\w+)\s*\.\s*get(\w+)\s*\(\s*\)\s*;", mask[meth[0]:m.start(1)])
-                if not d:
-                    continue
-                v, prop = d.group(1), d.group(2)
-            cls = _declared_type(mask[max(0, meth[0] - 2000):m.start(1)], v)
-            attr = prop[0].lower() + prop[1:]
-            ft = model.field(cls, attr) if cls in entities else None
-            ann = model.annotations(cls, attr) if ft else ""
-            if not ft or ft[0].rsplit(".", 1)[-1] not in entities or "mappedBy" in ann:
-                continue
-            body = mask[meth[0]:meth[1]]
-            if re.search(rf"\b(?:remove|delete)\s*\(\s*{re.escape(v)}\s*\)|(?<![\w$.]){re.escape(v)}\s*\.\s*set{prop}\s*\(", body):
-                continue
-            where = f"{rel(p, root)}:{t.count(chr(10), 0, m.start(1)) + 1}"
-            what = f"{v}.{attr} still references the removed {ft[0].rsplit('.', 1)[-1]}: OpenJPA left it that way, Hibernate 6/7 refuse to flush"
-            src = sources.get(cls, "")
-            if re.search(r"\b(?:optional|nullable)\s*=\s*false\b", ann) or not (
-                    re.search(rf"\bset{prop}\s*\(", src) or re.search(r"@(?:lombok\.)?(?:Data|Setter)\b", src)):
-                todo.append(f"{where}: {what} - remove {v} as well or give it another {attr}")
-                continue
-            ls = t.rfind("\n", 0, m.start(1)) + 1
-            ind = re.match(r"[ \t]*", t[ls:]).group(0)
-            edits.append((m.end(), m.end(), f"\n{ind}{v}.set{prop}(null);"))
-            changes.append(f"{where}: {v}.set{prop}(null) after the removal - {what}")
-        if edits:
-            write_file(p, _apply_edits(t, edits))
-    return changes, todo
 
 
 def _numeric_literal_type(typ: str) -> str:
@@ -18179,12 +20268,13 @@ def fix_inverse_one_to_one(root: Path) -> tuple[list[str], list[str]]:
     return changes, []
 
 
-_OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_orphan_setters, fix_shared_collections,
-                        fix_merge_unset_values,                         fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters, fix_null_navigation,
+_OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity_dates, fix_projected_dates, fix_orphan_setters, fix_shared_collections,
+                        fix_merge_unset_values, fix_ddl_foreign_keys, fix_null_embeddeds, fix_bulk_update_versions, fix_null_query_parameters,
+                        fix_reference_keys, fix_projected_keys, fix_null_navigation,
                         fix_dropped_duplicates, fix_jpql_value_types, fix_like_on_numbers, fix_null_lookups, fix_criteria_nulls,
                         fix_entity_exists_catches, fix_char_columns, fix_derived_ids, fix_optimistic_locks,
-                        fix_null_removes, fix_removed_references, fix_count_fetches, fix_partial_native_entities, fix_native_beans,
-                        fix_query_result_classes)
+                        fix_null_removes, fix_count_fetches, fix_partial_native_entities, fix_native_beans,
+                        fix_query_result_classes, fix_read_only_transactions, fix_spring_exceptions)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}

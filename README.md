@@ -496,7 +496,20 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   `em.remove(em.find(..))` runs only when the row exists; `root.fetch(..)` in a criteria count query becomes a join or is
   skipped for the count; a result class that does not fit the query (`createQuery("select x.id ..", Integer.class)`) is replaced by a
   cast; `find()` with an `int` or `String` for a `Long` id converts it.
-- *Removed references* - `em.remove(x.getOwner())` also sets the reference in `x` to null (Hibernate 6/7 refuse to flush otherwise).
+- *Removed entities others still refer to* - OpenJPA removes the row and leaves the references as they are, Hibernate refuses to flush
+  (`TransientPropertyValueException`, `TransientObjectException`). The generated `OpenJpaRemovedReferencesListener` treats a reference
+  that was not changed as one to a missing row; a reference set to a removed entity still fails, as in OpenJPA.
+- *Read-only transactions* - `@Transactional(readOnly = true)` is a hint OpenJPA ignores; Hibernate never flushes there, so changes
+  are lost without a message. Methods that write lose `readOnly` or get a `@Transactional` of their own; those that only read keep it.
+- *References by id* - `select x.ref.id` and `group by x.ref.id` leave out rows without the reference (OpenJPA joins, Hibernate returns
+  null): the join is written into JPQL and criteria queries. `deleteBy<Ref>Id(..)` after the parent was deleted finds the children
+  on Boot 2.7/3.5 as well: the class gets the key column as a read-only attribute.
+- *Dates in query results* - `java.util.Date` attributes selected by a query arrive as `java.sql.Date`/`Timestamp` (their `equals`,
+  `toInstant()` and JSON differ): constructors, casts and repository methods that receive them store a `java.util.Date`.
+- *Exceptions through Spring* - a null in a NOT NULL column or a value that is too long was a `JpaSystemException`, now it is a
+  `DataIntegrityViolationException`: `catch` and `@ExceptionHandler` take both. `(SQLException) e.getCause().getCause()` ->
+  `NestedExceptionUtils.getMostSpecificCause(e)`. `deleteById` of a missing row no longer throws on Spring Data 3: where the
+  code handles `EmptyResultDataAccessException`, `existsById` is checked first.
 - *`FlushModeType.COMMIT`* -> `AUTO`: OpenJPA's queries saw pending changes with both, unless `openjpa.IgnoreChanges` was set.
 - *Native queries* - `createNativeQuery(sql, SomeBean.class)` or `Map.class` fills the object by column names through a small generated
   `NativeBeans` helper; a query for an entity that lists only some of its columns selects all of them (reported where that is
@@ -560,7 +573,10 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   that throws `EntityNotFoundException` on first access. Hibernate has to check the row when the owner is loaded, so these
   references are no longer lazy (more SQL when loading). The setting is kept by later runs; `exception` switches it off;
   as with OpenJPA's identity map, when the session already holds an object for that id (e.g. a `getReference(..., fakeId)`
-  placeholder set earlier in the same transaction) that object is used instead of `null` (generated `OpenJpaLoadEventListener`);
+  placeholder set earlier in the same transaction) that object is used instead of `null` (generated `OpenJpaLoadEventListener`).
+  Entities with such references write only changed columns (otherwise the next UPDATE stores NULL over the key of the missing
+  row), and queries by the id of the reference or by the entity use the key column (`o.custId` next to `o.cust`), so that
+  they still find these rows;
 - `createNativeQuery(sql, Long.class)` (or `String`, `Integer`, `BigDecimal`, ...): OpenJPA returned that type and
   converted the column (SMALLINT -> `Long`); Hibernate 5.6 only takes entity classes there ("Unknown entity:
   java.lang.Long") and, without the class, returns the JDBC type (`Short`). On Hibernate 5.6 the calls go through a
@@ -732,8 +748,9 @@ with file:line, the report repeats them, and a leftover reference fails the stag
   them), JDBC client/token stores, `TokenEnhancer`s, signing keys built by your own `KeyPair` code
 * OpenJPA: a custom `DBDictionary` (port what it changes to a Hibernate `Dialect` or `StatementInspector`), the
   `InverseManager` (Hibernate does not keep both sides of a relation in sync), sorting through a `TreeSet` with a comparator,
-  repository methods that can find the same entity several times where the size of the list matters, `java.util.Date`
-  values selected by a query (Hibernate returns `java.sql.Date`/`Timestamp`), `merge()` of a row that was deleted meanwhile
+  paged repository methods that can find the same entity several times, exceptions of `em.*` calls that are caught inside the
+  transaction (Hibernate marks it rollback-only, OpenJPA did not), `@Transactional(timeout = ..)` (never took effect with OpenJPA,
+  Hibernate aborts), `in` with an empty list in derived and criteria queries (OpenJPA: all rows, Hibernate: none), `merge()` of a row that was deleted meanwhile
   (OpenJPA: `OptimisticLockException`, Hibernate can insert it again), a `byte[]` changed in place (Hibernate writes it, OpenJPA did not
   notice), the state of entities after a rollback (OpenJPA restored the old values), `null` elements in an `@ElementCollection` (Hibernate
   does not store them), attributes mapped on getters where a fix needs the field, early
