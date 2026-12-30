@@ -837,7 +837,7 @@ class DowngradedBootManagedTest(unittest.TestCase):
 </project>"""})
             changes, todo = sm.fix_downgraded_boot_managed(pr.root, "3.5.16", local)
             pom = pr["pom.xml"]
-            self.assertIn("<artifactId>slf4j-api</artifactId></dependency>", pom)                   # managed entry dropped its version
+            self.assertNotIn("slf4j-api", pom)                   # a managed entry without a version would hide the one of Boot's BOM
             self.assertIn("<artifactId>logback-classic</artifactId></dependency>", pom)             # dependency: Boot's version
             self.assertIn("<artifactId>logback-classic</artifactId><version>1.5.34</version>", pom) # plugin dependency: set
             self.assertIn("<artifactId>logback-core</artifactId><version>1.2.13</version>", pom)    # not managed here: untouched

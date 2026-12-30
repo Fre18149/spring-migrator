@@ -914,6 +914,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             jc_, jt_ = fix_jackson2_json(root)
             changes += jc_
             todo_extra += jt_
+        changes += fix_mocked_entity_managers(root)
         changes += fix_batch5_launcher(root)
         changes += fix_response_error_handler(root)
     changes += fix_hibernate_props(root, db2_platform)
@@ -3590,9 +3591,9 @@ def _imports(java: str) -> list[str]:
 
 def _same_code(a: str, b: str) -> bool:
     """Same code, ignoring comments, formatting and import order - but not which classes are imported (javax/jakarta)."""
-    norm = lambda j: [re.sub(r"\s+", " ", ln).strip() for ln in
-                      "".join(t if c else ("\n" * t.count("\n") if t.startswith("/") else t) for c, t in _java_segments(j)).splitlines()
-                      if ln.strip() and not re.match(r"\s*import\s", ln)]
+    norm = lambda j: "".join(re.sub(r"\s+", "", ln) for ln in           # a formatter may wrap the lines differently
+                             "".join(t if c else ("\n" * t.count("\n") if t.startswith("/") else t) for c, t in _java_segments(j)).splitlines()
+                             if not re.match(r"\s*import\s", ln))
     return _imports(a) == _imports(b) and norm(a) == norm(b)
 
 
@@ -3613,7 +3614,8 @@ def write_generated(f: Path, text: str, root: Path, what: str, features: list[tu
         return [f"{rel(f, root)}: {what} (generated)"], todo
     missing = [d for d, rx in features if re.search(rx, text) and not re.search(rx, cur)]
     known = set(_code_lines(text)).union(*(_code_lines(v) for v in variants))
-    own = [ln for ln in _code_lines(cur) if ln not in known]
+    flat = "\n".join(re.sub(r"\s+", "", "".join(_code_lines(v))) for v in (text, *variants))
+    own = [ln for ln in _code_lines(cur) if ln not in known and re.sub(r"\s+", "", ln) not in flat]
     changes.append(f"{rel(f, root)}: {what} (" + ("re-created; it lacked: " + "; ".join(missing) if missing else "updated") + ")")
     if own:
         todo.append(f"{rel(f, root)} was regenerated - it had {len(own)} line(s) the tool does not generate (an older tool "
@@ -8623,15 +8625,25 @@ BOOT_MANAGED_PROPS = (
 )
 
 
+# of these, not a property of Boot 3's own parent
+_NOT_IN_BOOT3 = {"spring.version", "jackson.version", "httpclient.version", "httpcore.version", "javax-servlet.version"}
+
+
 def cm_stale_version_pins(root: Path) -> tuple[list[str], list[str]]:
     changes = []
+    # A property the project's own POMs refer to is only defined elsewhere when Boot's parent is the parent: with the BOM
+    # imported (own company parent) its removal leaves ${querydsl.version} unresolved.
+    poms = {p: read(p) or "" for p in walk(root) if p.name == "pom.xml"}
+    boot_parent = any(re.search(r"<parent>(?:(?!</parent>).)*<artifactId>spring-boot-(?:starter-)?parent<", t, re.S) for t in poms.values())
+    used = {m for t in poms.values() for m in re.findall(r"\$\{([\w.\-]+)\}", t)}
+    keep = {x for x in used if not boot_parent or x in _NOT_IN_BOOT3}
     for p in walk(root):
         t = read(p)
         if t is None:
             continue
         new = t
         if p.name == "pom.xml":
-            for prop in BOOT_MANAGED_PROPS:
+            for prop in (x for x in BOOT_MANAGED_PROPS if x not in keep):
                 new = re.sub(r"^[ \t]*<" + re.escape(prop) + r">[^<]*</" + re.escape(prop) + r">[ \t]*\r?\n", "", new, flags=re.M)
         elif p.name == "gradle.properties":
             for prop in BOOT_MANAGED_PROPS:
@@ -8640,7 +8652,8 @@ def cm_stale_version_pins(root: Path) -> tuple[list[str], list[str]]:
             for prop in BOOT_MANAGED_PROPS:
                 new = re.sub(r"^\s*(?:ext|extra)\s*\[\s*['\"]" + re.escape(prop) + r"['\"]\s*\]\s*=.*\r?\n?", "", new, flags=re.M)
         if write_if_changed(p, t, new):
-            removed = [x for x in BOOT_MANAGED_PROPS if x in t and x not in new]
+            removed = [x for x in BOOT_MANAGED_PROPS if re.search(rf"<{re.escape(x)}>|\b{re.escape(x)}\b(?!\}})", t)
+                       and not re.search(rf"<{re.escape(x)}>|(?<!\{{)\b{re.escape(x)}\b", new)]
             changes.append(f"{rel(p, root)}: removed stale Boot-managed version pin(s): {', '.join(removed)}")
     return changes, []
 
@@ -12597,6 +12610,7 @@ def fix_downgraded_boot_managed(root: Path, boot_version: str | None, local_repo
             continue
         t = read(bf) or ""
         plugin_spans = [m.span() for m in re.finditer(r"<plugin>.*?</plugin>", t, re.S)]
+        mgmt_spans = [m.span() for m in re.finditer(r"<dependencyManagement>.*?</dependencyManagement>", t, re.S)]
         edits = []
         for m in re.finditer(r"<dependency>((?:(?!<dependency>).)*?)</dependency>", t, re.S):
             b = m.group(1).split("<exclusions>")[0]
@@ -12609,9 +12623,18 @@ def fix_downgraded_boot_managed(root: Path, boot_version: str | None, local_repo
                 continue
             in_plugin = any(a <= m.start() < z for a, z in plugin_spans)
             blk = m.group(0)
-            if in_plugin:
+            in_mgmt = any(a <= m.start() < z for a, z in mgmt_spans)
+            if in_mgmt and not re.sub(r"<!--.*?-->|<(groupId|artifactId|version|type|scope)>[^<]*</\1>|\s+", "", m.group(1), flags=re.S) \
+                    and "<scope>" not in b and _first_tag(b, "type") in (None, "", "jar"):
+                # an entry without a version would hide the one of Boot's BOM
+                ls = t.rfind("\n", 0, m.start()) + 1
+                whole = not t[ls:m.start()].strip() and re.match(r"[ \t]*\r?\n", t[m.end():])
+                edits.append((ls, m.end() + whole.end(), "", f"{key[0]}:{key[1]} {v}: managed version removed, Boot manages {managed[key]}") if whole else
+                             (m.start(), m.end(), "", f"{key[0]}:{key[1]} {v}: managed version removed, Boot manages {managed[key]}"))
+                continue
+            if in_plugin or in_mgmt:
                 new_blk = blk.replace(f"<version>{raw}</version>", f"<version>{managed[key]}</version>", 1)
-                what = f"set to Boot's {managed[key]} (plugin dependency)"
+                what = f"set to Boot's {managed[key]} ({'plugin dependency' if in_plugin else 'managed with more than a version'})"
             else:
                 new_blk = re.sub(r"\s*<version>" + re.escape(raw) + r"</version>", "", blk, count=1)
                 what = f"version removed, Boot manages {managed[key]}"
@@ -13306,7 +13329,36 @@ _UNDO_ADDED = {"DependsOnDatabaseInitialization": "org.springframework.boot.sql.
 
 def java_snapshot(root: Path) -> dict:
     """{file: text} of the Java sources and configuration files, to compare with after OpenRewrite ran."""
-    return {p: read(p) or "" for p in [*java_sources(root), *config_files(root)]}
+    xml = [p for p in walk(root) if p.name in ("validation.xml", "persistence.xml") and "/target/" not in p.as_posix()]
+    return {p: read(p) or "" for p in [*java_sources(root), *config_files(root), *xml]}
+
+
+_VALIDATION_TAGS = ("default-provider", "message-interpolator", "traversable-resolver", "constraint-validator-factory", "parameter-name-provider",
+                    "clock-provider", "value-extractor", "executable-validation", "constraint-mapping", "property")
+
+
+def _undo_xml_changes(p: Path, old: str, t: str) -> list[str]:
+    """A recipe for Apache BVal (Bean Validation 1.x) puts Hibernate Validator's defaults into every validation.xml, also in
+    place of the project's own classes; another one switches the shared cache of every persistence unit off."""
+    new, what = t, []
+    if p.name == "validation.xml":
+        for tag in _VALIDATION_TAGS[:5]:
+            was, now = (re.search(rf"<{tag}>\s*([^<]*?)\s*</{tag}>", x) for x in (old, new))
+            if not was or was.group(1).startswith("org.apache.bval") or now and now.group(1) == was.group(1):
+                continue
+            if now:
+                new = new[:now.start(1)] + was.group(1) + new[now.end(1):]
+            else:
+                later = "|".join(_VALIDATION_TAGS[_VALIDATION_TAGS.index(tag) + 1:])
+                at = re.search(rf"[ \t]*<(?:(?:{later})\b|/validation-config>)", new)
+                if not at:
+                    continue
+                new = new[:at.start()] + f"    <{tag}>{was.group(1)}</{tag}>\n" + new[at.start():]
+            what.append(f"{tag} {was.group(1)}")
+    elif "<shared-cache-mode>" not in old:
+        new = re.sub(r"[ \t]*<shared-cache-mode>\s*NONE\s*</shared-cache-mode>[ \t]*\r?\n?", "", new)
+        what += ["no shared-cache-mode"] if new != t else []
+    return what if write_if_changed(p, t, new) else []
 
 
 # Boot 2.4's recipe copies the data source's credentials there. The key is spring.liquibase.user, and the tool's own data
@@ -13333,6 +13385,11 @@ def undo_recipe_additions(root: Path, before: dict) -> list[str]:
         if not p.exists():
             continue
         t = read(p) or ""
+        if t != old and p.suffix == ".xml":
+            what = _undo_xml_changes(p, old, t)
+            if what:
+                changes.append(f"{rel(p, root)}: kept as it was ({', '.join(what)}) - an OpenRewrite recipe had replaced it")
+            continue
         if t != old and p.suffix != ".java":
             keys = _undo_added_credentials(p, old)
             if keys:
@@ -13916,12 +13973,21 @@ def autofix_compile_errors(root: Path, log: Path, classpath=None) -> list[str]:
             continue
         t = read(p) or ""
         new, imports, fields, what = t, set(), [], []
+        lines, code, gone = t.split("\n"), java_code_mask(t), []
+        for ln, _, msg in errs:                       # import of a removed class that only a comment still names
+            im = re.match(r"\s*import\s+(?:static\s+)?([\w.]+)\s*;", lines[ln - 1]) if 0 < ln <= len(lines) else None
+            if im and re.search(r"cannot find symbol|does not exist", msg) and not uses_simple_name(code, im.group(1).rsplit(".", 1)[-1]):
+                gone.append(im.group(1))
+        errs = [x for x in errs if not (0 < x[0] <= len(lines) and any(re.match(rf"\s*import\s+(?:static\s+)?{re.escape(g)}\s*;", lines[x[0] - 1]) for g in gone))]
         for ln, col, msg in sorted(errs, key=lambda x: (x[0], x[1]), reverse=True):   # bottom-up, right-to-left
             i = _offset(new, ln, col)
             r = _fix_at(new, i, msg, imports, fields, ctx) if i is not None else None
             if r:
                 new = r[0]
                 what.append(r[1])
+        for g in dict.fromkeys(gone):
+            new = remove_import(new, re.escape(g))
+            what.append(f"unused import of the removed {g.rsplit('.', 1)[-1]} dropped")
         for fq in fields:
             new = _add_field(new, fq)
         for imp in sorted(imports):
@@ -13931,6 +13997,33 @@ def autofix_compile_errors(root: Path, log: Path, classpath=None) -> list[str]:
                                         and i in java_imports(new)])
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root) if str(p).startswith(str(root)) else p}: {'; '.join(sorted(set(what)))}")
+    return changes
+
+
+def fix_mocked_entity_managers(root: Path) -> list[str]:
+    """Spring Data JPA 3.x asks the EntityManager for its factory when a JpaRepositoryFactory or SimpleJpaRepository is
+    created (2.x only looked at the delegate): tests that hand them a mock need the factory stubbed too."""
+    names, texts = {"JpaRepositoryFactory", "JpaRepositoryFactoryBean", "SimpleJpaRepository"}, {p: read(p) or "" for p in java_sources(root)}
+    found = True
+    while found:                                      # the project's own subclasses
+        rx = re.compile(r"\bclass\s+(\w+)[^{;]*?\bextends\s+(?:" + "|".join(sorted(names)) + r")\b")
+        found = {m for t in texts.values() for m in rx.findall(t)} - names
+        names |= found
+    use = re.compile(r"\b(?:" + "|".join(sorted(names)) + r")\b")
+    changes = []
+    for p, t in texts.items():
+        if "/src/test/" not in p.as_posix() or "getEntityManagerFactory" in t or not re.search(r"\bmock\(\s*EntityManager\.class", t) or not use.search(java_code_mask(t)):
+            continue
+        new, n = re.subn(r"(?m)^([ \t]*)((?:final\s+)?(?:var|EntityManager)\s+(\w+)\s*=\s*(?:Mockito\.)?mock\(\s*EntityManager\.class[^;]*;)[ \t]*$",
+                         lambda m: f"{m.group(0)}\n{m.group(1)}{'Mockito.' if 'Mockito.mock(' in m.group(2) else ''}when({m.group(3)}.getEntityManagerFactory())"
+                                   f".thenReturn({'Mockito.' if 'Mockito.mock(' in m.group(2) else ''}mock(EntityManagerFactory.class));", t)
+        if not n:
+            continue
+        if "Mockito.when(" not in new and not re.search(r"import\s+static\s+org\.mockito\.(?:Bdd)?Mockito\.(?:when|\*)\s*;", new):
+            new = re.sub(r"(?m)^(import\s+static\s+org\.mockito\.Mockito\.mock\s*;[ \t]*\n)", r"\1import static org.mockito.Mockito.when;\n", new, count=1)
+        new = add_import(new, ("jakarta" if "jakarta.persistence" in new else "javax") + ".persistence.EntityManagerFactory")
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: the mocked EntityManager has an EntityManagerFactory (Spring Data JPA 3 asks for it)")
     return changes
 
 
@@ -14170,8 +14263,56 @@ _BASIC_TO_JDBC = {
 _SEQUENCE_BASES = re.compile(r"DB2|Oracle|PostgreSQL|PostgresPlus|H2|HSQL|SQLServer|MariaDB|Derby|CockroachDB|HANA|Informix|Ingres")
 _REGISTER_TYPE_RX = re.compile(
     r"(?P<comments>(?:^[ \t]*//[^\n]*\n)*)^[ \t]*(?:this\.)?registerHibernateType\(\s*(?:java\.sql\.)?Types\.(?P<code>\w+)\s*,"
-    r"\s*(?:(?P<len>\d+)L?\s*,\s*)?(?:(?:org\.hibernate\.type\.)?StandardBasicTypes\.(?P<basic>\w+)\.getName\(\)|\"(?P<name>\w+)\")"
-    r"\s*\)\s*;[ \t]*\r?\n", re.M)
+    r"\s*(?:(?P<len>\d+|[A-Za-z_][\w.]*(?=\s*,))L?\s*,\s*)?(?:(?:org\.hibernate\.type\.)?StandardBasicTypes\.(?P<basic>\w+)\.getName\(\)|\"(?P<name>\w+)\""
+    r"|(?:org\.hibernate\.type\.)?(?P<cls>\w+)Type\.INSTANCE\.getName\(\))\s*\)\s*;[ \t]*\r?\n", re.M)
+_REGISTER_COLUMN_RX = re.compile(
+    r"(?P<comments>(?:^[ \t]*//[^\n]*\n)*)^[ \t]*(?:this\.)?registerColumnType\(\s*(?:java\.sql\.)?Types\.(?P<code>\w+)\s*,"
+    r"\s*(?:(?P<len>\d+|[A-Za-z_][\w.]*(?=\s*,))[lL]?\s*,\s*)?(?P<ddl>\"[^\"\n]*\")\s*\)\s*;[ \t]*\r?\n", re.M)
+
+
+def _basic_type_name(m: re.Match) -> str:
+    """LONG, STRING, BIG_DECIMAL ... of a registerHibernateType(...) call."""
+    if m.group("cls"):
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", "_", m.group("cls")).upper()
+    return (m.group("basic") or m.group("name") or "").upper()
+
+
+def _column_types_method(t: str, name: str) -> tuple[str, int]:
+    """registerColumnType(Types.X, [length,] "ddl") in the constructor of a dialect -> Hibernate 6's registerColumnTypes(..)."""
+    calls = list(_REGISTER_COLUMN_RX.finditer(t))
+    if not calls or re.search(r"\bvoid\s+registerColumnTypes\s*\(", t):
+        return t, 0
+    new = _REGISTER_COLUMN_RX.sub("", t)
+    ind = re.search(rf"^([ \t]*)(?:public|protected|private)?\s*{name}\s*\(", new, re.M)
+    i1 = ind.group(1) if ind else "    "
+    i2 = i1 + ("\t" if i1.startswith("\t") else i1 or "    ")
+    i3 = i2 + ("\t" if i1.startswith("\t") else i1 or "    ")
+    body, by_code = [], {}
+    for c in calls:
+        by_code.setdefault(c.group("code"), []).append(c)
+    for code, cs in by_code.items():
+        body += [i2 + ln.strip() for c in cs for ln in c.group("comments").splitlines()]
+        plain = next((c.group("ddl") for c in reversed(cs) if not c.group("len")), None)
+        sized = [c for c in cs if c.group("len")]
+        if sized:
+            base = plain or f"columnType(Types.{code})"
+            body += [f"{i2}ddlTypes.addDescriptor(CapacityDependentDdlType.builder(Types.{code}, {base}, {base}, this)"]
+            body += [f"{i3}.withTypeCapacity({c.group('len')}, {c.group('ddl')})" for c in sized]
+            body[-1] += ".build());"
+        else:
+            body.append(f"{i2}ddlTypes.addDescriptor(new DdlTypeImpl(Types.{code}, {plain}, this));")
+    method = (f"\n{i1}@Override\n{i1}protected void registerColumnTypes(TypeContributions typeContributions, ServiceRegistry serviceRegistry) {{\n"
+              f"{i2}super.registerColumnTypes(typeContributions, serviceRegistry);\n"
+              f"{i2}DdlTypeRegistry ddlTypes = typeContributions.getTypeConfiguration().getDdlTypeRegistry();\n" + "\n".join(body) + f"\n{i1}}}\n")
+    end = _class_end(new)
+    new = new[:end].rstrip() + "\n" + method + new[end:]
+    sql = "org.hibernate.type.descriptor.sql."
+    for imp in ["java.sql.Types", "org.hibernate.boot.model.TypeContributions", "org.hibernate.service.ServiceRegistry", sql + "spi.DdlTypeRegistry"] + \
+            [sql + "internal." + x for x in ("CapacityDependentDdlType", "DdlTypeImpl") if x in method]:
+        new = add_import(new, imp)
+    return new, len(calls)
+
+
 _SUPPORTS_SEQ_RX = re.compile(r"(?:^[ \t]*@Override\s*\n)?^([ \t]*)public\s+boolean\s+supportsSequences\s*\(\s*\)\s*\{\s*return\s+(true|false)\s*;\s*\}[ \t]*\r?\n", re.M)
 _REMOVED_DIALECT_API = ("registerColumnType", "registerFunction", "supportsPooledSequences", "getSequenceNextValString",
                         "getQuerySequencesString", "getCreateSequenceString", "getLimitString", "supportsLimit",
@@ -21161,13 +21302,13 @@ def fix_custom_dialects(root: Path, db2_platform: str | None = None) -> tuple[li
             # 2. registerHibernateType -> resolveSqlTypeDescriptor
             rules = []
             for rm in list(_REGISTER_TYPE_RX.finditer(new)):
-                basic = (rm.group("basic") or rm.group("name") or "").upper()
+                basic = _basic_type_name(rm)
                 jdbc = _BASIC_TO_JDBC.get(basic)
                 if not jdbc:
                     continue
                 rules.append((rm.group("comments"), rm.group("code"), rm.group("len"), jdbc))
             if rules and "resolveSqlTypeDescriptor" not in new:
-                new = _REGISTER_TYPE_RX.sub(lambda rm: "" if _BASIC_TO_JDBC.get((rm.group("basic") or rm.group("name") or "").upper())
+                new = _REGISTER_TYPE_RX.sub(lambda rm: "" if _BASIC_TO_JDBC.get(_basic_type_name(rm))
                                             else rm.group(0), new)
                 ind = re.search(rf"^([ \t]*)(?:public|protected|private)?\s*{name}\s*\(", new, re.M)
                 i1 = ind.group(1) if ind else "    "
@@ -21186,13 +21327,19 @@ def fix_custom_dialects(root: Path, db2_platform: str | None = None) -> tuple[li
                           f"{i1}}}\n")
                 end = _class_end(new)
                 new = new[:end].rstrip() + "\n" + method + new[end:]
-                # a constructor that only registered types is now empty
-                new = re.sub(rf"\n(?:[ \t]*\n)*[ \t]*public\s+{name}\s*\(\s*\)\s*\{{\s*(?:super\(\s*\)\s*;\s*)?\}}[ \t]*\n", "\n", new)
                 for imp in ("java.sql.Types", "org.hibernate.type.descriptor.jdbc.JdbcType",
                             "org.hibernate.type.descriptor.jdbc.spi.JdbcTypeRegistry"):
                     new = add_import(new, imp)
-                new = drop_unused_imports(new, ["org.hibernate.type.StandardBasicTypes"])
+                for i in java_imports(new):               # gone in Hibernate 6: also when a comment still names it
+                    if re.fullmatch(r"org\.hibernate\.type\.\w+Types?", i) and not uses_simple_name(java_code_mask(new), i.rsplit(".", 1)[-1]):
+                        new = remove_import(new, re.escape(i))
                 notes.append(f"registerHibernateType -> resolveSqlTypeDescriptor ({len(rules)} rule(s))")
+            new, n_col = _column_types_method(new, name)
+            if n_col:
+                notes.append(f"registerColumnType -> registerColumnTypes ({n_col} column type(s))")
+            if rules or n_col:
+                # a constructor that only registered types is now empty
+                new = re.sub(rf"\n(?:[ \t]*\n)*[ \t]*public\s+{name}\s*\(\s*\)\s*\{{\s*(?:super\(\s*\)\s*;\s*)?\}}[ \t]*\n", "\n", new)
             # 2b. STRING mappings must stay String for length 1 (also repairs dialects converted by spring-migrate < 2.3.1)
             fixed = _ensure_string_jdbc_types(new)
             if fixed != new:
@@ -21201,7 +21348,8 @@ def fix_custom_dialects(root: Path, db2_platform: str | None = None) -> tuple[li
             # 3. supportsSequences() (removed) -> getSequenceSupport()
             sm = _SUPPORTS_SEQ_RX.search(new)
             if sm and sm.group(2) == "true" and _SEQUENCE_BASES.search(base):
-                new = new[:sm.start()] + new[sm.end():]
+                doc = re.search(r"[ \t]*/\*\*(?:(?!\*/).)*\*/[ \t]*\n$", new[:sm.start()], re.S)       # with its Javadoc
+                new = new[:doc.start() if doc else sm.start()] + new[sm.end():]
                 new = re.sub(r"\n([ \t]*\n){2,}", "\n\n", new)
                 notes.append(f"supportsSequences() removed ({base} has sequence support in Hibernate 6)")
             elif sm and sm.group(2) == "false" and "getSequenceSupport" not in new:
@@ -21213,7 +21361,7 @@ def fix_custom_dialects(root: Path, db2_platform: str | None = None) -> tuple[li
                                  "org.hibernate.dialect.sequence.SequenceSupport")
                 notes.append("supportsSequences() false -> getSequenceSupport() NoSequenceSupport")
             for api in _REMOVED_DIALECT_API:
-                if re.search(rf"\b{api}\s*\(", new):
+                if re.search(rf"\b{api}\s*\(", java_code_mask(new)):
                     todo.append(f"{rel(p, root)}: {api}(...) no longer exists in Hibernate 6 Dialect - port it "
                                 f"(see the Hibernate 6.0 migration guide, 'Dialect' section)")
         if write_if_changed(p, t, new):
@@ -21319,14 +21467,23 @@ def fix_build_wrappers(root: Path, boot_line: str) -> list[str]:
     return changes
 
 
+def _version_properties(root: Path, artifact: str) -> set[str]:
+    """Names of the POM properties that hold the version of this artifact (regex), whatever the project calls them."""
+    rx = re.compile(r"<artifactId>(?:" + artifact + r")</artifactId>\s*<version>\s*\$\{([\w.\-]+)\}\s*</version>")
+    return {m for bf in build_files(root) if bf.name == "pom.xml" for m in rx.findall(read(bf) or "") if not m.startswith("project.")}
+
+
 def fix_spring_cloud_train(root: Path, boot_line: str) -> list[str]:
     changes = []
+    names = _version_properties(root, "spring-cloud-dependencies")
+    own = "|".join(re.escape(n) for n in sorted(names)) or r"(?!)"
     for bf in build_files(root):
         t = read(bf) or ""
-        if "spring-cloud" not in t:
+        if "spring-cloud" not in t and not re.search(rf"<(?:{own})>", t):
             continue
         want = cloud_version_for(boot_line)
         new = re.sub(r"(<spring-cloud(?:-dependencies)?\.version>)[^<]+(</spring-cloud(?:-dependencies)?\.version>)", rf"\g<1>{want}\g<2>", t)
+        new = re.sub(rf"(<({own})>)[^<$]+(</\2>)", rf"\g<1>{want}\g<3>", new) if names else new
         new = re.sub(r"(<artifactId>spring-cloud-dependencies</artifactId>\s*<version>)(?!\$\{)[^<]+(</version>)", rf"\g<1>{want}\g<2>", new)
         new = re.sub(r"(springCloudVersion['\"]?\s*[,=:]\s*\(?\s*['\"])[^'\"]+(['\"])", rf"\g<1>{want}\g<2>", new)
         new = re.sub(r"(spring-cloud-dependencies:)[\w.\-]+(['\"])", rf"\g<1>{want}\g<2>", new)
@@ -21343,10 +21500,13 @@ def fix_spring_cloud_train(root: Path, boot_line: str) -> list[str]:
 
 def bump_boot(root: Path, version: str) -> list[str]:
     changes = []
+    names = _version_properties(root, "spring-boot-(?:starter-parent|dependencies)")
+    own = "|".join(re.escape(n) for n in sorted(names)) or r"(?!)"
     for bf in build_files(root):
         t = read(bf) or ""
         new = re.sub(r"(<artifactId>spring-boot-(?:starter-parent|dependencies)</artifactId>\s*<version>)(?!\$\{)[^<]+(</version>)", rf"\g<1>{version}\g<2>", t)
         new = re.sub(r"(<spring-boot(?:-dependencies)?\.version>)[^<]+(</spring-boot(?:-dependencies)?\.version>)", rf"\g<1>{version}\g<2>", new)
+        new = re.sub(rf"(<({own})>)[^<$]+(</\2>)", rf"\g<1>{version}\g<3>", new) if names else new
         new = re.sub(r"(<artifactId>spring-boot-maven-plugin</artifactId>\s*<version>)(?!\$\{)[^<]+(</version>)", rf"\g<1>{version}\g<2>", new)
         new = re.sub(r"(id\s*\(?\s*['\"]org\.springframework\.boot['\"]\s*\)?\s*version\s*\(?\s*['\"])[^'\"]+(['\"])", rf"\g<1>{version}\g<2>", new)
         new = re.sub(r"(springBootVersion\s*=\s*['\"])[^'\"]+(['\"])", rf"\g<1>{version}\g<2>", new)
@@ -21365,6 +21525,10 @@ def bump_boot(root: Path, version: str) -> list[str]:
 
 def fix_third_party(root: Path) -> list[str]:
     changes = []
+    managed_qd = {_first_tag(d.group(1), "artifactId") for bf in build_files(root) if bf.name == "pom.xml"
+                  for dm in re.finditer(r"<dependencyManagement>.*?</dependencyManagement>", read(bf) or "", re.S)
+                  for d in re.finditer(r"<dependency>(.*?)</dependency>", dm.group(0), re.S)
+                  if "<groupId>com.querydsl</groupId>" in d.group(1) and _first_tag(d.group(1), "version")}
     for bf in build_files(root):
         t = read(bf) or ""
         new = t
@@ -21378,6 +21542,8 @@ def fix_third_party(root: Path) -> list[str]:
         # Querydsl needs the jakarta classifier from Boot 3 on
         def qd(mm):
             b = mm.group(0)
+            nl = "\n" + (re.search(r"\n([ \t]*)<artifactId>", b) or ["", "      "])[1]
+            version = "" if mm.group(1) == "dependency" and _first_tag(b, "artifactId") in managed_qd else f"<version>5.1.0</version>{nl}"
             if "<classifier>" in b:
                 # querydsl-apt:jpa registers the javax JPA processor inside javac -> "NoClassDefFoundError: javax/persistence/Entity"
                 if not re.search(r"<artifactId>querydsl-(?:apt|jpa)</artifactId>", b):
@@ -21385,15 +21551,15 @@ def fix_third_party(root: Path) -> list[str]:
                 out = re.sub(r"<classifier>\s*(?:jpa|general)\s*</classifier>", "<classifier>jakarta</classifier>", b)
                 v = _first_tag(out, "version")
                 if not v and "<classifier>jakarta</classifier>" in out:
-                    # managed versions do not apply to a classified dependency (also repairs earlier runs that left it out)
-                    return out.replace("<classifier>jakarta</classifier>", "<version>5.1.0</version>\n      <classifier>jakarta</classifier>", 1)
+                    # Boot's managed version does not apply to a classified dependency (also repairs earlier runs that left it out)
+                    return out.replace("<classifier>jakarta</classifier>", version + "<classifier>jakarta</classifier>", 1)
                 if out != b and v and not v.startswith("${") and vtuple(v)[0] < 5:
                     out = out.replace(f"<version>{v}</version>", "<version>5.1.0</version>", 1)   # jakarta classifier exists from 5.0
                 return out
-            out = re.sub(r"(<artifactId>querydsl-(?:apt|jpa)</artifactId>)", r"\1\n      <classifier>jakarta</classifier>", b, count=1)
+            out = re.sub(r"(<artifactId>querydsl-(?:apt|jpa)</artifactId>)", lambda x: x.group(1) + nl + "<classifier>jakarta</classifier>", b, count=1)
             if not re.search(r"<version>", out):
-                # managed versions do not apply to a classified dependency: it needs its own (Boot 3.5/4.x manage 5.1.0)
-                out = out.replace("<classifier>jakarta</classifier>", "<version>5.1.0</version>\n      <classifier>jakarta</classifier>", 1)
+                # Boot's managed version does not apply to a classified dependency: it needs its own (Boot 3.5/4.x manage 5.1.0)
+                out = out.replace("<classifier>jakarta</classifier>", version + "<classifier>jakarta</classifier>", 1)
             return out
         new = re.sub(r"<(dependency|path)>(?:(?!<\1>).)*?<groupId>com\.querydsl</groupId>(?:(?!<\1>).)*?</\1>", qd, new, flags=re.S)
         new = re.sub(r"(['\"]com\.querydsl:querydsl-(?:apt|jpa)(?::[\d.]+)?)(['\"])", r"\1:jakarta\2", new) if "querydsl" in new and ":jakarta" not in new and bf.name != "pom.xml" else new
@@ -23144,6 +23310,38 @@ def plan_stages(target: str, java: int, junit4: bool, spring_v: str, extra_recip
     return stages
 
 
+def _done_file(root: Path) -> Path | None:
+    d = git(root, "rev-parse", "--absolute-git-dir", check=False).strip()
+    return Path(d) / "spring-migrate-stages.json" if d else None
+
+
+def _stages_done(root: Path) -> set[str]:
+    """Stages this version of the tool finished with a green build in the history of the current branch: a run that stopped
+    later continues behind them. Kept in .git, it says nothing about other clones."""
+    f = _done_file(root)
+    try:
+        data = json.loads(read(f) or "{}") if f and f.exists() else {}
+    except ValueError:
+        return set()
+    if data.get("version") != __version__:
+        return set()
+    return {k for k, sha in data.get("stages", {}).items()
+            if git_run(root, "merge-base", "--is-ancestor", sha, "HEAD").returncode == 0}
+
+
+def _mark_stage_done(root: Path, key: str) -> None:
+    f = _done_file(root)
+    if not f:
+        return
+    try:
+        data = json.loads(read(f) or "{}") if f.exists() else {}
+    except ValueError:
+        data = {}
+    stages = data.get("stages", {}) if data.get("version") == __version__ else {}
+    stages[key] = git(root, "rev-parse", "HEAD").strip()
+    f.write_text(json.dumps({"version": __version__, "stages": stages}, indent=1), encoding="utf-8")
+
+
 def cmd_migrate(a) -> int:
     root = Path(a.path).resolve()
     if not root.is_dir():
@@ -23239,6 +23437,19 @@ def cmd_migrate(a) -> int:
             return 0
         say(f"[preflight] Boot {bv} detected -> resuming with stage(s): {', '.join(st.key for st in stages)}")
 
+    finished: set[str] = set()
+    if not only and not a.no_git and not a.openjpa_only and not a.dry_run:
+        done_keys = finished = _stages_done(root)
+        skip = []
+        for st in stages[:-1]:
+            if st.key not in done_keys:
+                break
+            skip.append(st.key)
+        if skip:
+            stages = stages[len(skip):]
+            resuming = True
+            say(f"[preflight] {', '.join(skip)}: already done on this branch with a green build -> resuming with {stages[0].key}")
+
     # ---- dry run ---------------------------------------------------------
     if a.dry_run:
         say("[dry-run] running the final-stage recipes against current code; nothing is modified.")
@@ -23325,7 +23536,7 @@ def cmd_migrate(a) -> int:
                 if d.get("status", "").startswith("NO compatible"):
                     todo_pre.append(f"`{d['coordinate']}` {d['current']}: {d['status']}")
         say(f"[deps] plan: {report_dir / DEP_PLAN_FILE} (edit and pass with --dependency-plan to change choices)")
-        if dep_plan.get("openjpaViaDependencies") and not a.no_openjpa and not any(st.key == OPENJPA_STAGE for st in stages) \
+        if dep_plan.get("openjpaViaDependencies") and OPENJPA_STAGE not in finished and not a.no_openjpa and not any(st.key == OPENJPA_STAGE for st in stages) \
                 and any(st.key.startswith("2-") for st in stages):
             say("[deps] OpenJPA comes in through a dependency -> adding the OpenJPA -> Hibernate stage")
             at = next(i for i, st in enumerate(stages) if st.key.startswith("2-"))
@@ -23571,6 +23782,8 @@ def cmd_migrate(a) -> int:
                 if ok and not sok:
                     ok = False
                     say(f"[stage {st.key}] the code builds and the tests pass, but the project's strict verification fails")
+            if ok and not a.no_git and not a.openjpa_only:
+                _mark_stage_done(root, st.key)
             say(f"[stage {st.key}] {'build OK' if ok else 'BUILD/TESTS FAILED'} ({_minutes(time.time() - t0)} for the stage)")
             if not ok:
                 show_errors(strict_log if strict_log and strict_log.exists() and (log_dir / f"{st.key}-build.log").exists()
