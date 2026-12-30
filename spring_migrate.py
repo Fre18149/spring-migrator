@@ -913,6 +913,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         changes += xc_
         todo_extra += xt_
         if boot_line.startswith("4"):
+            changes += fix_own_json_mappers(root, stage_rev)
             jc_, jt_ = fix_jackson2_json(root)
             changes += jc_
             todo_extra += jt_
@@ -928,6 +929,10 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     changes += fix_third_party(root)
     changes += fix_temporary_versions(root)
     if boot_line.startswith("4"):
+        b6_, b6t_ = fix_batch6(root)
+        changes += b6_
+        todo_extra += b6t_
+        changes += fix_added_versions(root, stage_rev)
         changes += fix_boot4_aspectj(root, stage_rev)
         changes += fix_sas_configurer_package(root)
         uc, ut = fix_boot4_undertow(root)
@@ -11710,6 +11715,284 @@ def fix_batch5_launcher(root: Path) -> list[str]:
     return changes
 
 
+_GET_JOB_HELPER = """
+    /** Spring Batch 6: JobRegistry.getJob returns null for an unknown job, up to Batch 5 it threw NoSuchJobException. */
+    private static Job requireJob(JobRegistry jobRegistry, String name) throws NoSuchJobException {
+        Job job = jobRegistry.getJob(name);
+        if (job == null) {
+            throw new NoSuchJobException("No job configuration with the name [" + name + "] was registered");
+        }
+        return job;
+    }
+"""
+_BATCH_CORE = "org.springframework.batch.core."
+
+
+def _batch_beans(t: str, mask: str) -> list[tuple]:
+    """(head, start and end of the declaration, return type, bean name) of the @Bean methods of a class."""
+    out = []
+    for h in _method_heads(mask):
+        if not re.search(r"@Bean\b", mask[h.start():h.start("name")]):
+            continue
+        tm = re.search(r"([\w.]+)(?:<[^;{}()]*>)?\s*$", mask[:h.start("name")])
+        if not tm:
+            continue
+        s, e, _ = _declaration_span(t, mask, tm.start())
+        nm = re.search(r"@Bean\s*\(\s*(?:(?:name|value)\s*=\s*)?\{?\s*\"([^\"]+)\"", t[s:h.start("name")])
+        out.append((h, s, e, tm.group(1).rsplit(".", 1)[-1], nm.group(1) if nm else h.group("name")))
+    return out
+
+
+def fix_batch6(root: Path) -> tuple[list[str], list[str]]:
+    """Spring Batch 6 behind the renames OpenRewrite does (JobLauncher -> JobOperator, JobExplorer -> JobRepository):
+    - TaskExecutorJobLauncher is no JobOperator: TaskExecutorJobOperator, which requires a JobRegistry;
+    - an own explorer bean would be a second JobRepository: JobRepository is a JobExplorer itself;
+    - MapJobRegistry registers the Job beans on its own; a JobRegistrySmartInitializingSingleton next to it fails with
+      DuplicateJobException;
+    - JobRegistry.getJob returns null instead of throwing NoSuchJobException; register(..) takes the Job;
+    - Boot 4 defines no JobRegistry bean any more."""
+    changes, todo = [], []
+    files = {p: t for p in java_sources(root) for t in [read(p) or ""] if "springframework.batch" in t}
+    if not files:
+        return changes, todo
+    everything = "\n".join(files.values())
+    own_registry = re.search(r"\bclass\s+\w+[^{;]*\b(?:implements|extends)\s[^{;]*\b(?:Map)?JobRegistry\b", everything)
+    registry_bean = any(ty in ("JobRegistry", "MapJobRegistry") for t in files.values() if "JobRegistry" in t for _, _, _, ty, _ in _batch_beans(t, java_code_mask(t)))
+    repositories = [(p, b, t[b[1]:b[2]]) for p, t in files.items() if "JobRepositoryFactoryBean" in t for b in _batch_beans(t, java_code_mask(t))
+                    if "JobRepositoryFactoryBean" in t[b[1]:b[2]]]
+    source = lambda decl: (re.search(r"\.\s*setDataSource\s*\(\s*([^;]*?)\s*\)\s*;", decl) or [None, None])[1]
+
+    def source_key(decl: str):
+        """The data source with the annotations of the parameter it comes from."""
+        s = source(decl)
+        pm = re.search(rf"((?:@[\w.]+(?:\([^()]*\))?\s*)*)(?:final\s+)?(?:[\w.]+\.)?DataSource\s+{re.escape(s)}\s*[,)]", decl) if s and s.isidentifier() else None
+        return (s, "".join(pm.group(1).split()) if pm else None)
+    dropped = {}
+    for p, t in files.items():
+        new, what = t, []
+        # the launcher
+        if "TaskExecutorJobLauncher" in java_code_mask(new):
+            new = re.sub(r"\bTaskExecutorJobLauncher\b", "TaskExecutorJobOperator", new)
+            while True:
+                mask = java_code_mask(new)
+                heads = [h for h in _method_heads(mask)]
+                hit = next((m for m in re.finditer(r"\bTaskExecutorJobOperator\s+(\w+)\s*=\s*new\s+TaskExecutorJobOperator\s*\(\s*\)\s*;", mask)
+                            if not re.search(rf"\b{m.group(1)}\s*\.\s*setJobRegistry\s*\(", mask[m.end():])), None)
+                if not hit:
+                    break
+                head = next((h for h in reversed(heads) if h.end() <= hit.start() <= _match_close(mask, h.end() - 1)), None)
+                arg = "new MapJobRegistry()"
+                own = re.search(r"\b(?:Map)?JobRegistry\s+(\w+)", head.group("params") or "") if head else None
+                field = re.search(r"(?m)^[ \t]*(?:private|protected)\s+(?:final\s+)?(?:Map)?JobRegistry\s+(\w+)\s*;", mask)
+                param = None
+                if own or field:
+                    arg = (own or field).group(1)
+                elif head and registry_bean and re.search(r"@Bean\b", mask[head.start():head.start("name")]) \
+                        and len(re.findall(rf"(?<![\w$.]){re.escape(head.group('name'))}\s*\(", mask)) == 1:
+                    arg, param = "jobRegistry", mask.index("(", head.start("name")) + 1
+                ind = re.match(r"[ \t]*", new[new.rfind("\n", 0, hit.start()) + 1:]).group(0)
+                new = new[:hit.end()] + f"\n{ind}{hit.group(1)}.setJobRegistry({arg});" + new[hit.end():]
+                if param:
+                    new = new[:param] + "JobRegistry jobRegistry" + (", " if (head.group("params") or "").strip() else "") + new[param:]
+                new = add_import(new, _BATCH_CORE + ("configuration.support.MapJobRegistry" if arg.startswith("new ") else "configuration.JobRegistry"))
+            what.append("TaskExecutorJobLauncher -> TaskExecutorJobOperator (a JobOperator, with the JobRegistry it requires)")
+        # the explorer
+        mask = java_code_mask(new)
+        for h, s, e, ty, bean in reversed(_batch_beans(new, mask)):
+            decl = new[s:e]
+            if ty not in ("JobRepository", "JobExplorer") or "JobExplorerFactoryBean" not in java_code_mask(decl):
+                continue
+            same = [r for r in repositories if source_key(r[2]) == source_key(decl)]
+            same = [r for r in same if r[0] == p] or (same if source_key(decl)[1] is not None else [])
+            called = re.search(rf"(?<![\w$.]){re.escape(h.group('name'))}\s*\(", mask[:s] + mask[e:])
+            qualified = [q for q, x in files.items() if re.search(rf'(?<!Qualifier\()"{re.escape(bean)}"', x[:s] + x[e:] if q == p else x)]
+            if same and not called and not qualified:
+                new = _cut_lines(new, s, e)
+                dropped[bean] = same[0][1][4]
+                what.append(f"bean {bean} removed: JobRepository is a JobExplorer in Spring Batch 6")
+            else:
+                i = h.start("name") - len(re.search(r"([\w.]+)\s*$", mask[:h.start("name")]).group(0))
+                if new[i:].startswith("JobRepository"):
+                    new = new[:i] + "JobExplorer" + new[i + len("JobRepository"):]
+                    new = add_import(new, _BATCH_CORE + "repository.explore.JobExplorer")
+                    what.append(f"bean {bean} is a JobExplorer (the factory creates no JobRepository)")
+                    todo.append(f"{rel(p, root)}: bean {bean}: JobExplorer is deprecated in Spring Batch 6 - inject the JobRepository instead")
+        # the registry
+        mask = java_code_mask(new)
+        for h, s, e, ty, bean in reversed(_batch_beans(new, mask)):
+            if ty in ("JobRegistrySmartInitializingSingleton", "JobRegistryBeanPostProcessor") and not own_registry and "setGroupName" not in new[s:e] \
+                    and not re.search(rf"(?<![\w$.]){re.escape(h.group('name'))}\s*\(", mask[:s] + mask[e:]):
+                new = _cut_lines(new, s, e)
+                what.append(f"bean {bean} removed: MapJobRegistry registers the jobs itself, both together fail with DuplicateJobException")
+        n0 = new
+        new = re.sub(r"(\.\s*register\s*\(\s*)new\s+ReferenceJobFactory\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*\)", r"\1\2)", new)
+        if new != n0:
+            what.append("JobRegistry.register(job)")
+        # parameters: a Set of JobParameter that know their name
+        mask = java_code_mask(new)
+        for m in list(re.finditer(r"\bnew\s+JobParameters\s*\(\s*(\w+)\s*\)", mask))[::-1]:
+            if re.search(rf"\bMap\s*<\s*String\s*,\s*JobParameter\b[^;=()]*>\s+{m.group(1)}\b", mask):
+                new = new[:m.start(1)] + f"new LinkedHashSet<>({m.group(1)}.values())" + new[m.end(1):]
+                new = add_import(new, "java.util.LinkedHashSet")
+                what.append("JobParameters from the values of the map")
+        n0 = new
+        new = re.sub(r"(\.\s*put\s*\(\s*)((?:\"[^\"\n]*\"|[\w.]+))(\s*,\s*new\s+JobParameter\s*(?:<[^()]*?>)?\s*\()(?!\s*\2\s*,)", r"\1\2\3\2, ", new)
+        if new != n0:
+            what.append("JobParameter with its name")
+        # unknown jobs
+        if "getJob" in new and "requireJob(" not in new:
+            n0 = new
+            new = re.sub(r"\.thenThrow\s*\(\s*(?:new\s+NoSuchJobException\s*\([^;]*?\)|NoSuchJobException\.class)\s*\)(?=\s*;)", ".thenReturn(null)", new) \
+                if re.search(r"\bgetJob\s*\([^;]*\.thenThrow", new) else new
+            new = re.sub(r"\bdoThrow\s*\(\s*(?:new\s+NoSuchJobException\s*\([^;]*?\)|NoSuchJobException\.class)\s*\)(\s*\.\s*when\s*\([^()]*\)\s*\.\s*getJob\b)",
+                         r"doReturn(null)\1", new)
+            if new != n0:
+                what.append("the mocked JobRegistry returns null for an unknown job")
+            mask = java_code_mask(new)
+            regs = set(re.findall(r"\b(?:Map)?JobRegistry\s+(\w+)\s*[;,)=]", mask))
+            calls = [m for v in sorted(regs) for m in re.finditer(rf"(?<![\w.])((?:this\s*\.\s*)?{v})\s*\.\s*getJob\s*\(", mask)
+                     if not re.search(r"\b(?:when|given|verify|willReturn|willThrow)\s*\(\s*$", mask[:m.start()])]
+            calls = [m for m in calls if "/src/test/" not in p.as_posix() or re.search(r"\bNoSuchJobException\b", mask)]
+            if calls:
+                for m in sorted(calls, key=lambda m: m.start(), reverse=True):
+                    new = new[:m.start()] + f"requireJob({m.group(1)}, " + new[m.end():]
+                end = _class_end(new)
+                new = new[:end].rstrip() + "\n" + _GET_JOB_HELPER + new[end:]
+                for i in ("job.Job", "configuration.JobRegistry", "launch.NoSuchJobException"):
+                    new = add_import(new, _BATCH_CORE + i)
+                what.append("JobRegistry.getJob returns null for an unknown job: NoSuchJobException as before")
+        if new != t:
+            new = drop_unused_imports(new, [i for i in java_imports(new) if i.startswith("org.springframework.") and not i.endswith("*")])
+        if write_if_changed(p, t, new):
+            files[p] = new
+            changes.append(f"{rel(p, root)}: Spring Batch 6: {'; '.join(dict.fromkeys(what))}")
+    for p, t in files.items():
+        new = t
+        for bean, repo in dropped.items():
+            new = re.sub(rf'(@Qualifier\(\s*"){re.escape(bean)}("\s*\))', rf"\g<1>{repo}\g<2>", new)
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: Spring Batch 6: @Qualifier of the removed explorer bean -> the JobRepository bean")
+    injected = any(re.search(r"\bJobRegistry\s+\w+\s*[;,)]", java_code_mask(t)) for p, t in files.items() if "/src/test/" not in p.as_posix())
+    if injected and not registry_bean and not own_registry:
+        for mod, pkg, app in boot_apps(root):
+            target = app.parent / "BatchJobRegistryConfiguration.java"
+            if target.exists() or not pkg:
+                continue
+            write_file(target, f"""package {pkg};
+
+import org.springframework.batch.core.configuration.JobRegistry;
+import org.springframework.batch.core.configuration.support.MapJobRegistry;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+/** Added by spring-migrate: the application injects the JobRegistry, which Spring Boot 4 no longer defines as a bean. */
+@Configuration(proxyBeanMethods = false)
+class BatchJobRegistryConfiguration {{
+
+    @Bean
+    JobRegistry jobRegistry() {{
+        return new MapJobRegistry();
+    }}
+}}
+""")
+            changes.append(f"{rel(target, root)}: Spring Batch 6: JobRegistry bean (Spring Boot 4 defines none any more)")
+    return changes, todo
+
+
+def _reactor_parents(root: Path, bf: Path) -> list[str]:
+    """Texts of the parent POMs of a module that are part of the project."""
+    poms = {_first_tag(re.sub(r"<(parent|dependencies|dependencyManagement|build|profiles)>.*?</\1>", "", read(b) or "", flags=re.S), "artifactId"): b
+            for b in build_files(root) if b.name == "pom.xml"}
+    out, seen, cur = [], {bf}, read(bf) or ""
+    while True:
+        pm = re.search(r"<parent>(.*?)</parent>", cur, re.S)
+        b = poms.get(_first_tag(pm.group(1), "artifactId")) if pm else None
+        if not b or b in seen:
+            return out
+        seen.add(b)
+        cur = read(b) or ""
+        out.append(cur)
+
+
+def fix_added_versions(root: Path, stage_rev: str | None) -> list[str]:
+    """OpenRewrite does not follow a BOM that the project's own parent imports: it writes Boot's version at the starters it
+    renames and imports Spring Cloud's BOM again in every module. The parent manages both; a second place to maintain
+    would stay behind at the next upgrade."""
+    changes = []
+    for bf in build_files(root):
+        if bf.name != "pom.xml":
+            continue
+        t = read(bf) or ""
+        parents = _reactor_parents(root, bf)
+        own = re.sub(r"<parent>.*?</parent>", "", t, flags=re.S)
+        imports = [m.group(1) for x in parents for d in re.findall(r"<dependency>(?:(?!</dependency>).)*?<scope>import</scope>.*?</dependency>", x, re.S)
+                   for m in [re.search(r"<artifactId>([^<]+)", d)] if m]
+        if "spring-boot-dependencies" not in imports + (["spring-boot-dependencies"] if re.search(r"<artifactId>spring-boot-dependencies</artifactId>", own) else []):
+            continue
+        was = git(root, "show", f"{stage_rev}:{rel(bf, root)}", check=False) if stage_rev else ""
+        had = lambda a: re.search(rf"<artifactId>{re.escape(a)}</artifactId>\s*<version>", was) is not None
+        new, what = t, []
+
+        def strip(m):
+            a = _first_tag(m.group(0), "artifactId")
+            if _first_tag(m.group(0), "groupId") != "org.springframework.boot" or "<scope>import</scope>" in m.group(0) or had(a):
+                return m.group(0)
+            r = re.sub(r"\n?[ \t]*<version>\d[^<]*</version>", "", m.group(0), count=1)
+            if r != m.group(0):
+                what.append(f"{a} without the version the parent manages")
+            return r
+        plugins = [m.span() for m in re.finditer(r"<plugins>.*?</plugins>", new, re.S)]
+        new = re.sub(r"<dependency>(?:(?!</dependency>).)*?</dependency>",
+                     lambda m: m.group(0) if any(a <= m.start() < b for a, b in plugins) else strip(m), new, flags=re.S)
+        for m in list(re.finditer(r"[ \t]*<dependency>(?:(?!</dependency>).)*?</dependency>[ \t]*\n?", new, re.S))[::-1]:
+            a = _first_tag(m.group(0), "artifactId")
+            if "<scope>import</scope>" in m.group(0) and a in imports and was and not re.search(rf"<artifactId>{re.escape(a)}</artifactId>", was):
+                new = new[:m.start()] + new[m.end():]
+                what.append(f"second import of {a} removed (the parent imports it)")
+        new = re.sub(r"[ \t]*<dependencyManagement>\s*<dependencies>\s*</dependencies>\s*</dependencyManagement>[ \t]*\n?", "", new)
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: {'; '.join(dict.fromkeys(what))}")
+    return changes
+
+
+def autofix_missing_boot_modules(root: Path, log: Path, boot_version: str | None, local_repo: Path) -> list[str]:
+    """Boot 4 split spring-boot-autoconfigure into modules. Where javac misses a package of org.springframework.boot, the
+    module that contains it (spring-boot-batch for org.springframework.boot.batch.autoconfigure) becomes a dependency."""
+    managed = {a for g, a in boot_managed_versions(boot_version, local_repo) if g == "org.springframework.boot"} if boot_version else set()
+    if "spring-boot-jdbc" not in managed:                       # before Boot 4
+        return []
+    need: dict[Path, dict] = {}
+    for f, _, _, msg in compile_errors(read(log) or ""):
+        pm = re.search(r"(?:package|Package|Paket) (org\.springframework\.boot\.[\w.]+)", msg)
+        p = Path(f)
+        if not pm or not p.exists():
+            continue
+        if root not in p.parents:
+            continue
+        seg = pm.group(1).split(".")[3:]
+        if "test" in seg[1:]:
+            i = seg.index("test", 1)
+            names = ["-".join(seg[:i]) + "-test"]
+        else:
+            names = ["-".join(seg[:n]) for n in range(len(seg), 0, -1)] + (["servlet"] if seg[:2] == ["web", "servlet"] else [])
+        a = next((f"spring-boot-{n}" for n in names if f"spring-boot-{n}" in managed), None)
+        if a:
+            mod = module_of(p, root)
+            main = "/src/test/" not in p.as_posix()
+            need.setdefault(mod, {})[a] = need.get(mod, {}).get(a, False) or main
+    changes = []
+    for mod, arts in need.items():
+        bf = next((mod / n for n in BUILD_FILE_NAMES if (mod / n).exists()), None)
+        if not bf:
+            continue
+        t = new = read(bf) or ""
+        for a, main in sorted(arts.items()):
+            new = build_add_dep(bf, new, "org.springframework.boot", a, scope=None if main else "test")
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: {', '.join(sorted(arts))} added (Spring Boot 4 moved these classes out of spring-boot-autoconfigure)")
+    return changes
+
+
 def fix_xss_block(root: Path) -> list[str]:
     """Spring Security 6 removed XXssConfig.block(boolean)/xssProtectionEnabled(boolean): headerValue(HeaderValue.X)."""
     changes = []
@@ -12122,6 +12405,52 @@ def fix_jackson2_json(root: Path) -> tuple[list[str], list[str]]:
     if done != (state.get("jackson2_json") or {}):
         write_state(root, jackson2_json=done)
     return changes, todo
+
+
+_DATE_FEATURES = {"WRITE_DATES_AS_TIMESTAMPS", "WRITE_DATE_KEYS_AS_TIMESTAMPS", "WRITE_DATES_WITH_ZONE_ID", "WRITE_DURATIONS_AS_TIMESTAMPS",
+                  "WRITE_DATE_TIMESTAMPS_AS_NANOSECONDS", "WRITE_DATES_WITH_CONTEXT_TIME_ZONE", "READ_DATE_TIMESTAMPS_AS_NANOSECONDS",
+                  "ADJUST_DATES_TO_CONTEXT_TIME_ZONE"}
+_ENUM_FEATURES = {"WRITE_ENUMS_USING_TO_STRING", "READ_ENUMS_USING_TO_STRING", "WRITE_ENUMS_USING_INDEX", "WRITE_ENUM_KEYS_USING_INDEX",
+                  "FAIL_ON_NUMBERS_FOR_ENUMS", "READ_UNKNOWN_ENUM_VALUES_AS_NULL", "READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE"}
+_FEATURE_CALL = re.compile(r"\.\s*(enable|disable|configure)\s*\(\s*((?:Serialization|Deserialization)Feature)\.(\w+)\s*(?:,\s*(true|false)\s*)?\)")
+
+
+def fix_own_json_mappers(root: Path, stage_rev: str | None) -> list[str]:
+    """Mappers the code creates itself: Jackson 3's defaults ignore unknown properties, write dates as text, sort properties
+    and serialize beans without properties. OpenRewrite drops the features that are Jackson 3's defaults anyway - with
+    JsonMapper.builderWithJackson2Defaults() they are needed again."""
+    if not stage_rev:
+        return []
+    changes = []
+    for p in java_sources(root):
+        t = read(p) or ""
+        if "tools.jackson.databind" not in t or not re.search(r"\bnew\s+(?:JsonMapper|ObjectMapper)\s*\(\s*\)|\bJsonMapper\s*\.\s*builder\s*\(\s*\)", t):
+            continue
+        was = git(root, "show", f"{stage_rev}:{rel(p, root)}", check=False)
+        if "com.fasterxml.jackson.databind" not in was or not re.search(r"\bnew\s+ObjectMapper\s*\(\s*\)|\bJsonMapper\s*\.\s*builder\s*\(\s*\)", was):
+            continue
+        rx = re.compile(r"\bnew\s+(?:JsonMapper|ObjectMapper)\s*\(\s*\)|\bJsonMapper\s*\.\s*builder\s*\(\s*\)")
+        spots = [m for m in rx.finditer(java_code_mask(t))]
+        lost, imports = [], set()
+        if len(spots) == 1:                                # otherwise nobody knows which mapper a feature belonged to
+            for m in _FEATURE_CALL.finditer(java_code_mask(was)):
+                op, cls, name, value = m.groups()
+                if re.search(rf"\bFeature\s*\.\s*{name}\b|\w+Feature\s*\.\s*{name}\b", t):
+                    continue
+                pkg = "tools.jackson.databind."
+                if name in _DATE_FEATURES or name in _ENUM_FEATURES:
+                    cls, pkg = "DateTimeFeature" if name in _DATE_FEATURES else "EnumFeature", pkg + "cfg."
+                imports.add(pkg + cls)
+                lost.append(f".{'enable' if op == 'enable' or value == 'true' else 'disable'}({cls}.{name})")
+        new = t
+        for m in reversed(spots):
+            new = new[:m.start()] + "JsonMapper.builderWithJackson2Defaults()" + "".join(dict.fromkeys(lost)) + ("" if "builder" in m.group(0) else ".build()") + new[m.end():]
+        new = add_import(new, "tools.jackson.databind.json.JsonMapper")
+        for i in sorted(imports):
+            new = add_import(new, i)
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: own JSON mapper keeps Jackson 2's defaults (builderWithJackson2Defaults{', ' + ', '.join(x[1:] for x in dict.fromkeys(lost)) if lost else ''})")
+    return changes
 
 
 _CSRF_HANDLER_METHOD = """
@@ -13473,11 +13802,11 @@ def undo_recipe_additions(root: Path, before: dict) -> list[str]:
         a, b = old.splitlines(keepends=True), t.splitlines(keepends=True)
         drop, names = set(), []
         for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-            if tag != "insert":
+            if tag not in ("insert", "replace"):
                 continue
             for j in range(j1, j2):
                 m = re.fullmatch(r"\s*@(\w+)(?:\(\s*proxyBeanMethods\s*=\s*false\s*\))?\s*", b[j])
-                if m and m.group(1) in _UNDO_ADDED:
+                if m and m.group(1) in _UNDO_ADDED and (tag == "insert" or f"@{m.group(1)}" not in old):
                     drop.add(j)
                     names.append(m.group(1))
         if not drop:
@@ -13755,6 +14084,9 @@ _CONVERSIONS = {
                                 ("java.time.LocalDateTime", "java.time.ZoneId")),
     ("HttpStatusCode", "HttpStatus"): ("{HttpStatus}.valueOf({e}.value())", ("org.springframework.http.HttpStatus",)),
     ("Timestamp", "LocalDateTime"): ("{e}.toLocalDateTime()", ()),
+    # Spring 7: HttpHeaders is no Map any more
+    ("HttpHeaders", "MultiValueMap<String,String>"): ("{e}.asMultiValueMap()", ()),
+    ("HttpHeaders", "Map<String,List<String>>"): ("{e}.asMultiValueMap()", ()),
     # Boot 3 LiquibaseProperties.getContexts()/getLabelFilter() are lists; SpringLiquibase still takes the joined string
     ("List<String>", "String"): ("{StringUtils}.collectionToCommaDelimitedString({e})", ("org.springframework.util.StringUtils",)),
 }
@@ -13882,6 +14214,118 @@ def _simple_type(t: str) -> str:
     return re.sub(r"[\w$]+\.", "", t.replace(" ", ""))
 
 
+# Spring Framework 7: HttpHeaders is no Map any more; Spring Batch 6: JobParameter(s) and JobExecution changed their accessors
+_RENAMED_CALLS = {
+    "HttpHeaders": {"containsKey": "containsHeader", "entrySet": "headerSet", "keySet": "headerNames"},
+    "JobParameter": {"getValue": "value", "getType": "type", "isIdentifying": "identifying"},
+    "JobExecution": {"getJobId": "getJobInstanceId"},
+}
+_HEADER_MAP_CALLS = {"values", "containsValue", "computeIfAbsent", "computeIfPresent", "compute", "merge", "replace", "replaceAll",
+                     "addIfAbsent", "toSingleValueMap"}
+
+
+def _fix_renamed_call(text: str, i: int, name: str, location: str, imports: set) -> tuple[str, str] | None:
+    """A method javac no longer finds at text[i] ('.') because the library renamed it."""
+    lm = re.search(r"([\w.$]+)(<.*>)?\s*$", location.strip())
+    mm = re.match(rf"\.(\s*){re.escape(name)}\s*(?=\()", text[i:])
+    if not lm:
+        return None
+    owner = lm.group(1).rsplit(".", 1)[-1]
+    if owner.endswith("Assert") and "HttpHeaders" in (lm.group(2) or ""):
+        # assertThat(headers).containsKey(..): AssertJ saw a Map
+        am = None
+        for am in re.finditer(r"\bassertThat\s*\(", text[:i + 1]):
+            pass
+        pc = balanced(text, am.end() - 1) if am else -1
+        if pc == -1 or ";" in text[am.start():i] or text[am.end():pc].endswith("asMultiValueMap()"):
+            return None
+        return text[:pc] + ".asMultiValueMap()" + text[pc:], "Spring 7: HttpHeaders is no Map any more - asMultiValueMap()"
+    if not mm:
+        return None
+    end = i + mm.end()
+    if name in _RENAMED_CALLS.get(owner, {}):
+        new = _RENAMED_CALLS[owner][name]
+        return text[:i] + "." + mm.group(1) + new + text[end:], f"{owner}.{name}() -> {new}()"
+    if owner == "HttpHeaders" and name in _HEADER_MAP_CALLS:
+        return text[:i] + ".asMultiValueMap()" + text[i:], "Spring 7: HttpHeaders is no Map any more - asMultiValueMap()"
+    if owner == "JobParameters" and name == "getParameters":
+        close = balanced(text, end)
+        if close == -1:
+            return None
+        what = "Spring Batch 6: JobParameters holds a Set of named JobParameters"
+        recv = _back_expr(text, i)
+        # for (Map.Entry<String, JobParameter<?>> e : parameters.getParameters().entrySet())
+        fm = re.search(r"\bfor\s*\(\s*((?:final\s+)?(?:Map\s*\.\s*)?Entry\s*<\s*String\s*,\s*(JobParameter(?:\s*<\s*\?\s*>)?)\s*>|var)\s+(\w+)\s*:\s*$", text[:recv])
+        em = re.match(r"\s*\.\s*entrySet\s*\(\s*\)\s*\)\s*\{", text[close + 1:])
+        if fm and em:
+            po = close + em.end()
+            pc = _match_close(java_code_mask(text), po)
+            body, v = text[po:pc], fm.group(3)
+            left = re.sub(rf"\b{v}\s*\.\s*getValue\s*\(\s*\)", v, re.sub(rf"\b{v}\s*\.\s*getKey\s*\(\s*\)", f"{v}.name()", body))
+            left = re.sub(rf"\b{v}\s*\.\s*getValue\s*\(\s*\)", f"{v}.value()", left)      # entry.getValue().getValue()
+            if not re.search(rf"\b{v}\s*\.\s*setValue\b", body):
+                return text[:fm.start(1)] + f"JobParameter<?> {v} : {text[recv:i]}.parameters()) {{" + left[1:] + text[pc:], what
+        for call, repl in ((r"get", "getParameter({})"), (r"containsKey", "getParameter({}) != null")):
+            cm = re.match(rf"\s*\.\s*{call}\s*\(", text[close + 1:])
+            pc = balanced(text, close + cm.end()) if cm else -1
+            if pc != -1:
+                new = text[i:i + 1] + repl.format(text[close + 1 + cm.end():pc])
+                if call == "containsKey":
+                    neg = re.search(r"!\s*$", text[:recv])
+                    a = neg.start() if neg else recv
+                    return text[:a] + "(" + text[recv:i] + (new.replace(" != null", " == null") if neg else new) + ")" + text[pc + 1:], what
+                return text[:i] + new + text[pc + 1:], what
+        cm = re.match(r"\s*\.\s*(isEmpty|size)\s*\(\s*\)", text[close + 1:])
+        if cm:
+            return text[:i] + (".isEmpty()" if cm.group(1) == "isEmpty" else ".parameters().size()") + text[close + 1 + cm.end():], what
+        cast = ""
+        if re.search(r"\bassertThat\s*\(\s*$", text[:recv]):
+            am = re.match(r"\s*\)(\s*)\.\s*(\w+)\s*\(", text[close + 1:])
+            keys = {"containsKey": "contains", "containsKeys": "contains", "containsOnlyKeys": "containsExactlyInAnyOrder",
+                    "doesNotContainKey": "doesNotContain", "doesNotContainKeys": "doesNotContain"}
+            if am and am.group(2) in ("isEmpty", "isNotEmpty", "hasSize"):
+                return text[:i] + ".parameters()" + text[close + 1:], what
+            if am and am.group(2) in keys:
+                jp = _type_ref(text, "org.springframework.batch.core.job.parameters.JobParameter", imports)
+                return (text[:i] + f".parameters()){am.group(1)}.extracting({jp}::name){am.group(1)}.{keys[am.group(2)]}(" + text[close + 1 + am.end():], what)
+            _type_ref(text, "java.util.Map", imports)
+            cast = "(Map<String, JobParameter<?>>) "
+        for c in ("java.util.LinkedHashMap", "java.util.stream.Collectors"):
+            _type_ref(text, c, imports)
+        jp = _type_ref(text, "org.springframework.batch.core.job.parameters.JobParameter", imports)
+        return (text[:recv] + cast + text[recv:i] + f".parameters().stream().collect(Collectors.toMap({jp}::name, p -> p, (a, b) -> a, LinkedHashMap::new))" + text[close + 1:], what)
+    return None
+
+
+def _fix_batch_constructor(text: str, i: int, msg: str, imports: set) -> tuple[str, str] | None:
+    """new JobExecution(..)/StepExecution(..) with the arguments of Batch 5, in tests: Batch 6 wants the id first and never null."""
+    mm = re.match(r"new\s+(JobExecution|StepExecution)\s*\(", text[i:])
+    fm = re.search(r"\((?:argument mismatch|actual)", msg) or re.search(r"(?:found|Ermittelt):\s+([^\n]+)", msg) \
+        or re.search(r"no suitable constructor found for \w+\(([^)]*)\)", msg)
+    if not mm or not fm or not fm.lastindex:
+        return None
+    po = i + mm.end() - 1
+    pc = balanced(text, po)
+    args = [a.strip() for a in split_top_level(text[po + 1:pc])] if pc != -1 else []
+    types = [x.strip().rsplit(".", 1)[-1] for x in fm.group(1).split(",")]
+    if not args or len(args) != len(types):
+        return None
+    by = dict(zip(types, args))
+    num = next((by[k] for k in ("long", "Long", "int", "Integer") if k in by), None)
+    ref = lambda c: _type_ref(text, "org.springframework.batch.core." + c, imports)
+    if mm.group(1) == "JobExecution":
+        if set(types) - {"long", "Long", "int", "Integer", "JobInstance", "JobParameters"}:
+            return None
+        new = [num or "1L", by.get("JobInstance") or f'new {ref("job.JobInstance")}(1L, "job")', by.get("JobParameters") or f'new {ref("job.parameters.JobParameters")}()']
+    else:
+        if not (num and "String" in by and "JobExecution" in by):
+            return None
+        new = [num, by["String"], by["JobExecution"]]
+    if new == args:
+        return None
+    return text[:po + 1] + ", ".join(new) + text[pc:], f"Spring Batch 6: {mm.group(1)}(id, ...)"
+
+
 def _fix_at(text: str, i: int, msg: str, imports: set, fields: list, ctx: dict | None = None) -> tuple[str, str] | None:
     """One compile error with a mechanical fix: (new text, description) or None."""
     ctx = ctx if ctx is not None else {}
@@ -13934,6 +14378,14 @@ def _fix_at(text: str, i: int, msg: str, imports: set, fields: list, ctx: dict |
         new_line = im.group(1) + new_cls + ("." + member if member else "") + im.group(3)
         return text[:ls] + new_line + text[ls + len(line):], f"moved class {cls} -> {new_cls}"
     sm, loc = _SYMBOL_RX.search(msg), _LOCATION_RX.search(msg)
+    if ctx.get("test") and re.search(r"\b(?:Job|Step)Execution\b", msg):
+        r = _fix_batch_constructor(text, i, msg, imports)
+        if r:
+            return r
+    if sm and loc:
+        r = _fix_renamed_call(text, i, sm.group(1), loc.group(1), imports)
+        if r:
+            return r
     if sm and sm.group(1) == "load" and loc and "PDDocument" in loc.group(1):
         mm = re.match(r"\.\s*load\s*\(", text[i:])
         rm = re.search(r"\bPDDocument\s*$", text[:i])
@@ -14047,6 +14499,7 @@ def autofix_compile_errors(root: Path, log: Path, classpath=None) -> list[str]:
         t = read(p) or ""
         new, imports, fields, what = t, set(), [], []
         lines, code, gone = t.split("\n"), java_code_mask(t), []
+        ctx["test"] = "/src/test/" in p.as_posix()
         for ln, _, msg in errs:                       # import of a removed class that only a comment still names
             im = re.match(r"\s*import\s+(?:static\s+)?([\w.]+)\s*;", lines[ln - 1]) if 0 < ln <= len(lines) else None
             if im and re.search(r"cannot find symbol|does not exist", msg) and not uses_simple_name(code, im.group(1).rsplit(".", 1)[-1]):
@@ -23808,16 +24261,18 @@ def cmd_migrate(a) -> int:
                     if ok:
                         break
                     builder._test_cp = None
+                    restore_files(saved)                      # a fix may change the POMs
                     fixed = autofix_compile_errors(root, log_dir / f"{st.key}-build.log", builder.test_classpath)
+                    if (st.boot_line or "").startswith("4"):
+                        fixed += autofix_missing_boot_modules(root, log_dir / f"{st.key}-build.log", stage_boot_version(root, builder, env), local_repository(builder.extra, env))
                     if not fixed:
                         break
                     for c in fixed:
                         say(f"  autofix: {c}")
                     if not a.no_git:
-                        restore_files(saved)
                         git(root, "add", "-A")
                         git(root, "commit", "-q", "-m", f"chore(migration): fix compile errors with one safe fix ({st.key}, round {rnd})")
-                        saved = add_properties_migrator(root) if saved else {}
+                    saved = add_properties_migrator(root) if saved else {}
                     say(f"[stage {st.key}] build + tests again after the compile fixes (round {rnd})")
                     ok = builder.verify(f"{st.key}-autofix{rnd}") == 0
                     if not ok:
@@ -24107,6 +24562,7 @@ def cmd_update(a) -> int:
             break
         builder._test_cp = None
         fixed = autofix_compile_errors(root, log_dir / "update-build.log", builder.test_classpath)
+        fixed += autofix_missing_boot_modules(root, log_dir / "update-build.log", bv, local_repository(extra, env))
         if not fixed:
             break
         for c in fixed:
