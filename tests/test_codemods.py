@@ -7116,3 +7116,136 @@ class KnownFailuresTest(unittest.TestCase):
         self.assertEqual(2, len(sm.undo_recipe_additions(pr.root, before)))
         self.assertEqual(old[1], pr[cfg])
         self.assertNotIn("DependsOnDatabaseInitialization", pr[java])
+
+
+class OwnParentPomTest(unittest.TestCase):
+    """A company parent that imports Boot's BOM, and what the jump to Boot 3 needs around it."""
+    J, T = "src/main/java/a/", "src/test/java/a/"
+    PARENT = ("<project>\n  <properties>\n    <boot.line>2.7.18</boot.line>\n    <cloud.train>2021.0.9</cloud.train>\n    <querydsl.version>5.0.0</querydsl.version>\n"
+              "    <h2.version>1.4.200</h2.version>\n    <xjc.version>3.3.1</xjc.version>\n  </properties>\n  <dependencyManagement>\n    <dependencies>\n"
+              "      <dependency>\n        <groupId>org.springframework.boot</groupId>\n        <artifactId>spring-boot-dependencies</artifactId>\n        <version>${boot.line}</version>\n"
+              "        <type>pom</type>\n        <scope>import</scope>\n      </dependency>\n"
+              "      <dependency>\n        <groupId>org.springframework.cloud</groupId>\n        <artifactId>spring-cloud-dependencies</artifactId>\n        <version>${cloud.train}</version>\n"
+              "        <type>pom</type>\n        <scope>import</scope>\n      </dependency>\n"
+              "      <dependency>\n        <groupId>com.querydsl</groupId>\n        <artifactId>querydsl-jpa</artifactId>\n        <version>${querydsl.version}</version>\n      </dependency>\n"
+              "    </dependencies>\n  </dependencyManagement>\n  <build><pluginManagement><plugins><plugin>\n    <groupId>org.apache.cxf</groupId>\n"
+              "    <artifactId>cxf-xjc-plugin</artifactId>\n    <version>${xjc.version}</version>\n  </plugin></plugins></pluginManagement></build>\n</project>\n")
+
+    def test_used_version_properties_stay(self):
+        pr = Project({"pom.xml": self.PARENT})
+        sm.cm_stale_version_pins(pr.root)
+        self.assertIn("<querydsl.version>5.0.0<", pr["pom.xml"])                  # ${querydsl.version} is used and nobody else defines it
+        self.assertNotIn("h2.version", pr["pom.xml"])
+        pr = Project({"pom.xml": pom("<dependency><artifactId>x</artifactId><version>${mockito.version}</version></dependency>")})
+        sm.cm_stale_version_pins(pr.root)
+        self.assertNotIn("<mockito.version>", pr["pom.xml"])                       # Boot's parent defines it
+
+    def test_versions_behind_own_property_names(self):
+        pr = Project({"pom.xml": self.PARENT})
+        sm.bump_boot(pr.root, "4.0.1")
+        sm.fix_spring_cloud_train(pr.root, "4.0")
+        sm.fix_cxf_generators(pr.root)
+        s = pr["pom.xml"]
+        self.assertIn("<boot.line>4.0.1<", s)
+        self.assertRegex(s, r"<cloud\.train>2025\.1\.")
+        self.assertRegex(s, r"<xjc\.version>4\.")
+        self.assertEqual([], sm.fix_cxf_generators(pr.root))
+
+    def test_querydsl_version_of_the_parent_is_used(self):
+        pr = Project({"pom.xml": self.PARENT, "m/pom.xml": "<project>\n  <dependencies>\n    <dependency>\n      <groupId>com.querydsl</groupId>\n"
+                                                           "      <artifactId>querydsl-jpa</artifactId>\n    </dependency>\n  </dependencies>\n</project>\n"})
+        sm.fix_third_party(pr.root)
+        self.assertIn("<artifactId>querydsl-jpa</artifactId>\n      <classifier>jakarta</classifier>\n    </dependency>", pr["m/pom.xml"])
+        self.assertIn("<artifactId>querydsl-jpa</artifactId>\n        <classifier>jakarta</classifier>", pr["pom.xml"])
+
+    def test_validation_xml_keeps_own_classes(self):
+        f, p = "src/main/resources/META-INF/validation.xml", "src/main/resources/META-INF/persistence.xml"
+        own = ("<validation-config>\n    <traversable-resolver>a.Mine</traversable-resolver>\n    <parameter-name-provider>a.Names</parameter-name-provider>\n"
+               "    <property name=\"x\">y</property>\n</validation-config>\n")
+        unit = "<persistence>\n  <persistence-unit name=\"u\">\n  </persistence-unit>\n</persistence>\n"
+        pr = Project({f: own, p: unit})
+        before = sm.java_snapshot(pr.root)
+        (pr.root / f).write_text("<validation-config>\n    <traversable-resolver>org.hibernate.validator.X</traversable-resolver>\n    <property name=\"x\">y</property>\n</validation-config>\n")
+        (pr.root / p).write_text(unit.replace("  </persistence-unit>", "    <shared-cache-mode>NONE</shared-cache-mode>\n  </persistence-unit>"))
+        sm.undo_recipe_additions(pr.root, before)
+        self.assertEqual(own, pr[f])
+        self.assertEqual(unit, pr[p])
+
+    def test_dialect_column_types(self):
+        pr = Project({self.J + "MyDialect.java": """\
+            package a;
+            import java.sql.Types;
+            import org.hibernate.dialect.DB2Dialect;
+            import org.hibernate.type.LongType;
+            /** Maps {@code LongType}. */
+            public class MyDialect extends DB2Dialect {
+                static final int LEN = 1;
+                public MyDialect() {
+                    super();
+                    registerColumnType(Types.BIGINT, "bigint");
+                    registerColumnType(Types.CHAR, LEN, "char");
+                    registerHibernateType(Types.BIGINT, LongType.INSTANCE.getName());
+                }
+            }
+            """})
+        _, todo = sm.fix_custom_dialects(pr.root)
+        s = pr[self.J + "MyDialect.java"]
+        self.assertEqual([], todo)
+        self.assertNotIn("import org.hibernate.type.LongType;", s)
+        self.assertNotIn("public MyDialect()", s)
+        self.assertIn('ddlTypes.addDescriptor(new DdlTypeImpl(Types.BIGINT, "bigint", this));', s)
+        self.assertIn('.withTypeCapacity(LEN, "char").build());', s)
+        self.assertIn("if (jdbcTypeCode == Types.BIGINT)", s)
+        self.assertEqual(([], []), sm.fix_custom_dialects(pr.root))
+
+    def test_batch_explorer_transaction_manager(self):
+        pr = Project({self.J + "B.java": """\
+            package a;
+            class B {
+                @Bean
+                JobExplorer explorer() throws Exception {
+                    JobExplorerFactoryBean f = new JobExplorerFactoryBean();
+                    f.setDataSource(ds);
+                    return f.getObject();
+                }
+            }
+            """})
+        sm.fix_batch5_explorer(pr.root)
+        s = pr[self.J + "B.java"]
+        self.assertIn("explorer(PlatformTransactionManager transactionManager) throws", s)
+        self.assertIn("        f.setTransactionManager(transactionManager);\n", s)
+        self.assertEqual(([], []), sm.fix_batch5_explorer(pr.root))
+
+    def test_mocked_entity_manager(self):
+        pr = Project({self.J + "MyFactory.java": "package a;\npublic class MyFactory extends JpaRepositoryFactory {}\n",
+                      self.T + "FactoryTest.java": "package a;\nimport static org.mockito.Mockito.mock;\nimport jakarta.persistence.EntityManager;\nclass FactoryTest {\n"
+                                                   "    void x() {\n        EntityManager em = mock(EntityManager.class);\n        new MyFactory(em);\n    }\n}\n",
+                      self.T + "OtherTest.java": "package a;\nclass OtherTest { EntityManager em = mock(EntityManager.class); }\n"})
+        self.assertEqual(1, len(sm.fix_mocked_entity_managers(pr.root)))
+        s = pr[self.T + "FactoryTest.java"]
+        self.assertIn("        when(em.getEntityManagerFactory()).thenReturn(mock(EntityManagerFactory.class));\n", s)
+        self.assertIn("import static org.mockito.Mockito.when;", s)
+
+    def test_import_only_a_comment_uses(self):
+        pr = Project({self.J + "C.java": "package a;\n\nimport x.y.Gone;\n\n/** Replaces {@link Gone}. */\nclass C {}\n"})
+        log = pr.root / "b.log"
+        log.write_text(f"[ERROR] {pr.root / (self.J + 'C.java')}:[3,11] cannot find symbol\n  symbol:   class Gone\n  location: package x.y\n")
+        self.assertEqual(1, len(sm.autofix_compile_errors(pr.root, log)))
+        self.assertNotIn("import x.y.Gone", pr[self.J + "C.java"])
+
+    def test_wrapped_lines_are_the_same_code(self):
+        self.assertTrue(sm._same_code("class A { int a(int x, int y) { return x; } }", "class A {\n  int a(\n      int x, int y) {\n    return x; }\n}\n"))
+        self.assertFalse(sm._same_code("class A { int a; }", "class A { long a; }"))
+
+    def test_finished_stages_are_remembered(self):
+        import subprocess
+        pr = Project({"a.txt": "1\n"})
+        run = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], cwd=pr.root, check=True, capture_output=True)
+        run("init", "-q")
+        run("add", "-A")
+        run("commit", "-q", "-m", "one")
+        sm._mark_stage_done(pr.root, "1-x")
+        self.assertEqual({"1-x"}, sm._stages_done(pr.root))
+        run("checkout", "-q", "--orphan", "other")
+        run("commit", "-q", "-m", "two")
+        self.assertEqual(set(), sm._stages_done(pr.root))                          # not in the history of this branch

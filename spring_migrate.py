@@ -799,6 +799,8 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     changes += fix_hibernate6_types(root)
     jc, jt = fix_jaxb_tooling(root)
     changes += jc
+    if not boot_line.startswith("2"):
+        changes += fix_cxf_generators(root)
     todo_extra = jt
     if not boot_line.startswith("2"):
         bc0_, bt0_ = fix_jpa_base_configuration(root)
@@ -916,6 +918,9 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
             todo_extra += jt_
         changes += fix_mocked_entity_managers(root)
         changes += fix_batch5_launcher(root)
+        be_, bet_ = fix_batch5_explorer(root)
+        changes += be_
+        todo_extra += bet_
         changes += fix_response_error_handler(root)
     changes += fix_hibernate_props(root, db2_platform)
     changes += fix_build_wrappers(root, boot_line)
@@ -11654,6 +11659,42 @@ def fix_httpclient5_ssl(root: Path) -> tuple[list[str], list[str]]:
 _XSS = "XXssProtectionHeaderWriter.HeaderValue."
 
 
+def fix_batch5_explorer(root: Path) -> tuple[list[str], list[str]]:
+    """Spring Batch 5's JobExplorerFactoryBean needs a transaction manager ("TransactionManager must not be null")."""
+    changes, todo = [], []
+    for p in java_sources(root):
+        t = read(p) or ""
+        if "JobExplorerFactoryBean" not in t:
+            continue
+        new = t
+        for var in dict.fromkeys(re.findall(r"\bJobExplorerFactoryBean\s+(\w+)\s*=\s*new\s+JobExplorerFactoryBean\s*\(\s*\)\s*;", java_code_mask(t))):
+            mask = java_code_mask(new)
+            m = re.search(rf"\bJobExplorerFactoryBean\s+{var}\s*=\s*new\s+JobExplorerFactoryBean\s*\(\s*\)\s*;", mask)
+            span = _span_at(_method_spans(mask), m.start())
+            if not span or re.search(rf"\b{var}\s*\.\s*setTransactionManager\s*\(", mask[span[0]:span[1]]):
+                continue
+            tm = re.search(r"(?m)^[ \t]*(?:private|protected)\s+(?:final\s+)?PlatformTransactionManager\s+(\w+)\s*;", mask)
+            head = next((h for h in _method_heads(mask) if h.end() - 1 == span[0]), None)
+            own = re.search(r"\bPlatformTransactionManager\s+(\w+)", head.group("params") or "") if head else None
+            name, params = (own or tm).group(1) if own or tm else None, None
+            if not name:
+                called = head and re.search(rf"(?<![\w$]){re.escape(head.group('name'))}\s*\(", mask[:head.start("name")] + " " * len(head.group("name")) + mask[head.end():])
+                if not head or not re.search(r"@Bean\b", mask[head.start():head.start("name")]) or called:
+                    todo.append(f"{rel(p, root)}: Spring Batch 5: {var}.setTransactionManager(...) is required for the JobExplorerFactoryBean - pass the transaction manager")
+                    continue
+                name = "transactionManager"
+                op = mask.index("(", head.start("name"))
+                params = (op + 1, "PlatformTransactionManager transactionManager" + (", " if mask[op + 1:_match_close(mask, op)].strip() else ""))
+            ind = re.match(r"[ \t]*", new[new.rfind("\n", 0, m.start()) + 1:]).group(0)
+            new = new[:m.end()] + f"\n{ind}{var}.setTransactionManager({name});" + new[m.end():]
+            if params:
+                new = new[:params[0]] + params[1] + new[params[0]:]
+                new = add_import(new, "org.springframework.transaction.PlatformTransactionManager")
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: Spring Batch 5: the JobExplorerFactoryBean gets the transaction manager it requires")
+    return changes, todo
+
+
 def fix_batch5_launcher(root: Path) -> list[str]:
     """Spring Batch 5 renamed SimpleJobLauncher to TaskExecutorJobLauncher (SimpleJobLauncher is gone in Batch 6)."""
     changes = []
@@ -12499,6 +12540,38 @@ JAXB_ARTIFACTS = {  # (old group, old artifact) -> (new group, new artifact, ver
 # jaxb2-basics 1.x/2.x "...2" interfaces became the plain names in org.jvnet.jaxb 4.x
 JAXB_RUNTIME_RENAMES = {n + "2": n for n in ("ToString", "Equals", "HashCode", "CopyTo", "MergeFrom", "ToStringStrategy",
                                               "EqualsStrategy", "HashCodeStrategy", "CopyStrategy", "MergeStrategy")}
+
+
+_CXF_GENERATORS = {"cxf-xjc-plugin": ("4.1", "4.1.4"), "cxf-codegen-plugin": ("4.1", "4.1.10")}
+
+
+def fix_cxf_generators(root: Path) -> list[str]:
+    """cxf-xjc-plugin / cxf-codegen-plugin 3.x and their XJC extensions generate javax.xml.bind classes; 4.x generates
+    jakarta.xml.bind. The version may sit in a property of a parent POM."""
+    changes, props = [], {}
+    poms = [bf for bf in build_files(root) if bf.name == "pom.xml"]
+    rx = re.compile(r"(<artifactId>(cxf-xjc-plugin|cxf-codegen-plugin)</artifactId>\s*<version>)([^<]+)(</version>)")
+    ext = re.compile(r"(org\.apache\.cxf\.xjcplugins:[\w\-]+:)([\w.\-]+|\$\{[\w.\-]+\})")
+    ext_dep = re.compile(r"(<groupId>org\.apache\.cxf\.xjcplugins</groupId>\s*<artifactId>[\w\-]+</artifactId>\s*<version>)([^<]+)(</version>)")
+    if not any("org.apache.cxf" in (read(bf) or "") for bf in poms):
+        return changes
+    for artifact, v in [(m.group(2), m.group(3)) for bf in poms for m in rx.finditer(read(bf) or "")] + \
+            [("cxf-xjc-plugin", m.group(2)) for bf in poms for r in (ext, ext_dep) for m in r.finditer(read(bf) or "")]:
+        if v.strip().startswith("${"):
+            props.setdefault(v.strip()[2:-1], artifact)
+    old = lambda v: re.match(r"[0-3]\.", v) is not None
+    want = {a: latest_patch("org.apache.cxf", a, *_CXF_GENERATORS[a]) for a in _CXF_GENERATORS}
+    for bf in poms:
+        t = read(bf) or ""
+        new = rx.sub(lambda m: m.group(1) + want[m.group(2)] + m.group(4) if old(m.group(3)) else m.group(0), t)
+        new = ext.sub(lambda m: m.group(1) + want["cxf-xjc-plugin"] if old(m.group(2)) else m.group(0), new)
+        new = ext_dep.sub(lambda m: m.group(1) + want["cxf-xjc-plugin"] + m.group(3) if old(m.group(2)) else m.group(0), new)
+        for name, artifact in props.items():
+            new = re.sub(rf"(<{re.escape(name)}>)([^<]+)(</{re.escape(name)}>)",
+                         lambda m: m.group(1) + want[artifact] + m.group(3) if old(m.group(2)) else m.group(0), new)
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: CXF code generation -> 4.x (3.x generates javax.xml.bind classes)")
+    return changes
 
 
 def fix_jaxb_tooling(root: Path) -> tuple[list[str], list[str]]:
