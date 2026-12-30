@@ -1550,6 +1550,12 @@ class OpenJpaSemanticsTest(unittest.TestCase):
                                                                  "@Entity\npublic class Firma { @NotNull String name; }\n")
         pr = Project(files)
         sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
+        self.assertFalse(pr.exists("core/src/main/resources/META-INF/validation.xml"))      # nothing validates an entity by hand
+        pr.close()
+        files["core/src/main/java/at/x/core/model/Kind.java"] = ("package at.x.core.model;\nimport javax.validation.Valid;\n@Entity\n"
+                                                                 "public class Kind { @Valid @ManyToOne private Firma firma; }\n")
+        pr = Project(files)
+        sm.fix_openjpa_semantics(pr.root, "2.7", compat="listeners")
         r = pr["core/src/main/java/at/x/core/model/hibernate/HibernateProxyAwareTraversableResolver.java"]
         self.assertIn("import javax.validation.TraversableResolver;", r)
         self.assertIn("if (traversableObject instanceof HibernateProxy) {\n            return false;", r)
@@ -1944,7 +1950,7 @@ class S {
         self.assertEqual(sm.fix_early_persists(pr.root)[0], [])
         pr.close()
 
-    def test_code_mode_drops_the_emulation_once_no_early_persist_is_left(self):
+    def test_code_mode_hooks_nothing_into_hibernate(self):
         files = dict(OpenJpaSemanticsTest.FILES)
         files["core/src/main/java/at/x/core/model/Firma.java"] = ("package at.x.core.model;\n\n@Entity\n@Table(name = \"T_FIRMA\")\n"
                                                                  "public class Firma {\n  @Id Long id;\n}\n")
@@ -1953,27 +1959,22 @@ class S {
                                                      "    em.createNativeQuery(\"update T_FIRMA set X = 1\").executeUpdate();\n  }\n}\n")
         pr = Project(files)
         base = "core/src/main/java/at/x/core/model/hibernate/"
+        svc = "core/src/main/resources/META-INF/services/org.hibernate.integrator.spi.Integrator"
         changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
-        self.assertTrue(pr.exists(base + "OpenJpaInsertStateListener.java"))       # early persist left: emulation stays
-        self.assertTrue(any("could not be rewritten automatically" in x for x in todo))
-        self.assertIn("hibernate.check_nullability=false", pr["core/src/main/resources/hibernate.properties"])
-        self.assertNotIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        self.assertEqual([], list(pr.root.rglob("OpenJpa*.java")))
+        self.assertNotIn("OpenJpa", pr[svc] if pr.exists(svc) else "")
+        self.assertTrue(any("could not be rewritten automatically" in x and "--openjpa-compat listeners" in x for x in todo))
         self.assertIn("@DynamicUpdate\n@Entity", pr["core/src/main/java/at/x/core/model/Firma.java"])   # native update on T_FIRMA
-        (pr.root / "web/src/main/java/at/x/web/S.java").write_text(pr["web/src/main/java/at/x/web/S.java"].replace(
-            "em.persist(f);\n    befuelle(f);", "befuelle(f);\n    em.persist(f);"))
-        changes, todo = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
-        self.assertFalse(pr.exists(base + "OpenJpaInsertStateListener.java"))
-        self.assertTrue(pr.exists(base + "OpenJpaDeleteReferencesListener.java"))
-        integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
-        self.assertNotIn("setCheckNullability", integrator)
-        self.assertNotIn("EventType.PRE_INSERT, listener", integrator)
-        hp = pr["core/src/main/resources/hibernate.properties"]
-        self.assertNotIn("check_nullability", hp)
-        self.assertIn("hibernate.event.merge.entity_copy_observer=allow", hp)      # no merge listener: Hibernate's setting
-        self.assertEqual(sm.fix_openjpa_semantics(pr.root, "3.5", compat="code"), ([], []))
-        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")      # back to the emulation
+        self.assertFalse(pr.exists("core/src/main/resources/hibernate.properties"))    # no cascading merge in the project
+        sm.fix_openjpa_semantics(pr.root, "3.5", compat="listeners")                   # the emulation, on request
         self.assertTrue(pr.exists(base + "OpenJpaInsertStateListener.java"))
         self.assertIn("setDynamicUpdate(true)", pr[base + "OpenJpaSemanticsIntegrator.java"])
+        self.assertIn("hibernate.check_nullability=false", pr["core/src/main/resources/hibernate.properties"])
+        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")           # and away again
+        self.assertEqual([], list(pr.root.rglob("OpenJpa*.java")))
+        self.assertNotIn("OpenJpa", pr[svc] if pr.exists(svc) else "")
+        self.assertFalse(pr.exists("core/src/main/resources/hibernate.properties"))
+        self.assertEqual([], sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")[0])
         pr.close()
 
     def test_called_methods_are_looked_into(self):
@@ -2113,22 +2114,13 @@ public class S {
         self.assertEqual(sm.fix_redundant_merges(pr.root)[0], [])
         pr.close()
 
-    def test_merge_listener_only_while_needed(self):
+    def test_entity_copies_only_with_cascading_merge(self):
         files = dict(OpenJpaSemanticsTest.FILES)
-        files["web/src/main/java/at/x/web/S.java"] = ("package at.x.web;\n@Transactional\nclass S {\n  void a(Firma f) {\n"
-                                                     "    for (Kind k : f.getKinder()) {\n      firmaRepository.save(f);\n    }\n  }\n}\n")
+        files["core/src/main/java/at/x/core/model/Kind.java"] = "package at.x.core.model;\n@Entity\npublic class Kind { @ManyToOne(cascade = CascadeType.ALL) private Firma f; }\n"
         pr = Project(files)
-        base = "core/src/main/java/at/x/core/model/hibernate/"
+        self.addCleanup(pr.close)
         sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
-        self.assertTrue(pr.exists(base + "OpenJpaMergeEventListener.java"))
-        self.assertIn("replaceDefaultMerge(registry);", pr[base + "OpenJpaSemanticsIntegrator.java"])
-        (pr.root / "web/src/main/java/at/x/web/S.java").write_text("package at.x.web;\nclass S {}\n")
-        changes, _ = sm.fix_openjpa_semantics(pr.root, "3.5", compat="code")
-        self.assertFalse(pr.exists(base + "OpenJpaMergeEventListener.java"))
-        integrator = pr[base + "OpenJpaSemanticsIntegrator.java"]
-        self.assertNotIn("MergeEventListener", integrator)
         self.assertIn("hibernate.event.merge.entity_copy_observer=allow", pr["core/src/main/resources/hibernate.properties"])
-        pr.close()
 
 
 class OpenJpaLeftoversTest(unittest.TestCase):
@@ -6742,7 +6734,7 @@ public class Dao {
         for line in ("2.7", "3.5", "4.0"):
             pr = Project({"pom.xml": pom(), self.B + "Cust.java": self.CUST, self.B + "Ord.java": self.ORD})
             self.addCleanup(pr.close)
-            sm.fix_openjpa_semantics(pr.root, line, "null", compat="code")
+            sm.fix_openjpa_semantics(pr.root, line, "null", compat="listeners")
             d = {p.name: p.read_text() for p in pr.root.rglob("OpenJpa*.java")}
             listener = d["OpenJpaRemovedReferencesListener.java"]
             self.assertNotRegex(listener, r"\{\w+\}|\{\{")                                  # no placeholder left
@@ -7071,9 +7063,11 @@ class BothProvidersTest(unittest.TestCase):
                 }
             }
             """})
-        sm.fix_unwrapped_connections(pr.root)
+        sm.fix_jdbc_connections(pr.root)
         s = pr[self.J + "Dao.java"]
-        self.assertEqual(2, s.count("em.unwrap(SharedSessionContractImplementor.class).getJdbcCoordinator()"))
+        self.assertEqual(2, s.count("Connection c = em.unwrap(Session.class).doReturningWork(connection -> connection);"))
+        self.assertIn("import org.hibernate.Session;", s)
+        self.assertIn("connection -> connection);\n        use(c);\n    }", s)
         self.assertNotIn("close()", s)
         self.assertNotIn("try", s)
         self.assertEqual(s.count("{"), s.count("}"))
@@ -7419,11 +7413,9 @@ class MappingShapeTest(unittest.TestCase):
         sm.cm_openjpa_api(pr.root)
         sm.fix_jdbc_connections(pr.root)
         s = pr[self.B + "S.java"]
-        self.assertIn("try (Connection c = JpaConnection.of(em)) {", s)
-        self.assertIn("Connection c = JpaConnection.of(em);", s)
+        self.assertEqual(2, s.count("Connection c = em.unwrap(Session.class).doReturningWork(connection -> connection);"))
         self.assertIn("ds.getConnection();\n        Connection e = ds.unwrap(Connection.class);", s)
         self.assertNotIn("openjpa", s)
-        self.assertTrue((sm._semantics_location(pr.root)[0] / "JpaConnection.java").exists())
         self.assertEqual([], sm.fix_jdbc_connections(pr.root)[0])
 
     def test_casts_of_collections(self):
@@ -7440,4 +7432,167 @@ class MappingShapeTest(unittest.TestCase):
         self.assertIn("ArrayList<E> k = (ArrayList<E>) e.getKids();", c)
         self.assertIn("(ArrayList<E>) e.getTmp();", d)
         self.assertIn("(new ArrayList<>(e.getKids())).clone()", d)
+        self.assertEqual(1, len(todo))
+
+
+class PlainHibernateTest(unittest.TestCase):
+    """What the generated listeners did, as ordinary JPA code and annotations (each case run on OpenJPA and Hibernate 5.6, 6.6, 7.4)."""
+    B = "src/main/java/a/"
+    PARENT = """@Entity
+public class Par {
+    @Id
+    private Long id;
+    @OneToMany(mappedBy = "par", cascade = CascadeType.ALL)
+    private List<Kid> kids = new ArrayList<>();
+    public List<Kid> getKids() { return kids; }
+}
+"""
+    CHILD = """@Entity
+public class Kid {
+    @Id
+    private Long id;
+    @ManyToOne%s
+    private Par par;
+    public Par getPar() { return par; }
+    public void setPar(Par p) { par = p; }
+}
+"""
+
+    def run_on(self, fn, body, child="", more=None, twice=True):
+        head = "package a;\n\nimport java.util.*;\nimport javax.persistence.*;\n\n"
+        files = {"Par": self.PARENT, "Kid": self.CHILD % child, "S": "public class S {\n    private EntityManager em;\n    private KidRepository repo;\n\n" + body + "}\n",
+                 "KidRepository": "public interface KidRepository extends JpaRepository<Kid, Long> {\n}\n", **(more or {})}
+        pr = Project({"pom.xml": pom(), **{self.B + n + ".java": head + t for n, t in files.items()}})
+        self.addCleanup(pr.close)
+        changes, todo = fn(pr.root)
+        after = pr[self.B + "S.java"]
+        if twice:
+            self.assertEqual([], fn(pr.root)[0])
+            self.assertEqual(after, pr[self.B + "S.java"])
+        self.pr = pr
+        return after, changes, todo
+
+    def test_a_removed_child_leaves_the_collection(self):
+        s, changes, todo = self.run_on(sm.fix_removed_children, """\
+    void one(Kid k) {
+        em.remove(k);
+    }
+    void loop(Par p) {
+        for (Kid k : p.getKids())
+            repo.delete(k);
+    }
+    void each(Par p) {
+        p.getKids().forEach(em::remove);
+    }
+    void all(Par p) {
+        repo.deleteAll(p.getKids());
+    }
+    void done(Kid k) {
+        k.getPar().getKids().remove(k);
+        em.remove(k);
+    }
+    void other(Map<String, Kid> m, Kid k) {
+        m.remove(k);
+    }
+""")
+        self.assertIn("    void one(Kid k) {\n        if (k.getPar() != null) {\n            k.getPar().getKids().remove(k);\n        }\n        em.remove(k);\n    }", s)
+        self.assertIn("for (Kid k : new ArrayList<>(p.getKids())) {\n            if (k.getPar() != null) {\n                k.getPar().getKids().remove(k);\n            }\n"
+                      "            repo.delete(k);\n        }", s)
+        self.assertIn("p.getKids().forEach(em::remove);\n        p.getKids().clear();", s)
+        self.assertIn("repo.deleteAll(p.getKids());\n        p.getKids().clear();", s)
+        self.assertIn("    void done(Kid k) {\n        k.getPar().getKids().remove(k);\n        em.remove(k);\n    }", s)
+        self.assertIn("    void other(Map<String, Kid> m, Kid k) {\n        m.remove(k);\n    }", s)
+        self.assertEqual((4, []), (len(changes), todo))
+
+    def test_no_cascade_no_change(self):
+        self.PARENT = self.PARENT.replace(", cascade = CascadeType.ALL", "")
+        s, changes, _ = self.run_on(sm.fix_removed_children, "    void one(Kid k) {\n        em.remove(k);\n    }\n")
+        self.assertEqual([], changes)
+
+    def test_the_child_is_removed_first(self):
+        body = """\
+    void a(Par p, List<Kid> l) {
+        if (p != null) {
+            em.remove(p);
+        }
+        for (Kid k : l) {
+            em.remove(k);
+        }
+        log();
+    }
+    void b(Par p, Kid k) {
+        em.remove(p);
+        em.flush();
+        em.remove(k);
+    }
+"""
+        s, _, _ = self.run_on(sm.fix_removed_references, body, child="(optional = false)")
+        self.assertIn("        for (Kid k : l) {\n            em.remove(k);\n        }\n        if (p != null) {\n            em.remove(p);\n        }\n        log();", s)
+        self.assertIn("        em.remove(p);\n        em.flush();\n        em.remove(k);", s)
+        self.assertEqual([], self.run_on(sm.fix_removed_references, body)[1])                # an optional one becomes NULL first
+
+    def test_a_reference_to_the_removed_entity(self):
+        body = "    void a(Kid k) {\n        em.remove(k.getPar());\n    }\n    void b(Kid k) {\n        em.remove(k.getPar());\n        em.remove(k);\n    }\n"
+        s, _, todo = self.run_on(sm.fix_removed_references, body)
+        self.assertEqual(1, s.count("em.remove(k.getPar());\n        k.setPar(null);"))
+        self.assertEqual([], todo)
+        s, changes, todo = self.run_on(sm.fix_removed_references, body, child="(optional = false)")
+        self.assertEqual(([], 1), (changes, len(todo)))
+
+    def test_persist_cascades_to_what_is_only_read(self):
+        s, changes, todo = self.run_on(sm.fix_reference_cascades, "", child="(cascade = CascadeType.ALL, optional = false)")
+        self.assertIn("@ManyToOne(cascade = {CascadeType.MERGE, CascadeType.REMOVE, CascadeType.REFRESH, CascadeType.DETACH}, optional = false)", self.pr[self.B + "Kid.java"])
+        for before, after in (("(cascade = CascadeType.PERSIST)", "@ManyToOne\n"), ("(cascade = {PERSIST, MERGE})", "@ManyToOne(cascade = MERGE)\n"),
+                              ("(optional = false, cascade = CascadeType.PERSIST)", "@ManyToOne(optional = false)\n")):
+            self.run_on(sm.fix_reference_cascades, "", child=before)
+            self.assertIn(after, self.pr[self.B + "Kid.java"])
+        for creates in ("    Par p = new Par();\n", "    void a(@RequestBody Kid k) { }\n", "    void a() { mapper.map(this, Par.class); }\n"):
+            s, changes, todo = self.run_on(sm.fix_reference_cascades, creates, child="(cascade = CascadeType.ALL)")
+            self.assertEqual(([], 1), (changes, len(todo)), creates)
+
+    def test_missing_rows_read_as_null(self):
+        fn = lambda r: sm.fix_openjpa_semantics(r, "2.7", "null", compat="code")
+        self.run_on(fn, "", child="(fetch = FetchType.LAZY)")
+        kid = self.pr[self.B + "Kid.java"]
+        self.assertIn("    @NotFound(action = NotFoundAction.IGNORE)\n    @ManyToOne(fetch = FetchType.LAZY)", kid)
+        self.assertIn("@DynamicUpdate\n@Entity", kid)
+        self.assertNotIn("NotFound", self.pr[self.B + "Par.java"])
+        self.assertTrue(sm._missing_refs_null(self.pr.root))
+        self.assertEqual([], sm.fix_openjpa_semantics(self.pr.root, "3.5", compat="code")[0])  # kept without the option
+        sm.fix_openjpa_semantics(self.pr.root, "3.5", "exception", compat="code")
+        self.assertNotIn("NotFound", self.pr[self.B + "Kid.java"])
+        self.assertFalse(sm._missing_refs_null(self.pr.root))
+
+    def test_a_connection_is_not_closed(self):
+        s, _, todo = self.run_on(sm.fix_jdbc_connections, """\
+    int a() throws java.sql.SQLException {
+        try (Connection c = em.unwrap(Connection.class); Statement s = c.createStatement()) {
+            return s.executeUpdate("x");
+        }
+    }
+    void b() {
+        Connection c = null;
+        try {
+            c = em.unwrap(Connection.class);
+            use(c);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (SQLException e) {
+                    log(e);
+                }
+            }
+        }
+    }
+    Connection c() {
+        return em.unwrap(Connection.class);
+    }
+""")
+        get = "em.unwrap(Session.class).doReturningWork(connection -> connection)"
+        self.assertIn(f"        Connection c = {get};\n        try (Statement s = c.createStatement()) {{", s)
+        self.assertIn(f"        try {{\n            c = {get};\n            use(c);\n        }} catch (SQLException e) {{\n            throw new IllegalStateException(e);\n        }}\n    }}", s)
+        self.assertIn(f"        return {get};", s)
         self.assertEqual(1, len(todo))

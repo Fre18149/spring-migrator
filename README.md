@@ -424,9 +424,9 @@ already migrated branch: `python3 spring_migrate.py update . --db2-platform luw`
 ## OpenJPA -> Hibernate
 
 **Code first: Hibernate the way it is meant to be used** (`--openjpa-compat code`, the default). Code that only worked
-because of how OpenJPA behaves is rewritten the Hibernate way; Hibernate is not reconfigured to keep the old code alive.
-What cannot be rewritten safely is reported with file:line and the reason, and only for that the emulation below stays
-generated - each `update`/`catchup` run removes it again once the code no longer needs it.
+because of how OpenJPA behaves is rewritten the Hibernate way, with standard JPA code and annotations. No listener, integrator
+or other hook into Hibernate's internals is generated, and those of an earlier version (2.4 - 2.12) are removed by the next
+`update`/`catchup` run. What cannot be rewritten safely is reported with file:line and the reason.
 
 - *Early persist* - `persist()`, `save()`, `saveAndFlush()`, `saveAll()`, `saveAllAndFlush()` called before the entity is
   filled (OpenJPA wrote the values it had at flush, Hibernate writes those of the call and rejects missing NOT NULL values).
@@ -436,8 +436,7 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   is reported - when something in between needs the entity persisted: its id is read, it is handed to another method
   (`befuelle(x)`), the session is flushed or another statement writes. Methods that persist and return an entity which
   their caller fills afterwards are reported too. Collection changes after the call are fine (Hibernate writes
-  collections at flush). Once no early persist is left, `OpenJpaInsertStateListener` and
-  `hibernate.check_nullability=false` are removed. A `save(x)` that Spring Data runs as `merge()` stays where it is - the
+  collections at flush). A `save(x)` that Spring Data runs as `merge()` stays where it is - the
   id is assigned (and there is no `@Version` of a wrapper type), the code set it, or `x` was loaded: what the code does to
   `x` afterwards is stored by neither provider. The same outside a transaction, where `save()` commits at once.
   `Order saved = repo.save(order); saved.setNumber(n);` becomes `order.setNumber(n)` in front of the call.
@@ -446,9 +445,9 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   (OpenJPA only cascaded). Removed where the entity is provably loaded in the same transactional method and no relation
   cascades MERGE without PERSIST: `save(x)`/`merge(x)` disappear, `saveAndFlush(x)` becomes `flush()`, `return
   repo.save(x)` becomes `return x`; `merge()` of a new entity becomes `persist()`. Calls where that is not provable but
-  risky (in a loop over an entity's collection, `merge()` after adding to its collections) are reported, and only while
-  they exist `OpenJpaMergeEventListener` stays generated; otherwise Hibernate's documented
-  `hibernate.event.merge.entity_copy_observer=allow` covers several copies of a row in one `merge()`.
+  risky (in a loop over an entity's collection, `merge()` after adding to its collections) are reported. Where a relation
+  cascades MERGE, Hibernate's documented `hibernate.event.merge.entity_copy_observer=allow` covers several copies of a row in
+  one `merge()`.
 - *Bulk updates* - entities changed by JPQL or native `UPDATE ... SET` get `@DynamicUpdate` (OpenJPA wrote only changed
   columns; Hibernate would overwrite the bulk-updated columns with the loaded values) - only these, not every entity.
 - *`equals()` with `getClass()`* on entities -> `Hibernate.getClass(this) != Hibernate.getClass(o)` (a proxy's class is a
@@ -496,9 +495,16 @@ generated - each `update`/`catchup` run removes it again once the code no longer
   `em.remove(em.find(..))` runs only when the row exists; `root.fetch(..)` in a criteria count query becomes a join or is
   skipped for the count; a result class that does not fit the query (`createQuery("select x.id ..", Integer.class)`) is replaced by a
   cast; `find()` with an `int` or `String` for a `Long` id converts it.
-- *Removed entities others still refer to* - OpenJPA removes the row and leaves the references as they are, Hibernate refuses to flush
-  (`TransientPropertyValueException`, `TransientObjectException`). The generated `OpenJpaRemovedReferencesListener` treats a reference
-  that was not changed as one to a missing row; a reference set to a removed entity still fails, as in OpenJPA.
+- *Removed children* - `em.remove(child)` / `repo.delete(child)` while the loaded collection of its parent (cascade PERSIST/ALL) still
+  contains it: Hibernate cancels the deletion without a message. The child is taken out of the collection first
+  (`child.getParent().getKids().remove(child)`, a loop runs over a copy, `kids.clear()` after `deleteAll(kids)`).
+- *Order of deletions* - a parent removed before a child with a required reference to it: Hibernate wants to write `NULL` into the
+  reference first and fails. The child is removed first.
+- *Removed entities others still refer to* - `em.remove(order.getInvoice())` while the order stays: Hibernate 6/7 refuse to flush it.
+  `order.setInvoice(null)` follows (a required reference is reported). The column becomes `NULL` where OpenJPA left the id of
+  the deleted row.
+- *`cascade` PERSIST/ALL on a to-one reference* - `persist()` then reaches an entity from another transaction; OpenJPA left it alone,
+  Hibernate inserts it again. Where the application only reads that entity, `PERSIST` is taken out of the cascade; the others are reported.
 - *Read-only transactions* - `@Transactional(readOnly = true)` is a hint OpenJPA ignores; Hibernate never flushes there, so changes
   are lost without a message. Methods that write lose `readOnly` or get a `@Transactional` of their own; those that only read keep it.
 - *References by id* - `select x.ref.id` and `group by x.ref.id` leave out rows without the reference (OpenJPA joins, Hibernate returns
@@ -534,10 +540,7 @@ generated - each `update`/`catchup` run removes it again once the code no longer
 - *Entity class of a proxy* - `Hibernate.getClass(x)` on Hibernate 6/7 (`EntityClasses.of(x)` only while on 5.6, where
   `Hibernate.getClass` is not generic); `createNativeQuery(sql, Long.class)` likewise only needs a helper on 5.6.
 
-Still generated, because no code change replaces them safely, and listed in the report: deleting without nulling NOT NULL
-references (no foreign keys in the database), a persist cascade onto detached entities, objects already in the session
-winning for references to missing rows. `--openjpa-compat listeners`
-keeps the code unchanged and emulates OpenJPA as described below.
+`--openjpa-compat listeners` leaves the code as it is and emulates OpenJPA with Hibernate listeners, as described further below.
 
 - *Ids in `CHAR(n)` columns* - the database fills them with blanks, OpenJPA cuts these off, Hibernate does not: `find("A1")` and a foreign
   key `"A1      "` are two entities for one row, a collection stays empty after `find()`, an `@IdClass` fails. Such ids (also the parts
@@ -552,9 +555,10 @@ keeps the code unchanged and emulates OpenJPA as described below.
 - *Collections* - associations declared as `ArrayList`, `HashSet`, `TreeSet`, .. take the interface (with `@SortNatural` where sorted);
   a cast `(ArrayList<X>) x.getXs()` becomes a copy, or the interface where the code changes the collection.
 - *Also* - the row of a `@SecondaryTable` is always written; the generator `uuid-hex`; `em.unwrap(Connection.class)` and
-  `OpenJPAEntityManager.getConnection()` (generated `JpaConnection`: closing it leaves the connection to the `EntityManager`).
+  `OpenJPAEntityManager.getConnection()` -> `em.unwrap(Session.class).doReturningWork(connection -> connection)`, without the `close()`:
+  this connection belongs to the `EntityManager`.
 
-**OpenJPA's `persist()` semantics on Hibernate** (on by default, `--no-openjpa-semantics` to opt out). OpenJPA writes a
+**OpenJPA's `persist()` semantics on Hibernate** (only with `--openjpa-compat listeners`). OpenJPA writes a
 persisted entity with the values it has *at flush time*; Hibernate captures them in `persist()` (INSERT with those, then an
 UPDATE) and rejects missing `nullable = false` values right there. Code that persists early (e.g. to get the id) and fills
 the entity afterwards therefore breaks. The tool generates, in the module with the entities:
@@ -574,22 +578,22 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
 
 **Hibernate proxies (lazy placeholders).** OpenJPA had none; Hibernate loads a lazy reference as a subclass
 `Entity$HibernateProxy$...` whose own fields stay null. The tool handles what it can find in code:
-- `em.find(x.getClass(), id)` / `getReference` / `load` / `byId(x.getClass())` -> `EntityClasses.of(x)` (generated next to the
-  listeners): otherwise "Unable to locate persister: ...$HibernateProxy$..."; `this.getClass()` stays;
+- `em.find(x.getClass(), id)` / `getReference` / `load` / `byId(x.getClass())` -> `EntityClasses.of(x)` (a small generated
+  class): otherwise "Unable to locate persister: ...$HibernateProxy$..."; `this.getClass()` stays;
 - Lombok `equals` on entities with `@Getter(AccessLevel.NONE)` fields -> `PROTECTED` getters, so equals reads via getters;
-- Bean Validation skips unloaded proxies (generated `TraversableResolver`, `META-INF/validation.xml`);
-- a persist cascade (at `persist()` or at flush) that reaches an entity already in the database but not in the session is
+- Bean Validation skips unloaded proxies (generated `TraversableResolver`, `META-INF/validation.xml`) - only where the code calls
+  `validator.validate(..)` or an entity attribute has `@Valid`;
+- only with `--openjpa-compat listeners`: a persist cascade (at `persist()` or at flush) that reaches an entity already in the database but not in the session is
   kept as a reference, like OpenJPA (generated `OpenJpaPersistEventListener`) - Hibernate throws "detached entity passed to
   persist"; `persist()` called directly on a detached entity still fails, as with OpenJPA;
 - several copies of the same row in one `merge()` are merged, like OpenJPA - Hibernate throws "Multiple representations of
   the same entity";
 - optional, `--openjpa-missing-references null`: a reference (`@ManyToOne`, owning `@OneToOne`) to a row that does not
   exist reads as `null`, like OpenJPA (also in `join fetch` / `left join fetch`) - Hibernate otherwise hands out a proxy
-  that throws `EntityNotFoundException` on first access. Hibernate has to check the row when the owner is loaded, so these
-  references are no longer lazy (more SQL when loading). The setting is kept by later runs; `exception` switches it off;
-  as with OpenJPA's identity map, when the session already holds an object for that id (e.g. a `getReference(..., fakeId)`
-  placeholder set earlier in the same transaction) that object is used instead of `null` (generated `OpenJpaLoadEventListener`).
-  Entities with such references write only changed columns (otherwise the next UPDATE stores NULL over the key of the missing
+  that throws `EntityNotFoundException` on first access. The references get `@NotFound(action = NotFoundAction.IGNORE)`. Hibernate
+  has to check the row when the owner is loaded, so they are no longer lazy (more SQL when loading). The setting is kept by
+  later runs; `exception` removes the annotations.
+  Entities with such references get `@DynamicUpdate` (otherwise the next UPDATE stores NULL over the key of the missing
   row), and queries by the id of the reference or by the entity use the key column (`o.custId` next to `o.cust`), so that
   they still find these rows;
 - `createNativeQuery(sql, Long.class)` (or `String`, `Integer`, `BigDecimal`, ...): OpenJPA returned that type and
@@ -652,10 +656,8 @@ the 6/7 variant from the Boot 3 stage on (and by `update` on branches that came 
   `HINT_PASS_DISTINCT_THROUGH` / `PASS_DISTINCT_THROUGH` constants Hibernate 6 deleted from your own code;
 - bulk `update`/`delete` through a to-one path (`... where c.parent.name = :n`): Hibernate 5.6 writes SQL the database
   rejects. Rewritten to `where c.id in (select c2.id from Child c2 where c2.parent.name = :n)` (composite ids are reported);
-- UPDATE writes only the changed columns, like OpenJPA (dynamic-update switched on for every entity by the generated
-  integrator): Hibernate otherwise writes all columns and overwrites a bulk/native update of another column made in the
-  same transaction with the entity's stale value;
-- `merge()` of an already managed entity only cascades, like OpenJPA (no collection rebuild, no ConcurrentModificationException); new objects the cascade reaches are swapped for their merged copy in place, so they are inserted once.
+- only with `--openjpa-compat listeners`: UPDATE writes only the changed columns for every entity, and `merge()` of a managed entity
+  only cascades.
 
 The generated classes (`OpenJpaSemanticsIntegrator`, the listeners, `HibernateProxyAwareTraversableResolver`,
 `EntityClasses`) are kept up to date by every `update`/`catchup`/stage run - by their name, with or without the

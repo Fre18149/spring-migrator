@@ -37,11 +37,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.12.0"
+__version__ = "2.13.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.13.0", "OpenJPA -> Hibernate without listeners: the default mode generates no Hibernate listener, integrator or connection "
+               "proxy any more and removes those of earlier versions - plain JPA code and annotations instead: a removed child leaves "
+               "its parent's collection first (Hibernate cancels the deletion otherwise), children are removed before a parent they "
+               "need, a reference to a removed entity becomes null, a cascade PERSIST to entities the application only reads goes, "
+               "connections come from Session.doReturningWork, --openjpa-missing-references null writes @NotFound + @DynamicUpdate. "
+               "The former emulation: --openjpa-compat listeners"),
     ("2.12.0", "OpenJPA -> Hibernate, the mapping compared attribute by attribute (every case run on both). String ids in CHAR(n) columns: the blanks "
                "of the database are cut off as OpenJPA did - with them Hibernate had two entities for one row, collections stayed empty after find(..) and "
                "an @IdClass failed (generated TrimmedIdType, also for the parts of composite keys). Attributes OpenJPA does not store (final fields, "
@@ -2432,63 +2438,13 @@ def fix_openjpa_provider_tests(root: Path) -> tuple[list[str], list[str]]:
     return changes, todo
 
 
-# ---- em.unwrap(Connection.class) -----------------------------------------------------------------------------------------
-_PHYSICAL_CONNECTION = ".unwrap(SharedSessionContractImplementor.class).getJdbcCoordinator().getLogicalConnection().getPhysicalConnection()"
-
-
-def fix_unwrapped_connections(root: Path) -> tuple[list[str], list[str]]:
-    """em.unwrap(Connection.class): OpenJPA gives the JDBC connection of the transaction, Hibernate throws. The connection
-    comes from the session now; it belongs to the transaction, so closing it here goes."""
-    changes, todo, mods = [], [], set()
-    for p in java_sources(root):
-        t = read(p) or ""
-        if not re.search(r"\.\s*unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\)", t):
-            continue
-        mask, edits, n = java_code_mask(t), [], 0
-        for m in re.finditer(rf"(?<![\w$.)])({_EM_NAME}(?:\s*\(\s*\))?)\s*(\.\s*unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\))", mask):
-            line = _line_of(mask, m.start())
-            meth = _span_at(_method_spans(mask), m.start())
-            dm = re.search(r"(?:\bfinal\s+)?\bConnection\s+(\w+)\s*=\s*$", mask[:m.start()])
-            tm = re.search(r"\btry\s*\(\s*(?:final\s+)?Connection\s+\w+\s*=\s*$", mask[:m.start()])
-            if tm:
-                c = _match_close(mask, mask.index("(", tm.start()))
-                b0 = _skip_ws(mask, c + 1, len(mask))
-                b1 = _match_close(mask, b0)
-                if mask[m.end():c].strip() or _word_at(mask, _skip_ws(mask, b1 + 1, len(mask))) in ("catch", "finally"):
-                    todo.append(f"{rel(p, root)}:{line}: try (Connection c = em.unwrap(Connection.class)): with Hibernate use "
-                                f"em.unwrap(Session.class).doWork(c -> ...), the connection must not be closed")
-                    continue
-                ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, tm.start()) + 1:]).group(0)
-                decl = t[mask.index("(", tm.start()) + 1:m.start(2)].strip()
-                edits.append((tm.start(), b0 + 1, "{\n" + ind + "    " + decl + _PHYSICAL_CONNECTION + ";"))
-            else:
-                edits.append((m.start(2), m.end(2), _PHYSICAL_CONNECTION))
-                if dm and meth:
-                    for cm in re.finditer(rf"(?m)^[ \t]*{dm.group(1)}\s*\.\s*close\s*\(\s*\)\s*;[ \t]*\n", mask[m.end():meth[1]]):
-                        edits.append((m.end() + cm.start(), m.end() + cm.end(), ""))
-            n += 1
-        if edits:
-            write_file(p, add_import(_apply_edits(t, edits), "org.hibernate.engine.spi.SharedSessionContractImplementor"))
-            mods.add((module_of(p, root), "/src/test/" in p.as_posix()))
-            changes.append(f"{rel(p, root)}: em.unwrap(Connection.class) -> the connection of the Hibernate session ({n}x)")
-    for mod, test in sorted(mods, key=str):
-        bf = module_build_file(mod)
-        t = read(bf) if bf else None
-        if not t or bf.name != "pom.xml" or re.search(r"spring-boot-starter-data-jpa|<artifactId>hibernate-core", reactor_text(root, bf)):
-            continue
-        new = build_add_dep(bf, t, "org.hibernate", "hibernate-core", scope="test" if test else "provided")
-        if write_if_changed(bf, t, new):
-            changes.append(f"{rel(bf, root)}: hibernate-core ({'test' if test else 'provided'}) - for the JDBC connection of the session")
-    return changes, todo
-
-
 def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None = None,
                     compat: str | None = None) -> tuple[list[str], list[str]]:
     settings = original_openjpa_settings(root)         # before the settings are translated away
     changes, todo = [], []
     # the maps before the presence checks: a switch in a map is known by the code that reads it
     for fn in (collapse_provider_profiles, fix_openjpa_provider_tests, openjpa_property_maps, fix_provider_branches,
-               fix_openjpa_presence_checks, fix_openjpa_enum_strategies, fix_unwrapped_connections):
+               fix_openjpa_presence_checks, fix_openjpa_enum_strategies):
         c, t = fn(root)
         changes += c
         todo += t
@@ -3692,6 +3648,12 @@ def fix_proxy_validation(root: Path, mod: Path, pkg: str, src_dir: Path, hiberna
         return changes, todo
     ns = "javax" if hibernate5 else "jakarta"
     f = src_dir / "HibernateProxyAwareTraversableResolver.java"
+    entities = {name for _, _, _, head, name in _managed_classes(root, _ENTITY_ANN_RX)}
+    valid = re.compile(r"@(?:[\w.]+\.)?Valid\b(?:\s*@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?)*\s*(?:(?:private|protected|public|final)\s+)*(?:[\w.]+\s*<\s*)?(\w+)")
+    if not f.exists() and not any(re.search(r"\bvalidator\w*(?:\s*\(\s*\))?\s*\.\s*validate\w*\s*\(", mask, re.I) or any(
+            m.group(1) in entities for m in valid.finditer(mask)) for mask in (
+            java_code_mask(t) for t in map(read, java_sources(root, main_only=True)) if t and re.search(r"[vV]alid", t))):
+        return changes, todo                          # no code validates an entity that can be a proxy
     text = organize_imports(_SEM_RESOLVER.format(pkg=pkg, ns=ns, marker=SEMANTICS_MARKER))
     other = organize_imports(_SEM_RESOLVER.format(pkg=pkg, ns="jakarta" if hibernate5 else "javax", marker=SEMANTICS_MARKER))
     c_, t_ = write_generated(f, text, root, "Bean Validation skips Hibernate proxies",
@@ -3881,14 +3843,63 @@ def _persistence_module(root: Path) -> tuple[Path, str] | None:
     return mod, base + ".hibernate"
 
 
+def fix_missing_references(root: Path, as_null: bool) -> tuple[list[str], list[str]]:
+    """--openjpa-missing-references null: @NotFound(IGNORE) at the references (@ManyToOne, owning @OneToOne), so one to a row that does not
+    exist reads as null. With "exception" the annotations an earlier run added go again."""
+    changes = []
+    if not as_null and not read_state(root).get("not_found_added"):
+        return [], []
+    for p in sorted({x[0] for x in _managed_classes(root)}):
+        t = read(p) or ""
+        if not as_null:
+            new = re.sub(r"(?m)^[ \t]*@NotFound\(action = NotFoundAction\.IGNORE\)[ \t]*\n", "", t)
+            if new != t:
+                new = re.sub(r"(?m)^import org\.hibernate\.annotations\.NotFound(?:Action)?;\n", "", new) if "@NotFound" not in new else new
+                write_file(p, new)
+                changes.append(f"{rel(p, root)}: @NotFound removed - a reference to a missing row fails (--openjpa-missing-references exception)")
+            continue
+        mask, edits = java_code_mask(t), []
+        for ann in ("ManyToOne", "OneToOne"):
+            for a, _, args in annotation_spans(t, ann):
+                if mask[a] != "@" or args and "mappedBy" in args:
+                    continue
+                block = mask[max(mask.rfind(c, 0, a) for c in ";}") + 1:_statement_end(mask, a, len(mask))]
+                block = block[:block.index("{")] if "{" in block and "=" not in block[:block.index("{")] else block
+                if re.search(_AT + r"(?:NotFound|MapsId|Id)\b", block):
+                    continue
+                ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, a) + 1:]).group(0)
+                edits.append((a, a, f"@NotFound(action = NotFoundAction.IGNORE)\n{ind}"))
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), {"org.hibernate.annotations.NotFound", "org.hibernate.annotations.NotFoundAction"}))
+            changes.append(f"{rel(p, root)}: @NotFound(IGNORE) at {len(edits)} reference(s) - a missing row reads as null, as with OpenJPA")
+    if as_null:                                        # an UPDATE of all columns would write NULL over the key of a missing row
+        model = EntityModel(root)
+        holds = {c for c, anns in model.anns.items() if any(re.search(_AT + r"NotFound\b", a) for a in anns.values())}
+        holds |= {c for c, fields in model.fields.items() if any(k.rsplit(".", 1)[-1] in holds for k, _ in fields.values()
+                                                                 if _persistent_kinds(root).get(k.rsplit(".", 1)[-1]) == "embeddable")} if holds else set()
+        for p, _, _, head, name in list(_managed_classes(root, _ENTITY_ANN_RX)) if holds else ():
+            t = read(p) or ""
+            if re.search(_AT + r"DynamicUpdate\b", head) or not re.search(_AT + r"Entity\b", head) or not ({name} | _ancestors(model, name)) & holds:
+                continue
+            for h, c, start in _annotated_classes(java_code_mask(t)):
+                if c == name:
+                    at = start + re.search(_AT + r"Entity\b", h).start()
+                    ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+                    write_file(p, add_import(t[:at] + f"@DynamicUpdate\n{ind}" + t[at:], "org.hibernate.annotations.DynamicUpdate"))
+                    changes.append(f"{rel(p, root)}: @DynamicUpdate at {name} - only changed columns are written, the id of a missing row stays")
+                    break
+    write_state(root, not_found_added=as_null)
+    return changes, []
+
+
 def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None = None,
                           compat: str | None = None) -> tuple[list[str], list[str]]:
     """Generate (or refresh to the Hibernate version of this Boot line) the listeners that give persist() OpenJPA semantics.
 
     missing_refs: "null" = a reference to a missing row reads as null (OpenJPA), "exception" = Hibernate's default,
     None = keep what the generated integrator already does.
-    compat: "code" (default) = the code is rewritten the Hibernate way and only what it still needs is generated (early
-    persist emulation only while early persists remain; @DynamicUpdate on bulk-updated entities instead of on all);
+    compat: "code" (default) = the code is rewritten the Hibernate way and nothing hooks into Hibernate: what the listeners did is
+    in the entities (@DynamicUpdate, @NotFound) and at the calls, the rest is reported; listeners of an earlier run are removed;
     "listeners" = emulate OpenJPA for unchanged code (early persists, dynamic-update everywhere)."""
     changes, todo = [], []
     existing = [p for p in java_sources(root, main_only=True) if p.name == "OpenJpaSemanticsIntegrator.java"]
@@ -3911,17 +3922,22 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
     refs_null = (MISSING_REFS_MARK in (current or "") or bool(re.search(r"setIgnoreNotFound\(\s*true", current or ""))) \
         if missing_refs is None else missing_refs == "null"
     compat = compat or read_state(root).get("openjpa_compat") or "code"
-    if compat == "listeners":
-        deferred, global_dynamic, early, merges = True, True, [], []
+    emulate = compat == "listeners"
+    if emulate:
+        early, merges = [], []
     else:
         early = fix_early_persists(root, apply=False)[1]
         merges = fix_redundant_merges(root, apply=False)[1]
-        deferred, global_dynamic = bool(early), False
-    merge_listener = compat == "listeners" or bool(merges)
+        refs_null = refs_null or missing_refs is None and read_state(root).get("missing_refs") == "null"
+        write_state(root, missing_refs="null" if refs_null else "exception")
+        c_, t_ = fix_missing_references(root, refs_null)
+        changes += c_
+        todo += t_
+    deferred = merge_listener = emulate
     variants = [_semantics_sources(pkg, v, rn, d, g, ml) for v in (5, 6, 7) for rn in (True, False)
-                for d in (True, False) for g in (True, False) for ml in (True, False)]
+                for d in (True, False) for g in (True, False) for ml in (True, False)] if emulate else []
     version = 5 if hibernate5 else 7 if boot_line.startswith("4") else 6
-    generated = _semantics_sources(pkg, version, refs_null, deferred, global_dynamic, merge_listener)
+    generated = _semantics_sources(pkg, version, refs_null) if emulate else {}
     for name, text in generated.items():
         c_, t_ = write_generated(src_dir / name, text, root, f"OpenJPA semantics for Hibernate {'5.6' if hibernate5 else version}",
                                  SEMANTICS_FEATURES.get(name, []), tuple(v[name] for v in variants if name in v))
@@ -3931,25 +3947,16 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         f = src_dir / name
         if name not in generated and f.exists():
             f.unlink()
-            changes.append(f"{rel(f, root)}: removed - not needed any more ({'no early persist left in the code' if 'Insert' in name else 'replaced'})")
-    if compat != "listeners":
+            changes.append(f"{rel(f, root)}: removed - " + ("not needed any more" if emulate else "the code and the annotations do what it did, nothing "
+                           "hooks into Hibernate any more"))
+    if not emulate:
         if early:
-            todo.append(f"{len(early)} early persist(s) could not be rewritten automatically (listed above) - until they are fixed, "
-                        f"OpenJpaInsertStateListener and hibernate.check_nullability=false stay generated and emulate OpenJPA for them")
-        if merges:
-            todo.append(f"{len(merges)} save()/merge() call(s) that may hit an already loaded entity (listed above) - until they are "
-                        f"resolved, OpenJpaMergeEventListener stays generated (merge() of a loaded entity only cascades, as in OpenJPA)")
+            todo.append(f"{len(early)} early persist(s) could not be rewritten automatically (listed above): Hibernate checks the required values in "
+                        f"persist() already (PropertyValueException) and writes values set later with a second statement - fill the entity first (or --openjpa-compat listeners: generated listeners emulate "
+                        f"OpenJPA)")
         bc_, bt_ = fix_bulk_update_entities(root)
         changes += bc_
         todo += bt_
-        if changes:
-            todo.append("OpenJPA compatibility that is still generated, because no code change can replace it safely: "
-                        "OpenJpaDeleteReferencesListener (delete without nulling NOT NULL references, no foreign keys in the "
-                        "database), OpenJpaRemovedReferencesListener (an entity that still references a removed one can be flushed), "
-                        + ("OpenJpaMergeEventListener (merge() of managed entities only cascades), " if merge_listener else "")
-                        + "OpenJpaPersistEventListener "
-                        "(persist cascade onto detached entities), OpenJpaLoadEventListener (objects already in the session win)"
-                        + (", not-found=ignore on references (--openjpa-missing-references null)" if refs_null else ""))
     pc_, pt_ = fix_proxy_validation(root, mod, pkg, src_dir, hibernate5)
     changes += pc_
     todo += pt_
@@ -3957,6 +3964,13 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
     svc = res / SEMANTICS_SERVICE
     line = f"{pkg}.OpenJpaSemanticsIntegrator"
     lines = [l.strip() for l in (read(svc) or "").splitlines() if l.strip()] if svc.exists() else []
+    if not emulate and any(l.endswith(".OpenJpaSemanticsIntegrator") for l in lines):
+        lines = [l for l in lines if not l.endswith(".OpenJpaSemanticsIntegrator")]
+        if lines:
+            write_file(svc, "\n".join(lines) + "\n")
+        else:
+            svc.unlink()
+        changes.append(f"{rel(svc, root)}: OpenJpaSemanticsIntegrator is no longer registered")
     stale = [l for l in lines if l.endswith(".OpenJpaSemanticsIntegrator") and l != line]
     if stale:                      # generated classes moved to another package: drop the old registration
         lines = [l for l in lines if l not in stale]
@@ -3964,7 +3978,7 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
         write_file(svc, "\n".join(lines + ([line] if line not in lines else [])) + "\n")
         changes.append(f"{rel(svc, root)}: registration moved to {line}")
         lines = lines + ([line] if line not in lines else [])
-    if line not in lines:
+    if emulate and line not in lines:
         svc.parent.mkdir(parents=True, exist_ok=True)
         write_file(svc, "\n".join(lines + [line]) + "\n")
         changes.append(f"{rel(svc, root)}: registers {line}")
@@ -3991,14 +4005,16 @@ def fix_openjpa_semantics(root: Path, boot_line: str, missing_refs: str | None =
     hpt = read(hp) or "" if hp.exists() else ""
     copies = re.compile(r"(?m)^# spring-migrate: several copies of the same row in one merge\(\).*\n(?:#.*\n)*"
                         r"hibernate\.event\.merge\.entity_copy_observer=allow\n?")
-    if not merge_listener and not re.search(r"(?m)^\s*hibernate\.event\.merge\.entity_copy_observer\s*[=:]", hpt):
+    merges_graphs = not merge_listener and any(
+        re.search(r"\bcascade\s*=[^)]*\b(?:ALL|MERGE)\b", read(p) or "") for p in java_sources(root, main_only=True))
+    if merges_graphs and not re.search(r"(?m)^\s*hibernate\.event\.merge\.entity_copy_observer\s*[=:]", hpt):
         add = ("# spring-migrate: several copies of the same row in one merge() (a detached graph that reaches a row twice) are\n"
                "# merged, as OpenJPA did - Hibernate's documented setting for it (default: exception)\n"
                "hibernate.event.merge.entity_copy_observer=allow\n")
         hp.parent.mkdir(parents=True, exist_ok=True)
         write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "") + add)
         changes.append(f"{rel(hp, root)}: hibernate.event.merge.entity_copy_observer=allow (several copies of a row in one merge())")
-    elif merge_listener and copies.search(hpt):
+    elif not merges_graphs and copies.search(hpt):
         new = copies.sub("", hpt).strip("\n")
         if new:
             write_file(hp, new + "\n")
@@ -18883,7 +18899,7 @@ def _unused_range(query: str, model: "EntityModel") -> tuple[int, int, str] | No
 
 
 def _missing_refs_null(root: Path) -> bool:
-    return any(p.name == "OpenJpaSemanticsIntegrator.java" and re.search(r"setIgnoreNotFound\(\s*true", read(p) or "")
+    return read_state(root).get("missing_refs") == "null" or any(p.name == "OpenJpaSemanticsIntegrator.java" and re.search(r"setIgnoreNotFound\(\s*true", read(p) or "")
                for p in java_sources(root, main_only=True))
 
 
@@ -21771,67 +21787,458 @@ def fix_nested_entity_tables(root: Path) -> tuple[list[str], list[str]]:
     return changes, []
 
 
-_JPA_CONNECTION = """package {pkg};
+class _Relations:
+    """The entity relations of the project and how code reaches them."""
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
-import java.sql.Connection;
-import {ns}.persistence.EntityManager;
-import org.hibernate.Session;
+    def __init__(self, root: Path):
+        self.model, self.heads, self.members = EntityModel(root), {}, {}
+        for _, t, mask, head, name in _managed_classes(root):
+            parts = _class_parts(t, mask, name)
+            if parts:
+                self.heads[name] = head
+                self.members[name] = ({m["name"] for m in parts["methods"]}, {f["var"]: f for f in parts["fields"]})
+        # child class -> [(its attribute, parent class, the parent's collection)] where the parent persists its children (cascade)
+        self.children: dict[str, list[tuple[str, str, str]]] = {}
+        self.references: dict[str, list[tuple[str, str, bool]]] = {}   # class -> [(attribute, target, required)]
+        for cls, anns in self.model.anns.items():
+            for attr, ann in anns.items():
+                typ = self.model.fields[cls][attr][0]
+                if re.search(_AT + r"(?:ManyToOne|OneToOne)\b", ann) and "mappedBy" not in ann:
+                    self.references.setdefault(cls, []).append((attr, typ.rsplit(".", 1)[-1], bool(
+                        re.search(r"\boptional\s*=\s*false\b|\bnullable\s*=\s*false\b|" + _AT + r"NotNull\b", ann))))
+                many = next(annotation_spans(ann, "OneToMany"), None)
+                by = unquote_java(ann_attr(many[2], "mappedBy") or "") if many else None
+                child = re.search(r"<(?:.*,)?(?:[\w.]+\.)?(\w+)>$", typ)
+                if by and child and re.search(r"\b(?:ALL|PERSIST)\b", ann_attr(many[2], "cascade") or ""):
+                    self.children.setdefault(child.group(1), []).append((by, cls, attr))
 
-/**
- * The JDBC connection of an EntityManager's transaction, as OpenJPA's em.unwrap(Connection.class) gives it: close() leaves the connection
- * to the EntityManager, which goes on working with it.
- */
-public final class JpaConnection {{
+    def lineage(self, cls: str | None) -> list[str]:
+        out = []
+        while cls and cls not in out:
+            out.append(cls)
+            cls = self.model.parent.get(cls)
+        return out
 
-    private JpaConnection() {{
-    }}
+    def read(self, cls: str, attr: str) -> str | None:
+        """How other classes read the attribute: 'getX()', 'x', or None."""
+        getter = "get" + attr[:1].upper() + attr[1:]
+        for c in self.lineage(cls):
+            methods, fields = self.members.get(c, (set(), {}))
+            if getter in methods or attr in fields and re.search(_AT + r"(?:Data|Getter|Value)\b", self.heads[c] + fields[attr]["ann"]):
+                return getter + "()"
+            if attr in fields and re.search(r"\bpublic\b", fields[attr]["mods"]):
+                return attr
+        return None
 
-    public static Connection of(EntityManager em) {{
-        Connection connection = em.unwrap(Session.class).doReturningWork(c -> c);
-        return (Connection) Proxy.newProxyInstance(JpaConnection.class.getClassLoader(), new Class<?>[] {{Connection.class}}, (proxy, method, args) -> {{
-            if (method.getName().equals("close")) {{
-                return null;
-            }}
-            try {{
-                return method.invoke(connection, args);
-            }} catch (InvocationTargetException e) {{
-                throw e.getCause();
-            }}
-        }});
-    }}
-}}
-"""
+    def write_null(self, cls: str, attr: str) -> str | None:
+        setter = "set" + attr[:1].upper() + attr[1:]
+        for c in self.lineage(cls):
+            methods, fields = self.members.get(c, (set(), {}))
+            if setter in methods or attr in fields and re.search(_AT + r"(?:Data|Setter)\b", self.heads[c] + fields[attr]["ann"]):
+                return f"{setter}(null)"
+            if attr in fields and re.search(r"\bpublic\b", fields[attr]["mods"]):
+                return f"{attr} = null"
+        return None
+
+
+def _removal_sites(mask: str, repositories: dict[str, str]):
+    """(match, argument) of em.remove(..) and repository.delete(..) in a masked source."""
+    for m in re.finditer(r"(?<![\w$.)])((?:this\s*\.\s*)?(\w+))\s*\.\s*(remove|delete)\s*\(\s*([\w.]+(?:\(\s*\))?(?:\.\w+(?:\(\s*\))?)*)\s*\)\s*;", mask):
+        name = m.group(2)
+        if m.group(3) == "remove":
+            if re.fullmatch(_EM_NAME, m.group(1)) or re.search(rf"\bEntityManager\s+{name}\b", mask):
+                yield m, m.group(4)
+        elif (_declared_type(mask[:m.start()], name) or "").split("<")[0] in repositories or re.search(
+                rf"\b(?:{'|'.join(map(re.escape, repositories)) or '-'})\s+{name}\b", mask):
+            yield m, m.group(4)
+
+
+def _entity_repositories(root: Path) -> dict[str, str]:
+    """repository interface -> its entity"""
+    out = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if re.search(r"\binterface\s+\w+", t) and "Repository" in t:
+            entity = _repository_entity(java_code_mask(t))
+            if entity:
+                out[p.stem] = entity
+    return out
+
+
+def fix_removed_children(root: Path) -> tuple[list[str], list[str]]:
+    """em.remove(child) / repository.delete(child) while the loaded collection of its parent still contains it (cascade PERSIST/ALL):
+    OpenJPA deletes the row, Hibernate cancels the deletion without a word when it flushes the parent. The child leaves the collection
+    first, as JPA asks for on both sides of a relation."""
+    changes, todo, rel_ = [], [], None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*(?:remove|delete|deleteAll)\s*\(|::\s*(?:remove|delete)\b", t):
+            continue
+        if rel_ is None:
+            rel_, repositories = _Relations(root), _entity_repositories(root)
+        if not rel_.children:
+            return [], []
+        mask, edits, imports = java_code_mask(t), [], set()
+        spans = _method_spans(mask)
+        for m, arg in _removal_sites(mask, repositories):
+            cls = _declared_type(mask[:m.start()], arg) if re.fullmatch(r"\w+", arg) else None
+            links = [x for c in rel_.lineage((cls or "").rsplit(".", 1)[-1]) for x in rel_.children.get(c, ())]
+            meth = _span_at(spans, m.start())
+            before = mask[:m.start()].rstrip()
+            if not links or not meth or before[-1:] not in "{};)":
+                continue
+            body, code = mask[meth[0]:meth[1]], []
+            for by, parent, kids in links:
+                up, down = rel_.read(cls, by), rel_.read(parent, kids)
+                if re.search(rf"\b(?:get{kids[:1].upper()}{re.escape(kids[1:])}\s*\(\s*\)|{re.escape(kids)})\s*\.\s*(?:remove\w*|clear|retainAll|set\w*)\s*\(", body):
+                    continue                          # the code does it itself
+                if not up or not down:
+                    todo.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {arg} is removed while {parent}.{kids} may still contain it - Hibernate then "
+                                f"keeps the row: take it out of the collection first (no accessor for it was found)")
+                    continue
+                code.append((f"{arg}.{up}", f"{arg}.{up}.{down}"))
+            if not code:
+                continue
+            loop = next((x for x in reversed(list(re.finditer(rf"\bfor\s*\(\s*(?:final\s+)?[\w.<>]+\s+{re.escape(arg)}\s*:\s*", body[:m.start() - meth[0]])))), None)
+            if loop:
+                o = meth[0] + mask[meth[0]:].index("(", loop.start())
+                c = _match_close(mask, o)
+                i0 = meth[0] + loop.end()
+                source = t[i0:c].strip()
+                if re.fullmatch(r"\w+|.*[.](?:" + "|".join(rf"get{k[:1].upper()}{k[1:]}\(\)|{k}" for _, _, k in links) + ")", source):
+                    edits.append((i0, c, f"new ArrayList<>({source})"))
+                    imports.add("java.util.ArrayList")
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, m.start()) + 1:]).group(0)
+            unit = "\t" if "\t" in ind else "    "
+            bare = before.endswith(")")                # the only statement of an if or for
+            pad = ind if not bare else ind + ("" if t[t.rfind("\n", 0, m.start()) + 1:m.start()].strip() == "" else unit)
+            text = "".join(f"if ({up} != null) {{\n{pad}{unit}{all_}.remove({arg});\n{pad}}}\n{pad}" for up, all_ in code)
+            if bare:
+                outer = pad[:-len(unit)] if pad.endswith(unit) else pad
+                edits.append((len(before), m.end(), " {\n" + pad + text + t[m.start():m.end()] + "\n" + outer + "}"))
+            else:
+                edits.append((m.start(), m.start(), text))
+            changes.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {arg} leaves {', '.join(f'{x[1]}.{x[2]}' for x in links)} before it is removed - "
+                           f"Hibernate cancels the deletion of an entity a cascading collection still contains")
+        all_kids = {k for v in rel_.children.values() for _, _, k in v}
+        names = "|".join(sorted({f"get{k[:1].upper()}{k[1:]}" for k in all_kids}))
+        for m in re.finditer(rf"(?<![\w$.)])(?:\w+\s*\.\s*deleteAll\s*\(\s*((?:\w+\.)+(?:{names})\(\))\s*\)|((?:\w+\.)+(?:{names})\(\))\s*\.\s*forEach\s*\(\s*"
+                             rf"(?:\w+\s*::\s*(?:remove|delete)|(\w+)\s*->\s*\w+\.(?:remove|delete)\(\s*\3\s*\))\s*\))\s*;", mask):
+            source = m.group(1) or m.group(2)
+            meth = _span_at(spans, m.start())
+            if not meth or re.search(re.escape(source) + r"\s*\.\s*(?:clear|remove\w*)\s*\(", mask[meth[0]:meth[1]]):
+                continue
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, m.start()) + 1:]).group(0)
+            edits.append((m.end(), m.end(), f"\n{ind}{source}.clear();"))
+            changes.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {source}.clear() after its elements are removed - Hibernate cancels the deletion of "
+                           f"an entity a cascading collection still contains")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    return changes, todo
+
+
+def fix_removed_references(root: Path) -> tuple[list[str], list[str]]:
+    """Removing an entity others refer to. The parent before its child in one block, with a required reference: Hibernate wants to write NULL
+    into it first and fails - the child goes first. em.remove(x.getRef()) while x stays: Hibernate 6 does not flush x any more - its
+    reference becomes null (OpenJPA read it as null, the row was gone)."""
+    changes, todo, rel_ = [], [], None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*(?:remove|delete)\s*\(", t):
+            continue
+        if rel_ is None:
+            rel_, repositories = _Relations(root), _entity_repositories(root)
+        if not rel_.references:
+            return [], []
+        for _ in range(50):
+            mask = java_code_mask(t)
+            spans, moved = _method_spans(mask), False
+            sites = [(m, a, (_declared_type(mask[:m.start()], a) or "").rsplit(".", 1)[-1]) for m, a in _removal_sites(mask, repositories) if re.fullmatch(r"\w+", a)]
+            for i, (m, arg, cls) in enumerate(sites):
+                kin = set(rel_.lineage(cls))
+                for n, brg, child in sites[i + 1:]:
+                    if _span_at(spans, m.start()) != _span_at(spans, n.start()) or brg == arg or not any(
+                            req and target in kin for c in rel_.lineage(child) for _, target, req in rel_.references.get(c, ())):
+                        continue
+                    first, last = _own_statement(mask, m.start(), arg), _outer_statement(mask, n.start(), m.start())
+                    if not first or not last or last[0] < first[1] or re.search(r"\b(?:flush|createQuery|createNamedQuery|createNativeQuery|return)\b", mask[first[1]:last[1]]):
+                        continue
+                    line = _line_of(mask, m.start())
+                    t = _move_statements(t, [first], last[1])
+                    changes.append(f"{rel(p, root)}:{line}: {arg} is removed after {brg}, which needs it (required reference) - Hibernate deletes in this order")
+                    moved = True
+                    break
+                if moved:
+                    break
+            if not moved:
+                break
+        mask, edits = java_code_mask(t), []
+        spans = _method_spans(mask)
+        for m, arg in _removal_sites(mask, repositories):
+            am = re.fullmatch(r"(\w+)\.(?:get([A-Z]\w*)\(\s*\)|(\w+))", arg)
+            holder = (_declared_type(mask[:m.start()], am.group(1)) or "").rsplit(".", 1)[-1] if am else ""
+            attr = am and (am.group(3) or am.group(2)[0].lower() + am.group(2)[1:])
+            meth = _span_at(spans, m.start())
+            ref = next((x for c in rel_.lineage(holder) for x in rel_.references.get(c, ()) if x[0] == attr), None)
+            if not ref or not meth:
+                continue
+            body = mask[meth[0]:meth[1]]
+            if re.search(rf"\.\s*(?:remove|delete)\s*\(\s*{am.group(1)}\s*\)|\b{am.group(1)}\s*\.\s*(?:set{attr[:1].upper()}{attr[1:]}\s*\(|{attr}\s*=[^=])", body):
+                continue
+            clear = rel_.write_null(holder, attr)
+            if ref[2] or not clear or mask[:m.start()].rstrip()[-1:] not in "{};":
+                todo.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {arg} is removed while {am.group(1)} still refers to it - Hibernate 6 does not flush "
+                            f"{am.group(1)} then: set the reference to another {ref[1]} or remove {am.group(1)} as well")
+                continue
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, m.start()) + 1:]).group(0)
+            edits.append((m.end(), m.end(), f"\n{ind}{am.group(1)}.{clear};"))
+            changes.append(f"{rel(p, root)}:{_line_of(mask, m.start())}: {am.group(1)}.{clear} - it referred to the removed {ref[1]}, which Hibernate 6 does not flush")
+        new = _apply_edits(t, edits)
+        if new != (read(p) or ""):
+            write_file(p, new)
+    return changes, todo
+
+
+def _own_statement(mask: str, i: int, var: str) -> tuple[int, int] | None:
+    """The statement at i, with the `if (var != null)` that holds only it."""
+    a, b = i, _statement_end(mask, i, len(mask))
+    o, c = len(mask[:a].rstrip()) - 1, _skip_ws(mask, b, len(mask))
+    if o >= 0 and mask[o] == "{" and mask[c:c + 1] == "}":
+        guard = re.search(rf"\bif\s*\(\s*{var}\s*!=\s*null\s*\)\s*$", mask[:o])
+        if guard and _word_at(mask, _skip_ws(mask, c + 1, len(mask))) != "else":
+            a, b = guard.start(), c + 1
+    return (a, b) if mask[:a].rstrip()[-1:] in "{};" else None
+
+
+def _outer_statement(mask: str, i: int, near: int) -> tuple[int, int] | None:
+    """The statement around i that is in the same block as position near."""
+    depth = 0
+    for j in range(near, i):
+        depth += (mask[j] == "{") - (mask[j] == "}")
+        if depth < 0:
+            # near is inside an `if (x != null) {..}` of its own
+            depth = 0
+    a = near
+    a = _statement_end(mask, a, len(mask))
+    a = _skip_ws(mask, a, len(mask))
+    if mask[a:a + 1] == "}":
+        a = _skip_ws(mask, a + 1, len(mask))
+    while a < len(mask) and a <= i:
+        b = _statement_end(mask, a, len(mask))
+        if a <= i < b:
+            return a, b
+        if b <= a or mask[a] == "}":
+            return None
+        a = _skip_ws(mask, b, len(mask))
+    return None
+
+
+def fix_reference_cascades(root: Path) -> tuple[list[str], list[str]]:
+    """cascade = PERSIST/ALL at a @ManyToOne or @OneToOne: persist() then also persists what it refers to. OpenJPA leaves an entity from
+    another transaction there alone, Hibernate inserts it again. Where the application never creates such an entity (only reads it),
+    the cascade has no use and PERSIST goes."""
+    changes, todo = [], []
+    sites = [(p, t, mask, name) for p, t, mask, _, name in _managed_classes(root) if "cascade" in t]
+    if not sites:
+        return [], []
+    code = [java_code_mask(t) for t in map(read, java_sources(root, main_only=True)) if t]
+    created: dict[str, bool] = {}
+    model = EntityModel(root)
+    entities = "|".join(sorted(map(re.escape, model.fields))) or "-"
+    from_json = any(re.search(rf"@RequestBody\b[^;{{}}()]*\b(?:{entities})\b", c) for c in code)     # a graph from outside can hold every entity
+
+    def creates(cls: str) -> bool:
+        if cls not in created:
+            family = "|".join(map(re.escape, [cls] + [c for c in model.parent if cls in _ancestors(model, c)]))
+            rx = re.compile(rf"\bnew\s+(?:\w+\.)*(?:{family})\b|\b(?:{family})\s*(?:::\s*new\b|\.\s*builder\b)|\b(?:map\w*|readValue|convertValue|treeToValue|fromJson|unmarshal)\s*\([^;]*\b(?:{family})\s*\.\s*class\b|@(?:RequestBody|MappingTarget)\b[^;{{}}]*\b(?:{family})\b|"
+                            rf"\b(?:{family})\s+(?:to|map|from|create|convert)\w*\s*\(")
+            created[cls] = cls not in model.fields or from_json or any(rx.search(c) for c in code)
+        return created[cls]
+
+    for p in dict.fromkeys(x[0] for x in sites):
+        t = read(p) or ""
+        mask, edits = java_code_mask(t), []
+        for name in [n for q, _, _, n in sites if q == p]:
+            for attr, ann in model.anns.get(name, {}).items():
+                target = model.fields[name][attr][0].rsplit(".", 1)[-1]
+                for kind in ("ManyToOne", "OneToOne"):
+                    for a, b, args in annotation_spans(t, kind):
+                        cascade = ann_attr(args, "cascade") if mask[a] == "@" and args and t[a:b] in ann else None
+                        if not cascade or not re.search(r"\b(?:ALL|PERSIST)\b", cascade) or not re.search(rf"\b{re.escape(attr)}\b|\bget{attr[:1].upper()}{re.escape(attr[1:])}\b", mask[b:_statement_end(mask, b, len(mask))]):
+                            continue
+                        if creates(target):
+                            todo.append(f"{name}.{attr}")
+                            continue
+                        prefix = "CascadeType." if "CascadeType." in cascade else ""
+                        kept = [x for x in ("MERGE", "REMOVE", "REFRESH", "DETACH") if re.search(rf"\b(?:ALL|{x})\b", cascade)]
+                        value = "{" + ", ".join(prefix + x for x in kept) + "}" if len(kept) > 1 else prefix + kept[0] if kept else None
+                        i = a + t[a:b].index(cascade)
+                        if value:
+                            edits.append((i, i + len(cascade), value))
+                        else:
+                            cut = re.search(r"(?:,\s*)?\bcascade\s*=\s*" + re.escape(cascade) + r"(?:\s*,\s*)?", t[a:b])
+                            both = cut.group(0).lstrip().startswith(",") and cut.group(0).rstrip().endswith(",")
+                            edits.append((a + cut.start(), a + cut.end(), ", " if both else ""))
+                        changes.append(f"{rel(p, root)}: {name}.{attr} no longer cascades persist() - the application only reads {target}; Hibernate would insert "
+                                       f"one from another transaction again")
+        if edits:
+            new = re.sub(r"(@(?:[\w.]+\.)?(?:ManyToOne|OneToOne))\(\s*\)", r"\1", _apply_edits(t, sorted(set(edits))))
+            write_file(p, new)
+    if todo and changes or todo and not read_state(root).get("cascades_reported"):
+        names = sorted(set(todo))
+        todo = [f"{', '.join(names[:8])}{' ..' if len(names) > 8 else ''}: cascade(s) persist() to an entity the application also creates. With Hibernate that entity "
+                f"must be new or loaded in the same transaction - one from an earlier transaction would be inserted again (merge() or getReference() it first)"]
+        write_state(root, cascades_reported=True)
+    else:
+        todo = []
+    return changes, todo
+
+
+_WORK_NAMES = ("connection", "jdbcConnection", "current", "held")
+_CONNECTION_CALL_RX = re.compile(
+    r"(?:\(\s*(?:java\.sql\.)?Connection\s*\)\s*)?(?<![\w$.)])((?:this\s*\.\s*)?(\w+)(\s*\(\s*\))?)\s*\.\s*(?:"
+    r"(unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\))|(unwrap\s*\(\s*(?:org\.hibernate\.)?Session\.class\s*\)\s*\.\s*)?getConnection\s*\(\s*\))")
 
 
 def fix_jdbc_connections(root: Path) -> tuple[list[str], list[str]]:
-    """em.unwrap(Connection.class) and OpenJPAEntityManager.getConnection(): Hibernate does not unwrap a Connection. The code often closes
-    it - with OpenJPA that ends only its use."""
-    changes, place = [], None
+    """em.unwrap(Connection.class) and OpenJPAEntityManager.getConnection(): Hibernate gives its connection through
+    Session.doReturningWork(..). It belongs to the transaction: with OpenJPA close() only ended its use, with Hibernate it
+    would close the real one - so the code no longer closes it."""
+    changes, todo, mods = [], [], set()
     for p in java_sources(root):
         t = read(p) or ""
-        if not re.search(r"\bConnection\.class\b|\bgetConnection\s*\(\s*\)", t) or not re.search(r"\b(?:EntityManager|Session)\b", t):
+        if not re.search(r"\bConnection\.class\b|\bgetConnection\s*\(\s*\)", t) or "java.sql" not in t:
             continue
-        mask, edits = java_code_mask(t), []
-        for m in re.finditer(r"(?:\(\s*(?:java\.sql\.)?Connection\s*\)\s*)?(?<![\w.])((?:this\s*\.\s*)?(\w+)(\s*\(\s*\))?)\s*\.\s*(?:unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\)|"
-                             r"(unwrap\s*\(\s*Session\.class\s*\)\s*\.\s*)?getConnection\s*\(\s*\))", mask):
-            declared = re.search(r"\b(EntityManager|Session)\s+" + m.group(2) + (r"\s*\(" if m.group(3) else r"\b(?!\s*\()"), mask)
-            if m.group(4) or declared and ("unwrap" in m.group(0) or declared.group(1) == "Session"):
-                edits.append((m.start(), m.end(), f"JpaConnection.of({m.group(1)})"))
-        if not edits:
+        n, at = 0, 0
+        while n < 200:
+            mask = java_code_mask(t)
+            m = next((x for x in _CONNECTION_CALL_RX.finditer(mask, at) if x.group(5) or (declared := re.search(
+                r"\b(EntityManager|Session)\s+" + re.escape(x.group(2)) + (r"\s*\(" if x.group(3) else r"\b(?!\s*\()"), mask))
+                and (x.group(4) or declared.group(1) == "Session") or x.group(4) and re.fullmatch(_EM_NAME, x.group(1))), None)
+            if not m:
+                break
+            session = m.group(1) if not m.group(4) and not m.group(5) else f"{m.group(1)}.unwrap(Session.class)"
+            meth = _span_at(_method_spans(mask), m.start()) or (m.start(), min(len(mask), m.end() + 1))
+            head = max(mask.rfind(x, 0, meth[0]) for x in ";{}") + 1
+            word = next((w for w in _WORK_NAMES if not re.search(rf"\b{w}\b", mask[head:meth[1]])), "x1")
+            call = f"{session}.doReturningWork({word} -> {word})"
+            line = _line_of(mask, m.start())
+            t2, var = _connection_not_closed(t, mask, m, call, meth)
+            if var is None and re.search(r"\breturn\s*$", mask[:m.start()]):
+                todo.append(f"{rel(p, root)}:{line}: this method returns the JDBC connection of the EntityManager - its callers must not close it "
+                            f"(Hibernate goes on working with it)")
+            at = m.start()
+            t, n = t2, n + 1
+        if n:
+            t = add_import(t, "org.hibernate.Session")
+            write_file(p, t)
+            mods.add((module_of(p, root), "/src/test/" in p.as_posix()))
+            changes.append(f"{rel(p, root)}: the JDBC connection of the EntityManager comes from Session.doReturningWork(..) and is left open "
+                           f"for the transaction ({n}x)")
+    for mod, test in sorted(mods, key=str):
+        bf = module_build_file(mod)
+        t = read(bf) if bf else None
+        if not t or bf.name != "pom.xml" or re.search(r"spring-boot-starter-data-jpa|<artifactId>hibernate-core", reactor_text(root, bf)):
             continue
-        place = place or _semantics_location(root)
-        if not place:
+        new = build_add_dep(bf, t, "org.hibernate", "hibernate-core", scope="test" if test else "provided")
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: hibernate-core ({'test' if test else 'provided'}) - for the JDBC connection of the session")
+    return changes, todo
+
+
+def _connection_not_closed(t: str, mask: str, m: "re.Match", call: str, meth: tuple[int, int]) -> tuple[str, str | None]:
+    """The source with the connection from `call`, without the close() calls on its variable: (source, variable)."""
+    tm = re.search(r"\btry\s*\(\s*((?:final\s+)?(?:java\.sql\.)?(?:Connection|var)\s+(\w+)\s*=\s*)$", mask[:m.start()])
+    if tm:
+        var, o = tm.group(2), mask.index("(", tm.start())
+        c = _match_close(mask, o)
+        rest_at = _skip_ws(mask, m.end(), c)
+        rest = t[rest_at:c].lstrip("; \t\r\n") if mask[rest_at:rest_at + 1] == ";" else ""
+        ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, tm.start()) + 1:]).group(0)
+        b0 = _skip_ws(mask, c + 1, len(mask))
+        b1 = _match_close(mask, b0)
+        follows = _word_at(mask, _skip_ws(mask, b1 + 1, len(mask))) in ("catch", "finally")
+        decl = t[tm.start(1):m.start()] + call + ";"
+        if rest or follows:                            # the connection first, the other resources stay in the try
+            head = f"{decl}\n{ind}try " + (f"({rest}) " if rest else "")
+            return t[:tm.start()] + head + t[b0:], var
+        body = t[b0 + 1:b1]
+        names = {var} | set(re.findall(r"[\w>\]]\s+(\w+)\s*[=;:]", mask[b0 + 1:b1]))
+        outside = mask[meth[0]:tm.start()] + mask[b1:meth[1]]
+        if any(re.search(rf"\b{x}\b", outside) for x in names) or "\n" not in body:
+            return t[:tm.start()] + "{\n" + ind + "    " + decl + t[b0 + 1:], var
+        lines = body.strip("\n").rstrip().split("\n")
+        step = re.match(r"[ \t]*", lines[0]).group(0)[len(ind):]
+        body = "\n".join(x[len(step):] if x.startswith(ind + step) else x for x in lines)
+        return t[:tm.start()] + decl + "\n" + body + t[b1 + 1:], var
+    vm = re.search(r"(?:\b(?:Connection|var)\s+)?\b(\w+)\s*=\s*$", mask[:m.start()])
+    t = t[:m.start()] + call + t[m.end():]
+    if not vm:
+        return t, None
+    var, end = vm.group(1), meth[1] + len(call) - (m.end() - m.start())
+    for _ in range(20):
+        mask = java_code_mask(t)
+        cm = re.search(rf"(?<![\w.]){var}\s*\.\s*close\s*\(\s*\)\s*;|(?<![\w.])\w+\s*\.\s*close\w*\(\s*{var}\s*\)\s*;", mask[m.start():end])
+        if not cm:
             break
-        own = (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask) or [None, ""])[1]
-        write_file(p, _with_imports(_apply_edits(t, edits), set() if own == place[1] else {place[1] + ".JpaConnection"}))
-        f = place[0] / "JpaConnection.java"
-        if not f.exists():
-            f.parent.mkdir(parents=True, exist_ok=True)
-            write_file(f, _JPA_CONNECTION.format(pkg=place[1], ns=persistence_pkg(t).split(".")[0]))
-        changes.append(f"{rel(p, root)}: the JDBC connection of the EntityManager comes from JpaConnection.of(..) - Hibernate does not unwrap a Connection")
-    return changes, []
+        a, b = m.start() + cm.start(), m.start() + cm.end()
+        guard = re.search(rf"\bif\s*\(\s*(?:{var}\s*!=\s*null|null\s*!=\s*{var})(?:\s*&&\s*!\s*{var}\s*\.\s*isClosed\s*\(\s*\))?\s*\)\s*$", mask[:a])
+        a = guard.start() if guard else a
+        a, b = _without_empty_blocks(mask, a, b)
+        ls, le = t.rfind("\n", 0, a) + 1, t.find("\n", b)
+        if not t[ls:a].strip() and le >= 0 and not t[b:le].strip():
+            a, b = ls, le + 1
+        elif t[a - 1:a] in " \t" and mask[a:].startswith("finally"):
+            a = len(t[:a].rstrip())
+        end -= b - a
+        t = _try_without_handlers(t[:a] + t[b:], a)
+    return t, var
+
+
+def _without_empty_blocks(mask: str, a: int, b: int) -> tuple[int, int]:
+    """The span to delete with the statement mask[a:b]: also the block that is empty then, with its if, finally or try."""
+    while True:
+        o, c = len(mask[:a].rstrip()) - 1, _skip_ws(mask, b, len(mask))
+        if o < 0 or mask[o] != "{" or mask[c:c + 1] != "}":
+            return a, b
+        fm = re.search(r"\bfinally\s*$", mask[:o])
+        im = re.search(r"\bif\s*\([^(){}]*(?:\(\s*\)[^(){}]*)*\)\s*$", mask[:o])
+        if fm:
+            return fm.start(), c + 1
+        if im and _word_at(mask, _skip_ws(mask, c + 1, len(mask))) != "else":
+            a, b = im.start(), c + 1
+            continue
+        tm = re.search(r"\btry\s*$", mask[:o])
+        if tm:                                         # nothing left that could throw: the catch blocks go as well
+            i = c + 1
+            while (w := _word_at(mask, j := _skip_ws(mask, i, len(mask)))) in ("catch", "finally"):
+                k = _skip_ws(mask, j + len(w), len(mask))
+                if w == "catch":
+                    k = _skip_ws(mask, _match_close(mask, k) + 1, len(mask))
+                elif mask[k + 1:_match_close(mask, k)].strip():
+                    return a, b
+                i = _match_close(mask, k) + 1
+            a, b = tm.start(), i
+            continue
+        return a, b
+
+
+def _try_without_handlers(t: str, near: int) -> str:
+    """A try block whose finally is gone and that has no catch: its statements take its place."""
+    mask = java_code_mask(t)
+    c = len(mask[:near].rstrip()) - 1
+    if c < 0 or mask[c] != "}" or _word_at(mask, _skip_ws(mask, c + 1, len(mask))) in ("catch", "finally"):
+        return t
+    o = _open_brace_of(mask, c)
+    tm = re.search(r"\btry\s*$", mask[:o]) if o else None
+    if not tm:
+        return t
+    ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, tm.start()) + 1:]).group(0)
+    lines = t[o + 1:c].strip("\n").rstrip().split("\n")
+    step = re.match(r"[ \t]*", lines[0]).group(0)[len(ind):]
+    if "\n" not in t[o + 1:c] or re.search(r"[\w>\]]\s+\w+\s*[=;]", mask[o + 1:c]) and re.search(r"\btry\b", mask[c:]):
+        return t[:tm.start()] + t[o:]                  # a plain block keeps the names apart
+    return t[:tm.start()] + "\n".join(x[len(step):] if x.startswith(ind + step) else x for x in lines).lstrip() + t[c + 1:]
 
 
 def fix_collection_casts(root: Path) -> tuple[list[str], list[str]]:
@@ -22636,7 +23043,8 @@ _OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity
                         fix_dropped_duplicates, fix_jpql_value_types, fix_like_on_numbers, fix_null_lookups, fix_criteria_nulls,
                         fix_entity_exists_catches, fix_char_columns, fix_derived_ids, fix_optimistic_locks,
                         fix_null_removes, fix_count_fetches, fix_partial_native_entities, fix_native_beans,
-                        fix_query_result_classes, fix_read_only_transactions, fix_spring_exceptions, fix_jdbc_connections, fix_collection_casts)
+                        fix_query_result_classes, fix_read_only_transactions, fix_spring_exceptions, fix_jdbc_connections, fix_collection_casts,
+                        fix_removed_children, fix_removed_references, fix_reference_cascades)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}
@@ -25749,8 +26157,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     o = sub.add_parser("openjpa", help="run only the OpenJPA -> Hibernate conversion (no build, no git)")
     o.add_argument("path")
-    o.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and generates only the compatibility Hibernate still needs; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
-    o.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
+    o.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and hooks nothing into Hibernate; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
+    o.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (@NotFound(action = NotFoundAction.IGNORE) on every reference and @DynamicUpdate on their entities; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     o.set_defaults(fn=cmd_openjpa)
 
     dp = sub.add_parser("deps", help="detect company/internal dependencies (parent, BOMs, libraries) and plan their upgrades")
@@ -25783,8 +26191,8 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--build-args", help='extra args for mvn/gradle, e.g. "-s /path/settings.xml"')
     up.add_argument("--db2-platform", choices=("luw", "zos", "ibmi"), help="DB2 platform for the Hibernate 6 dialect (DB2Dialect = LUW, DB2zDialect, DB2iDialect); default: from .spring-migrate/state.json, else each DB2 dialect keeps its platform (DB2390* = z/OS, DB2400* = IBM i)")
     up.add_argument("--skip-tests", action="store_true", help="only apply and commit the fixes, no build")
-    up.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and generates only the compatibility Hibernate still needs; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
-    up.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
+    up.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and hooks nothing into Hibernate; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
+    up.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (@NotFound(action = NotFoundAction.IGNORE) on every reference and @DynamicUpdate on their entities; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     up.add_argument("--no-openjpa-semantics", action="store_true", help="do not give Hibernate OpenJPA's persist() semantics (generated listeners + hibernate.check_nullability=false): then required values must be set before persist()")
     up.add_argument("--smoke-test", choices=("auto", "off"), default="auto", help="after the build: start every application context once (a temporary @SpringBootTest) to catch missing properties/beans/profiles that only fail at startup")
     up.add_argument("--smoke-profiles", help="profiles for the context smoke test, comma-separated (e.g. a test profile with an embedded database)")
@@ -25817,8 +26225,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--force", action="store_true", help="continue even if scan finds blockers")
     m.add_argument("--openjpa", action="store_true", help="force the OpenJPA -> Hibernate stage even if detection finds nothing")
     m.add_argument("--no-openjpa", action="store_true", help="skip the OpenJPA -> Hibernate stage")
-    m.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and generates only the compatibility Hibernate still needs; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
-    m.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (Hibernate not-found=ignore on every reference, generated into OpenJpaSemanticsIntegrator; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
+    m.add_argument("--openjpa-compat", choices=("code", "listeners"), help="OpenJPA -> Hibernate: 'code' (default) rewrites the code the Hibernate way (e.g. persist() after the entity is filled, @DynamicUpdate on bulk-updated entities) and hooks nothing into Hibernate; 'listeners' keeps the code and emulates OpenJPA with Hibernate listeners/settings (early persist, dynamic-update everywhere). Default: as before on this branch (.spring-migrate/state.json), else code")
+    m.add_argument("--openjpa-missing-references", choices=("null", "exception"), help="OpenJPA: what a reference (@ManyToOne / owning @OneToOne) to a row that does not exist reads as. 'null' = like OpenJPA (@NotFound(action = NotFoundAction.IGNORE) on every reference and @DynamicUpdate on their entities; these references are then loaded together with their owner, not lazily), 'exception' = Hibernate's default (EntityNotFoundException on first access). Default: keep the current setting (exception for a new migration)")
     m.add_argument("--no-openjpa-semantics", action="store_true", help="do not give Hibernate OpenJPA's persist() semantics (generated listeners + hibernate.check_nullability=false): then required values must be set before persist()")
     m.add_argument("--openjpa-only", action="store_true",
                    help="ONLY migrate OpenJPA -> Hibernate (5.6, javax) on the current Spring Boot 2.x - no Spring Boot upgrade; "
