@@ -2585,6 +2585,10 @@ class ManagementGapTest(unittest.TestCase):
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-loader-tools</artifactId>
     </dependency>
+    <dependency>
+      <groupId>org.springframework.cloud</groupId>
+      <artifactId>spring-cloud-contract-wiremock</artifactId>
+    </dependency>
   </dependencies>
 </project>
 """})
@@ -2597,8 +2601,10 @@ class ManagementGapTest(unittest.TestCase):
                 return 0, ""
             return 1, (f"[ERROR]   The project a:app:1.0 ({pom_path}) has 2 errors\n"
                        "[ERROR]     'dependencies.dependency.version' for org.springframework.retry:spring-retry:jar is missing. @ line 5, column 17\n"
-                       "[ERROR]     'dependencies.dependency.version' for org.springframework.boot:spring-boot-loader-tools:jar is missing. @ line 9, column 17\n")
+                       "[ERROR]     'dependencies.dependency.version' for org.springframework.boot:spring-boot-loader-tools:jar is missing. @ line 9, column 17\n"
+                       "[ERROR]     'dependencies.dependency.version' for org.springframework.cloud:spring-cloud-contract-wiremock:jar is missing. @ line 13, column 17\n")
         before = {"deps": {("org.springframework.retry", "spring-retry"): "2.0.13",
+                           ("org.springframework.cloud", "spring-cloud-contract-wiremock"): "4.3.4",
                            ("org.springframework.boot", "spring-boot-loader-tools"): "3.5.16"}, "plugin_deps": {}}
         orig = sm._effective_pom
         sm._effective_pom = fake_effective_pom
@@ -2609,6 +2615,7 @@ class ManagementGapTest(unittest.TestCase):
             sm._effective_pom = orig
         pom = pr["pom.xml"]
         self.assertIn("<artifactId>spring-retry</artifactId>\n      <version>2.0.13</version>", pom)
+        self.assertIn("<artifactId>spring-cloud-contract-wiremock</artifactId>\n      <version>5.", pom)   # 4.3.4 was built for Boot 3.5
         self.assertNotIn("3.5.16", pom)  # a Boot 3.5 module in a Boot 4 build would break the app
         self.assertTrue([x for x in changes if "pinned org.springframework.retry:spring-retry:2.0.13 - Spring Boot 4.0 no longer manages it" in x], changes)
         self.assertTrue([x for x in todo if "spring-boot-loader-tools does not exist in Spring Boot 4.0" in x], todo)
@@ -7766,6 +7773,25 @@ public class Cfg {
         self.assertEqual(1, len(sm.fix_added_versions(pr.root, "HEAD")))
         self.assertEqual(self.MODULE % ("webmvc", "", ""), pr["m/pom.xml"].replace("</dependencies>\n\n</project>", "</dependencies>\n</project>"))   # the version of its own stays
         self.assertEqual([], sm.fix_added_versions(pr.root, "HEAD"))
+
+    def test_jaxb_runtime_only_where_jaxb_is_used(self):
+        jaxb = "    <dependency>\n      <groupId>org.glassfish.jaxb</groupId>\n      <artifactId>jaxb-runtime</artifactId>\n      <scope>runtime</scope>\n    </dependency>\n"
+        module = self.MODULE % ("webmvc", "", "")
+        files = {"pom.xml": self.PARENT, "m/pom.xml": module, "n/pom.xml": module, "n/src/main/java/a/X.java": "package a;\nimport jakarta.xml.bind.JAXBContext;\nclass X {}\n"}
+        pr = self.project(files)
+        self.git(pr)
+        (pr.root / "pom.xml").write_text(self.PARENT.replace("</project>", "  <dependencies>\n" + jaxb + "  </dependencies>\n</project>"))
+        for m in "mn":
+            (pr.root / m / "pom.xml").write_text(module.replace("  </dependencies>\n</project>", jaxb + "  </dependencies>\n</project>"))
+        self.assertEqual(2, len(sm._drop_added_jaxb_runtime(pr.root, "HEAD")))
+        self.assertEqual((self.PARENT, module), (pr["pom.xml"], pr["m/pom.xml"]))
+        self.assertIn("jaxb-runtime", pr["n/pom.xml"])
+
+    def test_helper_methods_take_the_indentation_of_the_file(self):
+        code = "    int a() {\n        return 1;\n    }\n"
+        self.assertEqual("  int a() {\n    return 1;\n  }\n", sm._indent_as(code, "class S {\n  int b;\n}\n"))
+        self.assertEqual("\tint a() {\n\t\treturn 1;\n\t}\n", sm._indent_as(code, "class S {\n\tint b;\n}\n"))
+        self.assertEqual(code, sm._indent_as(code, "class S {\n    int b;\n}\n"))
 
     def test_boot_modules_javac_misses(self):
         pr = self.project({"pom.xml": pom(), self.B + "C.java": "package a;\nimport org.springframework.boot.batch.autoconfigure.BatchProperties;\nclass C {}\n"})

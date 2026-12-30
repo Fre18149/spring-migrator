@@ -37,11 +37,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.13.1"
+__version__ = "2.13.2"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.13.2", "Tidier result: jaxb-runtime that OpenRewrite adds to modules without JAXB code is taken out again, inserted methods use the "
+               "indentation of the file, Spring Cloud Contract gets its version for Boot 4 (no longer in Spring Cloud's BOM), querydsl is "
+               "no longer listed as having no compatible version"),
     ("2.13.1", "Schema creation by Hibernate: reports the collection and join tables that still get foreign keys (Hibernate's setting "
                "covers references only); no `return;` left at the end of a method after its OpenJPA branch was removed"),
     ("2.13.0", "OpenJPA -> Hibernate without listeners: the default mode generates no Hibernate listener, integrator or connection "
@@ -945,6 +948,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
     changes += fix_spring_cloud_train(root, boot_line)
     changes += fix_third_party(root)
     changes += fix_temporary_versions(root)
+    changes += _drop_added_jaxb_runtime(root, stage_rev)
     if boot_line.startswith("4"):
         b6_, b6t_ = fix_batch6(root)
         changes += b6_
@@ -11754,6 +11758,13 @@ def fix_batch5_launcher(root: Path) -> list[str]:
     return changes
 
 
+def _indent_as(code: str, t: str) -> str:
+    """Code written with four spaces, indented as the file it goes into (its smallest indentation)."""
+    used = [m.group(1) for m in re.finditer(r"(?m)^([ \t]+)(?=[\w@}])", java_code_mask(t))]
+    unit = "\t" if any("\t" in x for x in used) else min(used, key=len, default="    ")
+    return re.sub(r"(?m)^(?:    )+", lambda m: unit * (len(m.group(0)) // 4), code)
+
+
 _GET_JOB_HELPER = """
     /** Spring Batch 6: JobRegistry.getJob returns null for an unknown job, up to Batch 5 it threw NoSuchJobException. */
     private static Job requireJob(JobRegistry jobRegistry, String name) throws NoSuchJobException {
@@ -11896,7 +11907,7 @@ def fix_batch6(root: Path) -> tuple[list[str], list[str]]:
                 for m in sorted(calls, key=lambda m: m.start(), reverse=True):
                     new = new[:m.start()] + f"requireJob({m.group(1)}, " + new[m.end():]
                 end = _class_end(new)
-                new = new[:end].rstrip() + "\n" + _GET_JOB_HELPER + new[end:]
+                new = new[:end].rstrip() + "\n" + _indent_as(_GET_JOB_HELPER, new) + new[end:]
                 for i in ("job.Job", "configuration.JobRegistry", "launch.NoSuchJobException"):
                     new = add_import(new, _BATCH_CORE + i)
                 what.append("JobRegistry.getJob returns null for an unknown job: NoSuchJobException as before")
@@ -11951,6 +11962,31 @@ def _reactor_parents(root: Path, bf: Path) -> list[str]:
         seen.add(b)
         cur = read(b) or ""
         out.append(cur)
+
+
+def _drop_added_jaxb_runtime(root: Path, stage_rev: str | None) -> list[str]:
+    """OpenRewrite adds jaxb-runtime to every module that has the JAXB API somewhere below it, also to a parent POM. Only modules
+    with JAXB code or schemas of their own need it."""
+    changes = []
+    if not stage_rev:
+        return changes
+    for bf in build_files(root):
+        t = read(bf) or ""
+        if bf.name != "pom.xml" or "jaxb-runtime" not in t:
+            continue
+        was = git(root, "show", f"{stage_rev}:{rel(bf, root)}", check=False)
+        if not was or "jaxb-runtime" in was or re.search(r"<(?:artifactId|goal)>[^<]*(?:xjc|jaxb2|wsdl2java|wsimport)", t):
+            continue
+        src = bf.parent / "src"
+        if any(p.suffix in (".xsd", ".wsdl", ".xjb") or p.name == "jaxb.index" or p.suffix in (".java", ".kt", ".xml") and re.search(r"\bxml\.bind\b|[Jj]axb", read(p) or "")
+               for p in (walk(src) if src.is_dir() else ())):
+            continue
+        new = re.sub(r"[ \t]*<dependency>\s*<groupId>org\.glassfish\.jaxb</groupId>\s*<artifactId>jaxb-runtime</artifactId>\s*<scope>runtime</scope>\s*</dependency>[ \t]*\n?", "", t)
+        if "<dependencies>" not in re.sub(r"<dependencyManagement>.*?</dependencyManagement>", "", was, flags=re.S):
+            new = re.sub(r"\n?[ \t]*<dependencies>\s*</dependencies>[ \t]*(?=\n)", "", new)
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: jaxb-runtime that OpenRewrite had added removed - the module has no JAXB code")
+    return changes
 
 
 def fix_added_versions(root: Path, stage_rev: str | None) -> list[str]:
@@ -23973,7 +24009,9 @@ def _detect_dependency_plan(root: Path, repo: MavenRepo, target: str, internal_g
                 entry["status"] = "upgrade"
             else:
                 entry["status"] = "current version already fits"
-            if cur["openjpa"]:
+            if r.group == "com.querydsl" and missing and vtuple(r.version)[0] >= 5:      # its default jar is the javax one
+                entry["status"] = "same library with the classifier jakarta from Boot 3 on (set by the migration)"
+            elif cur["openjpa"]:
                 entry["status"] = "uses OpenJPA (removed by the migration); " + entry["status"]
             for line, v in entry["upgrades"].items():
                 i = infos.get(v)
@@ -24117,6 +24155,10 @@ UNMANAGED_SUCCESSORS = {
 }
 
 
+# left the Spring Cloud 2025.1 BOM, but has releases for Boot 4: (group, artifact, version)
+UNMANAGED_ON_BOOT4 = [("org.springframework.cloud", r"spring-cloud-(?:starter-)?contract-", "5.0.3")]
+
+
 def fill_management_gaps(root: Path, before: dict, exe: str, extra: list[str], env: dict,
                          new_bom: str = "the new parent/BOM", old_bom: str = "the old company parent/BOM",
                          target: str = "Boot 3 / Jakarta") -> tuple[list[str], list[str]]:
@@ -24150,6 +24192,13 @@ def fill_management_gaps(root: Path, before: dict, exe: str, extra: list[str], e
                 todo.append(f"{rel(project_file, root)}: {g}:{a} lost its managed version with {new_bom} and no previous version is known - set one")
                 continue
             t = read(project_file) or ""
+            newer = next((n for gg, rx, n in UNMANAGED_ON_BOOT4 if gg == g and re.match(rx, a)), None) if "Boot 4" in target and not plugin_a else None
+            if newer and vtuple(newer) > vtuple(v):
+                new = _pin_version(t, g, a, newer, None, int(lineno) if lineno else None)
+                if write_if_changed(project_file, t, new):
+                    fixed += 1
+                    changes.append(f"{rel(project_file, root)}: {g}:{a}:{newer} - {new_bom} no longer manages it, this is its version for Boot 4")
+                continue
             new = _pin_version(t, g, a, v, plugin_a, int(lineno) if lineno else None)
             if write_if_changed(project_file, t, new):
                 fixed += 1
