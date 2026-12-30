@@ -37,11 +37,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.13.2"
+__version__ = "2.13.3"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.13.3", "Reports without false alarms: ${...} from the POM packed into a library's jar is no longer taken for a missing setting (it was "
+               "reported as BLOCKING or even written to application.properties), comments that mention OpenJPA are no findings, the target "
+               "Java level is never below the one the project has"),
     ("2.13.2", "Tidier result: jaxb-runtime that OpenRewrite adds to modules without JAXB code is taken out again, inserted methods use the "
                "indentation of the file, Spring Cloud Contract gets its version for Boot 4 (no longer in Spring Cloud's BOM), querydsl is "
                "no longer listed as having no compatible version"),
@@ -530,13 +533,13 @@ RULES = [
     Rule("httptrace", "Actuator httptrace (renamed to httpexchanges)", "medium", "auto", SRC + CFG,
          r"httptrace|HttpTraceRepository", "Use HttpExchangeRepository / endpoint id 'httpexchanges'."),
     Rule("listenablefuture", "ListenableFuture (removed in Spring Framework 7 / Boot 4)", "medium", "auto", SRC,
-         r"\bListenableFuture\b|ListenableFutureCallback", "Switch to CompletableFuture."),
+         r"\bListenableFuture\b|ListenableFutureCallback", "Switched to CompletableFuture by OpenRewrite (ListenableToCompletableFuture)."),
 ]
 
 RULES += [
     Rule("openjpa-deps", "OpenJPA dependencies / build plugins", "high", "auto", BUILD,
          r"org\.apache\.openjpa|openjpa-maven-plugin|<artifactId>openjpa[\w-]*</artifactId>|openjpa\.version",
-         "OpenRewrite ListenableToCompletableFuture."),
+         "Removed; Hibernate comes with spring-boot-starter-data-jpa, the enhancer plugin and its -javaagent are not needed."),
     Rule("openjpa-persistence-xml", "OpenJPA provider/properties in persistence.xml", "high", "auto", ("persistence.xml",),
          r"org\.apache\.openjpa|openjpa\.",
          "Provider switched to Hibernate; known openjpa.* properties mapped, the rest commented out with a TODO."),
@@ -587,6 +590,17 @@ CHECKLIST = [
 class Finding:
     rule: Rule
     hits: list  # (relpath, line_no, snippet)
+
+    @property
+    def code(self) -> list:
+        """The hits outside comments: a comment that mentions OpenJPA needs no migration."""
+        return [h for h in self.hits if not _COMMENT_LINE.match(h[2])]
+
+
+def target_java(wanted: int | None, info: dict) -> int:
+    """17 or 21: what was asked for, but never below the level the project already compiles with."""
+    m = re.match(r"\s*(?:1\.)?(\d+)", info.get("java_version") or "")
+    return 21 if (wanted or 17) >= 21 or m and int(m.group(1)) >= 21 else 17
 
 
 def detect_build(root: Path) -> dict:
@@ -671,7 +685,7 @@ def render_scan(result: dict, title="Spring migration pre-flight scan") -> str:
             f"- Files scanned: {result['files']}", ""]
     for n in info["notes"]:
         out.append(f"> {n}")
-    hits = [f for f in fnd.values() if f.hits]
+    hits = [f for f in fnd.values() if f.code]
     hits.sort(key=lambda f: (SEV_ORDER[f.rule.severity], f.rule.id))
     manual = [f for f in hits if f.rule.kind != "auto"]
     auto = [f for f in hits if f.rule.kind == "auto"]
@@ -679,13 +693,13 @@ def render_scan(result: dict, title="Spring migration pre-flight scan") -> str:
 
     def block(f: Finding):
         r = f.rule
-        files = sorted({h[0] for h in f.hits})
+        files = sorted({h[0] for h in f.code})
         s = [f"### [{r.severity.upper()}] {r.title} - {KIND_LABEL[r.kind]}",
-             f"{len(f.hits)} occurrence(s) in {len(files)} file(s). {r.advice}", ""]
-        for path, ln, snip in f.hits[:8]:
+             f"{len(f.code)} occurrence(s) in {len(files)} file(s). {r.advice}", ""]
+        for path, ln, snip in f.code[:8]:
             s.append(f"- `{path}:{ln}` `{snip}`")
-        if len(f.hits) > 8:
-            s.append(f"- ... and {len(f.hits) - 8} more")
+        if len(f.code) > 8:
+            s.append(f"- ... and {len(f.code) - 8} more")
         s.append("")
         return s
 
@@ -705,7 +719,7 @@ def render_scan(result: dict, title="Spring migration pre-flight scan") -> str:
 
 
 def scan_counts(result: dict) -> dict:
-    return {k: len(v.hits) for k, v in result["findings"].items() if v.hits}
+    return {k: len(v.code) for k, v in result["findings"].items() if v.code}
 
 
 # --------------------------------------------------------------------------- #
@@ -7893,7 +7907,7 @@ def fix_openjpa_query_flush(root: Path, settings: dict | None = None) -> tuple[l
 
 def openjpa_present(result: dict) -> bool:
     f = result["findings"]
-    return any(f[k].hits for k in ("openjpa-deps", "openjpa-persistence-xml", "openjpa-spring-adapter", "openjpa-api"))
+    return any(f[k].code for k in ("openjpa-deps", "openjpa-persistence-xml", "openjpa-spring-adapter", "openjpa-api"))
 
 
 def openjpa_inventory(root: Path) -> dict:
@@ -13582,7 +13596,7 @@ def jar_placeholders(jar: Path) -> set:
     try:
         with zipfile.ZipFile(jar) as z:
             for n in z.namelist():
-                if n.endswith((".class", ".xml", ".properties")):
+                if n.endswith((".class", ".xml", ".properties")) and not n.startswith("META-INF/maven/"):     # not the POM of its own build
                     for m in re.finditer(rb"\$\{([A-Za-z][\w.\-\[\]]*)\}", z.read(n)):
                         out.add(m.group(1).decode("ascii", "replace"))
     except (OSError, zipfile.BadZipFile):
@@ -25268,6 +25282,7 @@ def cmd_migrate(a) -> int:
         info["boot_version"] = effective_boot_version(root, exe, shlex.split(a.build_args or ""), env)
         if info["boot_version"]:
             say(f"[preflight] Spring Boot {info['boot_version']} comes through a company parent/BOM")
+    a.java = target_java(a.java, info)
     say(f"[preflight] {info['tool']} project, Spring Boot {info['boot_version'] or 'not detected'}, Java {info['java_version'] or 'from parent'}")
     bv = info["boot_version"] or "2.7"
     try:
@@ -25289,11 +25304,11 @@ def cmd_migrate(a) -> int:
         return 0
     resuming = major >= 3
     (report_dir / "scan-before.md").write_text(render_scan(pre, "Pre-migration scan"), encoding="utf-8")
-    blockers = [f for f in pre["findings"].values() if f.hits and f.rule.severity == "blocker" and f.rule.kind == "manual"]
+    blockers = [f for f in pre["findings"].values() if f.code and f.rule.severity == "blocker" and f.rule.kind == "manual"]
     if blockers and not a.force:
         say("\n[preflight] BLOCKERS that automation cannot fix:")
         for f in blockers:
-            say(f"  - {f.rule.title} ({len(f.hits)} hit(s))")
+            say(f"  - {f.rule.title} ({len(f.code)} hit(s))")
         say(f"See {report_dir/'scan-before.md'}. Fix them first (they will not compile/start on Boot 3) or re-run with --force.")
         return 2
 
@@ -25782,7 +25797,7 @@ def cmd_scan(a) -> int:
 
 def cmd_fix(a) -> int:
     root = Path(a.path).resolve()
-    changes, todo = run_fixers(root, a.java, db2_platform=a.db2_platform)
+    changes, todo = run_fixers(root, target_java(a.java, detect_build(root)), db2_platform=a.db2_platform)
     for c in changes:
         say(c)
     for t in todo:
@@ -25866,7 +25881,7 @@ def cmd_update(a) -> int:
         raise MigrationError(f"this branch is on Spring Boot {bv or '?'} - run `migrate` first; `update` refreshes migrated branches")
     line = ".".join(bv.split(".")[:2])
     line = line if line in ("3.5", "4.0", "4.1") else ("3.5" if bv.startswith("3") else "4.1")
-    java = a.java or state.get("java") or int(re.sub(r"^1\.", "", info["java_version"] or "17").split(".")[0])
+    java = target_java(a.java or state.get("java"), info)
     old = state.get("tool_version", "before 2.1.0 (no state file)")
     say(f"[update] {root} - Spring Boot {bv}, Java {java}, migrated with spring-migrate {old}, now {__version__}")
     news = [t for v, t in CHANGELOG if not state.get("tool_version") or vtuple(v) > vtuple(state["tool_version"])]
@@ -26150,6 +26165,7 @@ def cmd_catchup(a) -> int:
     if (not bv or bv.startswith("${")) and info["tool"] == "maven":
         exe = str(root / "mvnw") if (root / "mvnw").exists() else "mvn"
         bv = effective_boot_version(root, exe, shlex.split(a.build_args or ""), env)
+    a.java = target_java(a.java, info)
     say(f"[catchup] {root} - branch {branch}, Spring Boot {bv or 'not detected'}, target {a.target}")
     if dirty:
         say("[catchup] uncommitted changes: the check of the post-fixers looks at the last commit")
@@ -26278,7 +26294,7 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("path")
     m.add_argument("--target", choices=("3.5", "4.0", "4.1"), default="4.1",
                    help="final Boot line (default 4.1, the longest-supported line; 3.5 is end-of-life for OSS)")
-    m.add_argument("--java", type=int, choices=(17, 21), default=17, help="target Java level (default 17)")
+    m.add_argument("--java", type=int, choices=(17, 21), default=17, help="target Java level (default 17; never below the level the project already has)")
     m.add_argument("--java-home", help="JDK 17+ to run the build with")
     m.add_argument("--dry-run", action="store_true", help="produce rewrite.patch only; modify nothing")
     m.add_argument("--skip-tests", action="store_true", help="skip build/test gates between stages")

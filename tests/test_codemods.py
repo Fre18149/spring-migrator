@@ -7787,6 +7787,27 @@ public class Cfg {
         self.assertEqual((self.PARENT, module), (pr["pom.xml"], pr["m/pom.xml"]))
         self.assertIn("jaxb-runtime", pr["n/pom.xml"])
 
+    def test_java_level_never_goes_down(self):
+        for wanted, has, target in ((17, "21", 21), (17, "1.8", 17), (21, "11", 21), (None, None, 17), (17, "25", 21), (None, "17", 17)):
+            self.assertEqual(target, sm.target_java(wanted, {"java_version": has}), (wanted, has))
+        pr = self.project({"pom.xml": "<project><modules><module>m</module></modules></project>", "m/pom.xml": "<project><properties><java.version>21</java.version></properties></project>"})
+        self.assertEqual(21, sm.target_java(17, sm.detect_build(pr.root)))
+
+    def test_placeholders_of_a_jar_are_not_those_of_its_pom(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            with zipfile.ZipFile(Path(d) / "a.jar", "w") as z:
+                z.writestr("META-INF/maven/g/a/pom.xml", "<release>${minimum.java.version}</release>")
+                z.writestr("beans.xml", "<bean value='${audit.url}'/>")
+            self.assertEqual({"audit.url"}, sm.jar_placeholders(Path(d) / "a.jar"))
+
+    def test_comments_are_no_findings(self):
+        pr = self.project({"pom.xml": pom(), "src/main/resources/application.properties": "# openjpa.Log=none\n",
+                           self.B + "A.java": "package a;\n/**\n * Was an org.apache.openjpa.persistence.OpenJPAQuery.\n */\nclass A {}\n"})
+        self.assertEqual([], [k for k in sm.scan_counts(sm.scan(pr.root)) if "openjpa" in k])
+        (pr.root / "src/main/resources/application.properties").write_text("openjpa.Log=none\n")
+        self.assertIn("openjpa", " ".join(sm.scan_counts(sm.scan(pr.root))))
+
     def test_helper_methods_take_the_indentation_of_the_file(self):
         code = "    int a() {\n        return 1;\n    }\n"
         self.assertEqual("  int a() {\n    return 1;\n  }\n", sm._indent_as(code, "class S {\n  int b;\n}\n"))
