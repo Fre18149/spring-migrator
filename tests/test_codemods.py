@@ -6427,6 +6427,34 @@ class HangGuardTest(unittest.TestCase):
         self.assertEqual([], sm.analyze_early_persists("class A {\n  void f() {\n" + "{" * 20000 + "\n    repo.save(x);\n  }\n"))
         self.assertLess(time.perf_counter() - t, 3)
 
+    def test_no_fixer_walks_the_project_once_per_file(self):
+        """openjpa_database_platform looked for the config files again for every file that is no Java or XML: a project with
+        a frontend never finished. Whatever the number of files, a step walks the tree equally often."""
+        def walks(n, run):
+            files = {"pom.xml": pom("<dependency><groupId>org.apache.openjpa</groupId><artifactId>openjpa</artifactId><version>3.2.2</version></dependency>"),
+                     "src/main/java/a/App.java": "package a;\n@SpringBootApplication\npublic class App { public static void main(String[] a) { SpringApplication.run(App.class, a); } }\n",
+                     "src/main/resources/application.properties": "openjpa.Log=none\nspring.jpa.database-platform=org.apache.openjpa.jdbc.sql.DB2Dictionary\n"}
+            for i in range(n):
+                files.update({f"web/src/app/c{i}.ts": "export class C {}\n", f"web/src/app/c{i}.html": "<p></p>\n", f"src/main/resources/db/v{i}.sql": "select 1;\n",
+                              f"src/main/resources/m{i}.properties": "a=b\n", f"src/main/resources/b{i}.xml": "<beans/>\n", f"src/main/resources/application-p{i}.yml": "a: b\n",
+                              f"src/main/java/a/E{i}.java": f"package a;\nimport javax.persistence.*;\nimport org.apache.openjpa.persistence.jdbc.Strategy;\n@Entity\npublic class E{i} {{\n    @Id\n"
+                              f"    private Long id;\n    @Strategy(\"x.CodeHandler\")\n    private K{i} k;\n    @ManyToOne\n    private E0 e;\n}}\n",
+                              f"src/main/java/a/K{i}.java": f"package a;\npublic enum K{i} {{ A }}\n",
+                              f"src/main/java/a/S{i}.java": f"package a;\n@Service\npublic class S{i} {{\n    EntityManager em;\n    void a(E{i} e) {{\n        em.persist(e);\n        em.remove(e);\n    }}\n}}\n"})
+            pr = Project(files)
+            self.addCleanup(pr.close)
+            count, orig = [0], sm.walk
+
+            def walk(root):
+                count[0] += 1
+                return orig(root)
+            with unittest.mock.patch.object(sm, "walk", walk):
+                run(pr.root)
+            return count[0]
+        for name, run in (("OpenJPA stage", sm.migrate_openjpa), ("Boot 3.5", lambda r: sm.run_fixers(r, 17, "3.5")), ("Boot 4", lambda r: sm.run_fixers(r, 17, "4.0"))):
+            few, many = walks(3, run), walks(30, run)
+            self.assertLess(many - few, 27, f"{name}: {few} walks with 3 files of each kind, {many} with 30")
+
     def test_shortcuts_of_the_early_persist_check_change_nothing(self):
         """The check answers for a statement from the names it mentions and stops scanning a block where none is
         mentioned any more. Code that does not compile can break that: the '}' of the do block below is commented out, so

@@ -37,11 +37,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.13.3"
+__version__ = "2.13.4"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.13.4", "Fix: the OpenJPA stage did not finish on projects with many files that are neither Java nor XML (a frontend, for example) - for "
+               "each of them the whole project was searched for its config files again"),
     ("2.13.3", "Reports without false alarms: ${...} from the POM packed into a library's jar is no longer taken for a missing setting (it was "
                "reported as BLOCKING or even written to application.properties), comments that mention OpenJPA are no findings, the target "
                "Java level is never below the one the project has"),
@@ -1696,6 +1698,7 @@ def openjpa_database_platform(root: Path) -> tuple[list[str], list[str]]:
         if value.split("(")[0].strip().rsplit(".", 1)[-1] in own:
             todo.append(f"{rel(f, root)}: custom OpenJPA dictionary {value}: port what it changes to a Hibernate Dialect subclass or a "
                         f"StatementInspector, unless that is done already")
+    configs = set(config_files(root))
     for f in walk(root):
         if f.suffix in (".java", ".xml"):
             t = read(f) or ""
@@ -1711,7 +1714,7 @@ def openjpa_database_platform(root: Path) -> tuple[list[str], list[str]]:
             new = (_PLATFORM_JAVA_RX if f.suffix == ".java" else _PLATFORM_XML_RX).sub(drop, t)
             if write_if_changed(f, t, new):
                 changes.append(f"{rel(f, root)}: databasePlatform with an OpenJPA dictionary removed - Hibernate detects the dialect")
-        elif f.suffix in (".properties", ".yml", ".yaml") and "ictionary" in (read(f) or "") or f in config_files(root):
+        elif f in configs or f.suffix in (".properties", ".yml", ".yaml") and "ictionary" in (read(f) or ""):
             cf = ConfigFile(f)
             for e in cf.entries():
                 key, value = e["key"], str(e.get("value") or "").strip()
@@ -2261,18 +2264,22 @@ def _dead_openjpa_member(t: str, mask: str, names: set) -> tuple[int, int, str] 
 _CODE_ACCESSORS = ("dbValue", "getDbValue", "code", "getCode", "toDbValue", "getValue", "value", "getKey", "getId")
 
 
-def _enum_source(root: Path, name: str) -> tuple[Path, str] | None:
+def _enum_sources(root: Path) -> dict[str, Path]:
+    """enum -> the source that declares it (one pass; the first one counts)."""
+    out: dict[str, Path] = {}
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
-        if re.search(rf"\benum\s+{re.escape(name)}\b", java_code_mask(t)):
-            return p, t
-    return None
+        if "enum" in t:
+            for name in re.findall(r"\benum\s+(\w+)", java_code_mask(t)):
+                out.setdefault(name, p)
+    return out
 
 
 def fix_openjpa_enum_strategies(root: Path) -> tuple[list[str], list[str]]:
     """@Strategy("..ValueHandler") on an enum attribute: OpenJPA's handler stored a code instead of the name. The enum's own
     code method (dbValue(), getCode() ...) becomes a JPA AttributeConverter; where the code is the name, @Enumerated does it."""
     changes, todo = [], []
+    enums = None
     handlers = {}
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
@@ -2293,7 +2300,10 @@ def fix_openjpa_enum_strategies(root: Path) -> tuple[list[str], list[str]]:
             s, e, args = span
             a, fld = _field_block(new, s)
             handler = (unquote_java(ann_attr(args, "value")) or "").rsplit(".", 1)[-1]
-            en = _enum_source(root, re.sub(r".*\.", "", fld[0])) if fld else None
+            if fld and enums is None:
+                enums = _enum_sources(root)
+            en = enums.get(re.sub(r".*\.", "", fld[0])) if fld else None
+            en = en and (en, read(en) or "")
             if not en or (handler in handlers and not re.search(r"\bEnum\b", handlers[handler])):
                 break
             ename, (ep, et) = re.sub(r".*\.", "", fld[0]), en
@@ -8238,10 +8248,10 @@ def reactor_coords(root: Path) -> set[tuple[str, str]]:
     return {pom_coords(read(p) or "") for p in walk(root) if p.name == "pom.xml"}
 
 
-def reactor_ancestors(root: Path, pom: Path) -> list[Path]:
+def reactor_ancestors(root: Path, pom: Path, coords: set[tuple[str, str]] | None = None) -> list[Path]:
     """pom, then its parents that are part of this build (via <relativePath>, default ../pom.xml)."""
     chain, cur = [pom], pom
-    coords = reactor_coords(root)
+    coords = reactor_coords(root) if coords is None else coords
     for _ in range(10):
         t = read(cur) or ""
         pm = re.search(r"<parent>(.*?)</parent>", t, re.S)
@@ -12419,7 +12429,8 @@ def _jackson3_differences(root: Path) -> tuple[list[str], list[str]]:
 def _module_closure(root: Path, mod: Path) -> set[Path]:
     """mod and the modules of this build it depends on, directly or through each other (Maven artifactIds of the build,
     Gradle project(':x') references), with the parent POMs of the build they inherit dependencies from."""
-    arts = {pom_coords(read(b) or "")[1]: b.parent for b in build_files(root) if b.name == "pom.xml"}
+    poms = {pom_coords(read(b) or ""): b.parent for b in build_files(root) if b.name == "pom.xml"}
+    arts, coords = {a: d for (_, a), d in poms.items()}, set(poms)
     out, todo = set(), [mod]
     while todo:
         m = todo.pop()
@@ -12430,7 +12441,7 @@ def _module_closure(root: Path, mod: Path) -> set[Path]:
         t = read(bf) or ""
         if bf.name == "pom.xml":
             todo += [arts[a] for _, _, _, a in pom_dependency_blocks(t) if a in arts]
-            todo += [a.parent for a in reactor_ancestors(root, bf)[1:]]
+            todo += [a.parent for a in reactor_ancestors(root, bf, coords)[1:]]
         else:
             todo += [root / g.replace(":", "/") for g in re.findall(r"project\s*\(\s*(?:path\s*[:=]\s*)?['\"]:?([\w\-.:]+)['\"]", t)]
             todo.append(root)
