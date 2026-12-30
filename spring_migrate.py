@@ -305,7 +305,7 @@ CHANGELOG = [
     ("2.1.0", "ISO-8859-1 files (umlauts) keep their encoding when edited"),
 ]
 STATE_FILE = ".spring-migrate/state.json"
-AUTOFIX_ROUNDS = 4
+AUTOFIX_ROUNDS = 10
 
 # build output, IDE/tool state and local caches: never sources to migrate (a project-local Maven repository or VS Code's
 # .history copies would be walked by every fixer, and edited)
@@ -594,6 +594,14 @@ def detect_build(root: Path) -> dict:
                 or re.search(r"JavaLanguageVersion\.of\((\d+)\)", t)
             if m:
                 info["java_version"] = m.group(1).replace("_", ".")
+    # <version>${spring-boot.version}</version>: the property is in one of the project's own POMs (a parent in the reactor)
+    for k in ("boot_version", "java_version"):
+        for _ in range(4):
+            m = re.fullmatch(r"\s*\$\{([\w.\-]+)\}\s*", info[k] or "")
+            if not m:
+                break
+            info[k] = next((v.group(1).strip() for v in (re.search(rf"<{re.escape(m.group(1))}>([^<]+)</", read(p) or "")
+                                                         for p in poms) if v), None)
     for w in ("mvnw", "gradlew"):
         if (root / w).exists():
             info["wrapper"] = w
@@ -1168,6 +1176,8 @@ def map_openjpa_property(name: str, value: str):
     if name == "openjpa.LockManager" and low.startswith("pessimistic"):
         return [], ("OpenJPA's pessimistic lock manager locked every row read in a transaction - Hibernate locks only on request: "
                     "use LockModeType.PESSIMISTIC_WRITE (find/query/@Lock) where the code relies on it")
+    if name in ("openjpa.ConnectionFactory2Properties", "openjpa.ConnectionFactoryProperties", "openjpa.Connection2Properties"):
+        return [], "dropped: settings of OpenJPA's own connection factory (SQL pretty-printing etc.)"
     if name in _OJ_INTERNAL:
         return [], "dropped: " + _OJ_INTERNAL[name]
     if name == "openjpa.InverseManager":
@@ -1205,6 +1215,11 @@ def _insert_dependency(text: str, dep_xml: str) -> str:
     if cands:
         pos = cands[-1].start()
         line_start = text.rfind("\n", 0, pos) + 1
+        near = re.findall(r"(?m)^([ \t]*)<dependency>[^<]*\n([ \t]*)<", text[:line_start])
+        if near and re.match(r"    <dependency>\n      <", dep_xml):       # indented like the dependencies around it
+            outer, inner = near[-1]
+            step = inner[len(outer):] or "  "
+            dep_xml = "".join(outer + step * ((len(ln) - len(ln.lstrip(" ")) - 4) // 2) + ln.lstrip(" ") for ln in dep_xml.splitlines(True))
         return text[:line_start] + dep_xml + text[line_start:]
     block = "  <dependencies>\n" + dep_xml + "  </dependencies>\n"
     m = re.search(r"[ \t]*<build>", text) or re.search(r"</project>", text)
@@ -1262,6 +1277,30 @@ def _strip_comments(text: str, suffix: str) -> str:
     return re.sub(r"(?s)/\*.*?\*/|//[^\n]*", "", text)
 
 
+_OJ_CONNECTION_KEYS = {"openjpa.ConnectionURL", "openjpa.ConnectionDriverName", "openjpa.ConnectionUserName", "openjpa.ConnectionPassword"}
+
+
+def _project_openjpa_property(root: Path):
+    """map_openjpa_property with what this project says about a key: a connection next to Spring's DataSource (Hibernate
+    would open its own pool beside it), a switch only the project's own code reads, a dictionary that was ported already."""
+    spring_ds = any(_relaxed(e["key"]).startswith("spring.datasource.") for f in config_files(root) for e in ConfigFile(f).entries())
+    code = {p: read(p) or "" for p in java_sources(root, main_only=True)}
+    inspector = any(re.search(r"\bimplements\s+[^{]*\bStatementInspector\b", t) for t in code.values())
+
+    def decide(name: str, value: str):
+        if name in _OJ_CONNECTION_KEYS and spring_ds:
+            return [], "dropped: the connections come from Spring's DataSource"
+        keep, note = map_openjpa_property(name, value)
+        if note and note.startswith("no automatic mapping"):
+            m = next((m for t in code.values() for m in re.finditer(rf'"{re.escape(name)}"\s*,\s*(?:Boolean\.FALSE|false|"false")', t)), None)
+            if m:
+                note = "dropped: a switch of this project for OpenJPA (off without it)"
+        elif note and note.startswith("custom OpenJPA dictionary") and inspector:
+            note = "dropped: the project's StatementInspector does this for Hibernate"
+        return keep, note
+    return decide
+
+
 def _placeholder_users(root: Path, key: str) -> list[str]:
     """Files that read ${key} (properties placeholders, @Value; comments do not count) - such a key is still in use."""
     rx = re.compile(r"\$\{" + re.escape(key) + r"(?=[}:])")
@@ -1280,6 +1319,7 @@ def openjpa_config_properties(root: Path) -> tuple[list[str], list[str]]:
     left configuring a provider that is gone. Settings that only steered OpenJPA are removed, translatable ones translated,
     the rest commented out with what to do. A top-level openjpa.* key that is still read as a ${placeholder} stays."""
     changes, todo = [], []
+    map_property = _project_openjpa_property(root)
     for f in config_files(root):
         cf = ConfigFile(f)
         hits = [e for e in cf.entries() if re.match(r"(?:spring\.jpa\.properties\.)?openjpa\.", e["key"])]
@@ -1290,7 +1330,7 @@ def openjpa_config_properties(root: Path) -> tuple[list[str], list[str]]:
             name = re.sub(r"^spring\.jpa\.properties\.", "", e["key"])
             if not e["key"].startswith("spring.") and _placeholder_users(root, e["key"]):
                 continue                               # a value source for ${openjpa.X} - not a setting by itself
-            keep, note = map_openjpa_property(name, str(e.get("value") or ""))
+            keep, note = map_property(name, str(e.get("value") or ""))
             if not openjpa_note_is_info(note):
                 cf.comment_out(e["key"], f"OpenJPA {name}: {note}")
                 todo.append(f"{rel(f, root)}: {name}={e.get('value')}: {note}")
@@ -1453,6 +1493,7 @@ def openjpa_property_maps(root: Path) -> tuple[list[str], list[str]]:
     An openjpa.* key that only fed such an entry as ${placeholder} is removed with it."""
     changes, todo = [], []
     fed: set[str] = set()
+    map_property = _project_openjpa_property(root)
     for f in walk(root):
         if "/target/" in f.as_posix() or "/build/" in f.as_posix():
             continue
@@ -1464,7 +1505,7 @@ def openjpa_property_maps(root: Path) -> tuple[list[str], list[str]]:
             def decide(pk, k, v):
                 if not k.startswith("openjpa."):
                     return None
-                keep, note = map_openjpa_property(k, v)
+                keep, note = map_property(k, v)
                 keep = [(a, b) for a, b in keep if not a.startswith("logging.")]
                 if openjpa_note_is_info(note):
                     return keep, None
@@ -1488,7 +1529,7 @@ def openjpa_property_maps(root: Path) -> tuple[list[str], list[str]]:
             def xml_sub(m):
                 name = m.group("k") or m.group("k2")
                 val = m.group("v") if m.group("k2") else (m.group("v2") or "")
-                keep, note = map_openjpa_property(name, val.strip())
+                keep, note = map_property(name, val.strip())
                 keep = [(k, v) for k, v in keep if not k.startswith("logging.")]
                 ind = m.group("ind")
                 out = []
@@ -1511,7 +1552,7 @@ def openjpa_property_maps(root: Path) -> tuple[list[str], list[str]]:
             val = cf.get(key)
             if val is None:
                 continue
-            keep, _ = map_openjpa_property(key, str(val))
+            keep, _ = map_property(key, str(val))
             cf.remove(key)
             logging_keys = [(k, v) for k, v in keep if k.startswith("logging.") and cf.get(k) is None]
             for k, v in logging_keys:
@@ -1534,10 +1575,13 @@ def openjpa_build_files(root: Path) -> tuple[list[str], list[str]]:
             new, npl = _strip_blocks(new, "plugin", lambda b: "openjpa" in _first_tag(b, "artifactId").lower())
             new = re.sub(r"[ \t]*<(?:openjpa\.version|openjpa-version)>[^<]*</[^>]+>[ \t]*\r?\n?", "", new)
             if not (nd or npl):
-                if "openjpa" in new.lower():
+                if "openjpa" in re.sub(r"<!--.*?-->|<(name|description)>.*?</\1>", "", new, flags=re.S).lower():
                     todo.append(f"{rel(f, root)}: mentions openjpa outside a dependency/plugin block - review by hand")
                 continue
-            if not re.search(r"spring-boot-starter-data-jpa|<artifactId>hibernate-core</artifactId>", new):
+            # a parent that only manages versions gets no dependency: the modules that used OpenJPA do
+            direct = any(g == "org.apache.openjpa" for _, _, g, _ in pom_dependency_blocks(text))
+            if (direct or not re.search(r"<packaging>\s*pom\s*</packaging>", text)) and \
+                    not re.search(r"spring-boot-starter-data-jpa|<artifactId>hibernate-core</artifactId>", new):
                 new = _insert_dependency(new, STARTER_JPA)
                 changes.append(f"{rel(f, root)}: added spring-boot-starter-data-jpa (Hibernate)")
             write_file(f, new)
@@ -1712,6 +1756,8 @@ def openjpa_spring_adapters(root: Path) -> list[str]:
         for name, (pkg, kind) in own.items():
             if not re.search(rf"\b{name}\b", new):
                 continue
+            if pkg and re.search(rf"(?m)^[ \t]*import\s+{re.escape(pkg)}\.{name}\s*;", new):
+                new = add_import(remove_import(new, re.escape(f"{pkg}.{name}")), _SPRING_VENDOR + kind)
             new = new.replace(f"{pkg}.{name}", _SPRING_VENDOR + kind) if pkg else new
             if f.suffix in (".java", ".kt"):
                 here = re.search(r"^\s*package\s+([\w.]+)", new, re.M)
@@ -1778,17 +1824,664 @@ def openjpa_naming_defaults(root: Path) -> list[str]:
     return changes
 
 
+# ---- both providers side by side: the switch goes, Hibernate stays -------------------------------------------------------
+# Projects that prepared the migration run OpenJPA by default and Hibernate behind a Spring profile (@Profile("hibernate")
+# next to @Profile("!hibernate"), application-hibernate.properties). After this stage the profile is always on.
+_JPA_WIRING_HIB = re.compile(r"HibernateJpaVendorAdapter|HibernateJpaDialect|HibernatePersistenceProvider|hibernate\.dialect|\borg\.hibernate\.", re.I)
+
+
+def _project_string_constants(root: Path) -> dict[str, str]:
+    """{"Class.NAME": value} (and "NAME" when it is unambiguous) of the String constants in the project."""
+    out: dict[str, str] = {}
+    seen: dict[str, set] = {}
+    for p in java_sources(root):
+        t = read(p) or ""
+        if "static final String" not in t and " String " not in t:
+            continue
+        for m in re.finditer(r"\bString\s+([A-Z][A-Z0-9_]*)\s*=\s*\"((?:[^\"\\\n]|\\.)*)\"\s*;", t):
+            out[f"{p.stem}.{m.group(1)}"] = m.group(2)
+            seen.setdefault(m.group(1), set()).add(m.group(2))
+    out.update({k: next(iter(v)) for k, v in seen.items() if len(v) == 1})
+    return out
+
+
+def _string_list(args: str | None, consts: dict[str, str], key: str = "value") -> list[str] | None:
+    """The values of a String / String[] annotation attribute, constants and "a" + B resolved; None when one is unknown."""
+    raw = ann_attr(args, key)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    items = split_top_level(raw[1:-1]) if raw.startswith("{") and raw.endswith("}") else [raw]
+    out = []
+    for it in (x.strip() for x in items):
+        if not it:
+            continue
+        val = ""
+        for part in re.split(r"\s*\+\s*(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", it):
+            part = part.strip()
+            if re.fullmatch(r"\"(?:[^\"\\]|\\.)*\"", part):
+                val += part[1:-1]
+            else:
+                name = ".".join(part.split(".")[-2:])
+                v = consts.get(name, consts.get(part.rsplit(".", 1)[-1]))
+                if v is None:
+                    return None
+                val += v
+        out.append(val)
+    return out
+
+
+def _declaration_span(t: str, mask: str, at: int) -> tuple[int, int, str]:
+    """(start, end, head) of the class or member the annotation at `at` belongs to, with its other annotations and the
+    Javadoc above; head: the declaration without annotations, up to its body."""
+    i = at
+    while True:
+        j = len(mask[:i].rstrip())
+        if j and mask[j - 1] == ")":
+            depth, k = 0, j - 1
+            while k >= 0:
+                depth += {")": 1, "(": -1}.get(mask[k], 0)
+                if depth == 0:
+                    break
+                k -= 1
+            am = re.search(r"@[\w.]+\s*$", mask[:max(k, 0)])
+        else:
+            am = re.search(r"(?:@[\w.]+|\b(?:public|protected|private|static|final|abstract))$", mask[:j])
+        if not am:
+            break
+        i = am.start()
+    start = i
+    before = t[:start].rstrip()
+    if before.endswith("*/"):
+        c = before.rfind("/*")
+        if c >= 0 and mask[c:len(before)].strip() == "":
+            start = c
+    k = i
+    while True:
+        k = _skip_ws(mask, k, len(mask))
+        am = re.match(r"@(?!interface\b)[\w.]+", mask[k:])
+        if not am:
+            break
+        k += am.end()
+        n = _skip_ws(mask, k, len(mask))
+        if n < len(mask) and mask[n] == "(":
+            k = _match_close(mask, n) + 1
+    head_at = k
+    while k < len(mask) and mask[k] not in "{;=":
+        k = _match_close(mask, k) + 1 if mask[k] in "([" else k + 1
+    head = mask[head_at:k]
+    if k < len(mask) and mask[k] == "=":
+        k = mask.find(";", k)
+        k = len(mask) - 1 if k < 0 else k
+    end = _match_close(mask, k) + 1 if k < len(mask) and mask[k] == "{" else min(k + 1, len(mask))
+    return start, end, head
+
+
+def _cut_lines(t: str, s: int, e: int) -> str:
+    """The text without t[s:e]; whole lines (and one blank line) go when nothing else is on them."""
+    ls = t.rfind("\n", 0, s) + 1
+    le = t.find("\n", e)
+    le = len(t) if le < 0 else le + 1
+    if t[ls:s].strip() or t[e:le].strip():
+        return t[:s] + t[e:]
+    if t[:ls].endswith("\n\n") or t[:ls].rstrip(" \t").endswith("{\n"):
+        m = re.match(r"[ \t]*\r?\n", t[le:])
+        le += m.end() if m else 0
+    return t[:ls] + t[le:]
+
+
+def _drop_dead_imports(t: str, before: str) -> str:
+    """Remove the imports whose last use went with the code removed since `before`."""
+    return drop_unused_imports(t, [i for i in java_imports(t) if not i.endswith("*") and uses_simple_name(before, i.rsplit(".", 1)[-1])
+                                   and not re.search(rf"^\s*import\s+static\s+{re.escape(i)}\s*;", t, re.M)])
+
+
+def _provider_switch_profiles(root: Path, consts: dict) -> set[str]:
+    on, off = set(), set()
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "Profile" not in t:
+            continue
+        mask = java_code_mask(t)
+        for s, e, args in annotation_spans(t, "Profile"):
+            if mask[s] != "@":
+                continue
+            vals = _string_list(args, consts)
+            if not vals or len(vals) != 1:
+                continue
+            a, b, _ = _declaration_span(t, mask, s)
+            code = _LITERAL_RX.sub(lambda m: m.group(0) if m.group(0).startswith('"') else " ", t[e:b])
+            code += " ".join(i for i in java_imports(t) if uses_simple_name(t[e:b], i.rsplit(".", 1)[-1]))
+            if vals[0].startswith("!") and re.search(r"openjpa", code, re.I):
+                off.add(vals[0][1:].strip())
+            elif re.fullmatch(r"[\w\-.]+", vals[0]) and _JPA_WIRING_HIB.search(code):
+                on.add(vals[0])
+    return on & off
+
+
+def collapse_provider_profiles(root: Path) -> tuple[list[str], list[str]]:
+    """@Profile("!hibernate") OpenJPA wiring next to @Profile("hibernate") wiring: the OpenJPA side is removed, the Hibernate
+    side becomes unconditional and application-hibernate.* moves into the main configuration."""
+    changes, todo = [], []
+    consts = _project_string_constants(root)
+    for prof in sorted(_provider_switch_profiles(root, consts)):
+        for p in java_sources(root):
+            t = read(p) or ""
+            if "Profile" not in t:
+                continue
+            new, guard, removed, freed = t, 0, [], 0
+            deleted = False
+            while guard < 200:
+                guard += 1
+                mask, step_ = java_code_mask(new), None
+                for s, e, args in annotation_spans(new, "Profile"):
+                    if mask[s] != "@":
+                        continue
+                    vals = _string_list(args, consts)
+                    if vals is None:
+                        continue
+                    if any(re.search(r"[&|()]", v) and re.search(rf"(?<![\w\-]){re.escape(prof)}(?![\w\-])", v) for v in vals):
+                        msg = f"{rel(p, root)}: @Profile({args.strip()}) combines the former provider switch `{prof}` with other profiles - simplify it by hand"
+                        if msg not in todo:
+                            todo.append(msg)
+                        continue
+                    if prof in vals:
+                        step_ = (s, e, None)
+                    elif "!" + prof in vals:
+                        rest = [v for v in vals if v != "!" + prof]
+                        step_ = (s, e, "{" + ", ".join(json.dumps(v) for v in rest) + "}") if rest else ("cut", s)
+                    if step_:
+                        break
+                if not step_:
+                    break
+                if step_[0] == "cut":
+                    a, b, head = _declaration_span(new, mask, step_[1])
+                    nm = re.search(r"\b(?:class|interface|enum|record)\s+(\w+)", head) or re.search(r"([\w$]+)\s*(?:\(|$)", head.strip())
+                    removed.append(nm.group(1) if nm else "?")
+                    if mask[:a].count("{") == mask[:a].count("}"):          # the file's own class
+                        deleted = True
+                        break
+                    new = _cut_lines(new, a, b)
+                elif step_[2] is None:
+                    new = _cut_lines(new, step_[0], step_[1])
+                    freed += 1
+                else:
+                    new = new[:step_[0]] + f"@Profile({step_[2]})" + new[step_[1]:]
+            if deleted:
+                users = [q for q in java_sources(root) if q != p and re.search(rf"\b{re.escape(p.stem)}\b", java_code_mask(read(q) or ""))]
+                if users:
+                    todo.append(f"{rel(p, root)}: only active without the profile `{prof}` (OpenJPA), but used by {rel(users[0], root)} - remove both by hand")
+                    continue
+                p.unlink()
+                fs_changed()
+                changes.append(f"{rel(p, root)}: removed - it was only active without the profile `{prof}`, on OpenJPA")
+                continue
+            if write_if_changed(p, t, _drop_dead_imports(new, t)):
+                changes.append(f"{rel(p, root)}: provider switch `{prof}` resolved to Hibernate"
+                               + (f" - removed {', '.join(removed)} (OpenJPA)" if removed else "")
+                               + (f", {freed} Hibernate part(s) now always active" if freed else ""))
+        c, td = _merge_profile_config(root, prof)
+        changes += c
+        todo += td
+        for p in java_sources(root):
+            t = read(p) or ""
+            if "ActiveProfiles" not in t:
+                continue
+            new, mask = t, java_code_mask(t)
+            for s, e, args in sorted(annotation_spans(t, "ActiveProfiles"), reverse=True):
+                key = "profiles" if ann_attr(args, "profiles") else "value"
+                raw = ann_attr(args, key)
+                if mask[s] != "@" or raw is None or prof not in (_string_list(args, consts, key) or []):
+                    continue
+                items = [x.strip() for x in split_top_level(raw.strip()[1:-1] if raw.strip().startswith("{") else raw) if x.strip()]
+                keep = [x for x in items if _string_list(x, consts) != [prof]]
+                if keep:
+                    val = keep[0] if len(keep) == 1 else "{" + ", ".join(keep) + "}"
+                    new = new[:s] + new[s:e].replace(raw, val, 1) + new[e:]
+                elif len(split_top_level(args)) == 1:
+                    new = _cut_lines(new, s, e)
+            if write_if_changed(p, t, _drop_dead_imports(new, t)):
+                changes.append(f"{rel(p, root)}: @ActiveProfiles without `{prof}` (always active now)")
+    return changes, todo
+
+
+def _merge_profile_config(root: Path, prof: str) -> tuple[list[str], list[str]]:
+    changes, todo = [], []
+    known = {re.sub(r"\.java$", "", p.as_posix().split("/java/", 1)[1]).replace("/", ".") for p in java_sources(root) if "/java/" in p.as_posix()}
+    pkgs = {k.rsplit(".", 1)[0] for k in known}
+    files = config_files(root)
+    for f in files:
+        m = re.fullmatch(r"(application|bootstrap)-" + re.escape(prof) + r"\.(properties|ya?ml)", f.name)
+        if not m:
+            continue
+        base = next((b for x in (m.group(2), "properties", "yml", "yaml") if (b := f.parent / f"{m.group(1)}.{x}").exists()),
+                    f.parent / f"{m.group(1)}.{m.group(2)}")
+        src, dst = ConfigFile(f), ConfigFile(base)
+        entries = src.entries()
+        if any(e["doc"] for e in entries) or any(re.match(r"spring\.(?:profiles|config)\.", e["key"]) for e in entries):
+            todo.append(f"{rel(f, root)}: move it into {base.name} by hand (several documents / profile settings) - `{prof}` is always active now")
+            continue
+        others = [ConfigFile(o) for o in files if o.parent == f.parent and o not in (f, base)]
+        moved, left = 0, []
+        for e in entries:
+            k, v = e["key"], str(e["value"] or "")
+            if re.match(r"logging\.level\.(?:org\.)?hibernate\b", k):
+                left.append(f"{k}={v}")                    # the experiment's SQL/bind-value logging is not for production
+                continue
+            pe, seps, braces = _pipe_entries(v)
+            maps = [v[a:b] for a, b in pe if re.match(r"[\w.\-]+\s*=", v[a:b])]
+            if maps and (seps or braces):
+                kept = []
+                for x in maps:
+                    val = x.split("=", 1)[1].strip()
+                    if re.fullmatch(r"(?:[a-z_]\w*\.)+[A-Z]\w*", val) and val.rsplit(".", 1)[0] in pkgs and val not in known:
+                        left.append(f"{x} (there is no such class)")
+                    else:
+                        kept.append(x)
+                # a map other profile files replace as a whole would lose these: use the sibling map that applies everywhere
+                if any(o.get(k) is not None for o in others):
+                    sib = next((d["key"] for d in dst.entries() if d["key"].rsplit(".", 1)[0] == k.rsplit(".", 1)[0] and d["key"] != k
+                                and ("{" in str(d["value"]) or "|" in str(d["value"])) and all(o.get(d["key"]) is None for o in others)), None)
+                    k = sib or k
+                old = str(dst.get(k) or "")
+                oe, _, _ = _pipe_entries(old)
+                names = {x.split("=", 1)[0].strip() for x in kept}
+                have = [old[a:b].strip().rstrip("\\").strip() for a, b in oe]
+                have = [x for x in have if x and x.split("=", 1)[0].strip() not in names]
+                dst.put(k, "{" + "|".join(have + kept) + "}" if braces or old.startswith("{") else "|".join(have + kept),
+                        comment=f"from {f.name}: Hibernate is the only JPA provider now")
+            else:
+                dst.put(k, v)
+            moved += 1
+        dst.save()
+        f.unlink()
+        fs_changed()
+        changes.append(f"{rel(f, root)}: {moved} entr{'y' if moved == 1 else 'ies'} moved to {base.name}, file removed (`{prof}` is always active now)"
+                       + (f"; not carried over: {', '.join(left)}" if left else ""))
+    for f in config_files(root):
+        c, n = ConfigFile(f), 0
+        for e in c.entries():
+            if re.match(r"spring\.profiles\.(?:active|include|group\.[\w\-]+)$", e["key"]):
+                items = [x.strip() for x in str(e["value"] or "").split(",")]
+                if prof in items:
+                    items.remove(prof)
+                    c.put(e["key"], ",".join(items), doc=e["doc"]) if items else c.remove(e["key"])
+                    n += 1
+        if n and c.save():
+            changes.append(f"{rel(f, root)}: `{prof}` removed from spring.profiles.* (always active now)")
+    return changes, todo
+
+
+# ---- OpenJPA presence checks and helpers that are dead without OpenJPA ---------------------------------------------------
+def _absent_openjpa_names(t: str, mask: str) -> set[str]:
+    """Names of boolean methods, constants and local variables that are false once OpenJPA and its settings are gone:
+    Class.forName("org.apache.openjpa...") / ClassUtils.isPresent(..), and settings read with the default false."""
+    out = set()
+    for h in _method_heads(mask):
+        if h.end() - 1 < len(mask) and mask[h.end() - 1] == "{" and re.search(r"\bboolean\s+" + re.escape(h.group("name")) + r"\s*\(\s*\)", mask[h.start():h.end()]):
+            body = t[h.end():_match_close(mask, h.end() - 1)]
+            if re.search(r"\b(?:Class\s*\.\s*forName|loadClass)\s*\(\s*\"org\.apache\.openjpa\.", body) and \
+                    re.search(r"catch\s*\([^)]*\)\s*\{\s*return\s+false\s*;", java_code_mask(body)):
+                out.add(h.group("name"))
+    for m in re.finditer(r"\bboolean\s+(\w+)\s*=", mask):
+        end = mask.find(";", m.end())
+        init = re.sub(r"\s+", "", t[m.end():end])
+        if re.search(r"isPresent\(\"org\.apache\.openjpa\.", init) or any(re.fullmatch(r"(?:\w+\.)*" + n + r"\(\)", init) for n in out) or \
+                re.fullmatch(r"(?:Boolean\.parseBoolean\(|Boolean\.TRUE\.equals\(|String\.valueOf\()*[^;]*\"openjpa\.[\w.]+\",(?:Boolean\.FALSE|false|\"false\")\)+", init):
+            if len(re.findall(rf"(?<![\w.]){m.group(1)}\s*=(?!=)", mask)) == 1:
+                out.add(m.group(1))
+    return out
+
+
+def fix_openjpa_presence_checks(root: Path) -> tuple[list[str], list[str]]:
+    """if (OPENJPA_PRESENT) ...: false now. Then the private and nested helpers for OpenJPA that nothing calls any more go."""
+    changes = []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "openjpa" not in t.lower():
+            continue
+        names = _absent_openjpa_names(t, java_code_mask(t))
+        if names:
+            _ABSENT_NAMES.update(names)
+            try:
+                new, n = _reduce_provider_branches(t)
+            finally:
+                _ABSENT_NAMES.clear()
+        else:
+            new, n = t, 0
+        gone = []
+        while len(gone) < 200:
+            mask = java_code_mask(new)
+            hit = _dead_openjpa_member(new, mask, names)
+            if not hit:
+                break
+            new = _cut_lines(new, hit[0], hit[1])
+            gone.append(hit[2])
+        if write_if_changed(p, t, _drop_dead_imports(new, t)):
+            changes.append(f"{rel(p, root)}: " + "; ".join(x for x in (
+                f"{n} check(s) for OpenJPA or its settings reduced (always false now)" if n else "",
+                f"removed {', '.join(gone)} (only served OpenJPA, nothing uses it any more)" if gone else "") if x))
+    return changes, []
+
+
+def _dead_openjpa_member(t: str, mask: str, names: set) -> tuple[int, int, str] | None:
+    """(start, end, name) of a private member, or a member of a nested class that is not public, that is about OpenJPA and
+    that nothing in the file refers to."""
+    oj = {i.rsplit(".", 1)[-1] for i in java_imports(t) if i.startswith("org.apache.openjpa.")}
+    nested = []                                        # bodies of non-public nested classes
+    for m in re.finditer(r"\bclass\s+(\w+)[^{;]*\{", mask):
+        if mask[:m.start()].count("{") > mask[:m.start()].count("}"):
+            ls = max(mask.rfind(c, 0, m.start()) for c in ";{}") + 1
+            if not re.search(r"\b(?:public|protected)\b", mask[ls:m.start()]):
+                nested.append((m.end() - 1, _match_close(mask, m.end() - 1), m.group(1)))
+    cands = []
+    for h in _method_heads(mask):
+        n = h.group("name")
+        if n in _STMT_KEYWORDS or n in ("catch", "return", "new") or mask[h.end() - 1] != "{":
+            continue
+        cands.append((n, h.start("name"), "("))
+    for m in re.finditer(r"\bboolean\s+(\w+)\s*=", mask):
+        cands.append((m.group(1), m.start(1), ""))
+    for n, at, call in cands:
+        inner = next((x for x in nested if x[0] < at < x[1]), None)
+        a, b, head = _declaration_span(t, mask, mask.rfind("\n", 0, at) + 1 + len(re.match(r"\s*", mask[mask.rfind("\n", 0, at) + 1:]).group(0)))
+        if not a <= at < b or inner and n == inner[2]:
+            continue
+        text = t[a:b]
+        local = not call and head.strip().startswith("boolean") and n in names
+        if not (re.search(r"\bprivate\b", mask[a:at]) or local or inner and re.search(r"\bstatic\b", mask[a:at])) or \
+                re.search(r"@\w", mask[a:at]) and not re.search(r"@SuppressWarnings", mask[a:at]):
+            continue
+        about = n in names or "openjpa" in text.lower() or any(uses_simple_name(text, x) for x in oj) or \
+            inner and "openjpa" in inner[2].lower()
+        rest = mask[:a] + " " * (b - a) + mask[b:]
+        if about and inner:                            # used in its class, or as Nested.name elsewhere
+            used = re.search(rf"(?<![\w$]){re.escape(n)}\b", rest[inner[0]:inner[1]]) or \
+                re.search(rf"\b{re.escape(inner[2])}\s*(?:\.|::)\s*{re.escape(n)}\b", rest)
+        else:
+            used = re.search(rf"(?<![\w$]){re.escape(n)}\b", rest)
+        if about and not used:
+            return a, b, n
+    for _, close, n in nested:                         # a nested helper class for OpenJPA nothing refers to
+        cm = re.search(rf"\bclass\s+{re.escape(n)}\b", mask)
+        if "openjpa" in n.lower() and cm:
+            a, b, _ = _declaration_span(t, mask, cm.start())
+            if b == close + 1 and "@" not in mask[a:cm.start()] and not re.search(rf"\b{re.escape(n)}\b", mask[:a] + mask[b:]):
+                return a, b, n
+    return None
+
+
+# ---- @Strategy value handlers for enums ----------------------------------------------------------------------------------
+_CODE_ACCESSORS = ("dbValue", "getDbValue", "code", "getCode", "toDbValue", "getValue", "value", "getKey", "getId")
+
+
+def _enum_source(root: Path, name: str) -> tuple[Path, str] | None:
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if re.search(rf"\benum\s+{re.escape(name)}\b", java_code_mask(t)):
+            return p, t
+    return None
+
+
+def fix_openjpa_enum_strategies(root: Path) -> tuple[list[str], list[str]]:
+    """@Strategy("..ValueHandler") on an enum attribute: OpenJPA's handler stored a code instead of the name. The enum's own
+    code method (dbValue(), getCode() ...) becomes a JPA AttributeConverter; where the code is the name, @Enumerated does it."""
+    changes, todo = [], []
+    handlers = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if re.search(r"\bextends\s+(?:Enum|Abstract|Immutable)?\w*ValueHandler\b", t) and "org.apache.openjpa" in t:
+            handlers[p.stem] = t
+    made: dict[str, str] = {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not _is_openjpa(t, "Strategy"):
+            continue
+        new, pkg, imports = t, persistence_pkg(t), set()
+        for i in range(len(list(annotation_spans(t, "Strategy")))):
+            mask = java_code_mask(new)
+            span = next((x for x in annotation_spans(new, "Strategy") if mask[x[0]] == "@" and x[0] not in ()
+                         and not re.search(r"spring-migrate", new[x[1]:x[1] + 40])), None)
+            if not span:
+                break
+            s, e, args = span
+            a, fld = _field_block(new, s)
+            handler = (unquote_java(ann_attr(args, "value")) or "").rsplit(".", 1)[-1]
+            en = _enum_source(root, re.sub(r".*\.", "", fld[0])) if fld else None
+            if not en or (handler in handlers and not re.search(r"\bEnum\b", handlers[handler])):
+                break
+            ename, (ep, et) = re.sub(r".*\.", "", fld[0]), en
+            accs = _CODE_ACCESSORS
+            if handler in handlers:                                 # the order in which the handler tries them
+                body = handlers[handler]
+                accs = [x for x in dict.fromkeys(re.findall(r"\"(\w+)\"|\.\s*(\w+)\s*\(\s*\)", body)) for x in x if x and x not in (
+                    "name", "toString", "ordinal", "hashCode", "getClass", "getName")]
+            emask, acc = java_code_mask(et), None
+            for x in accs:
+                am = re.search(rf"\bpublic\s+(?:final\s+)?([\w.]+)\s+{x}\s*\(\s*\)\s*\{{", emask)
+                if am and am.group(1) not in ("void", "Class"):
+                    acc = (x, am.group(1).rsplit(".", 1)[-1], et[am.end():_match_close(emask, am.end() - 1)].strip())
+                    break
+            blk = new[a:fld[2]]
+            blk = _cut(blk, s - a, e - a)
+            if acc is None or re.fullmatch(r"return\s+(?:this\.)?(?:name|toString)\(\)\s*;", acc[2]) and "toString" not in emask:
+                en_ = next(annotation_spans(blk, "Enumerated"), None)
+                if en_:
+                    blk = blk[:en_[0]] + "@Enumerated(EnumType.STRING)" + blk[en_[1]:]
+                else:
+                    blk += "@Enumerated(EnumType.STRING)\n" + re.match(r"[ \t]*", new[a:]).group(0)
+                imports |= {f"{pkg}.Enumerated", f"{pkg}.EnumType"}
+                how = "@Enumerated(EnumType.STRING) (the stored code is the constant's name)"
+            else:
+                cname = made.get(ename)
+                epkg = (re.search(r"^\s*package\s+([\w.]+)\s*;", et, re.M) or [None, ""])[1]
+                if not cname:
+                    cname = f"{ename}Converter"
+                    if any(q.stem == cname for q in java_sources(root)):
+                        cname = f"{ename}CodeConverter"
+                    box = {"int": "Integer", "long": "Long", "short": "Short", "char": "Character", "byte": "Byte", "boolean": "Boolean"}.get(acc[1], acc[1])
+                    prim = box != acc[1]
+                    cmp = f"code.equals(value.{acc[0]}())" + (" || value.name().equals(code)" if box == "String" else "")
+                    write_file(ep.parent / f"{cname}.java",
+                               (f"package {epkg};\n\n" if epkg else "") +
+                               f"import {pkg}.AttributeConverter;\nimport {pkg}.Converter;\n\n"
+                               f"/** Stores {{@link {ename}}} as its {{@code {acc[0]}()}}, like OpenJPA's {handler or 'value handler'} did. */\n"
+                               f"@Converter\npublic class {cname} implements AttributeConverter<{ename}, {box}> {{\n\n"
+                               f"    @Override\n    public {box} convertToDatabaseColumn({ename} value) {{\n"
+                               f"        return value == null ? null : value.{acc[0]}();\n    }}\n\n"
+                               f"    @Override\n    public {ename} convertToEntityAttribute({box} code) {{\n"
+                               f"        if (code == null) {{\n            return null;\n        }}\n"
+                               f"        for ({ename} value : {ename}.values()) {{\n            if ({cmp}) {{\n"
+                               f"                return value;\n            }}\n        }}\n"
+                               f"        throw new IllegalArgumentException(\"Unknown {ename} code: \" + code);\n    }}\n}}\n")
+                    made[ename] = cname
+                    changes.append(f"{rel(ep.parent / (cname + '.java'), root)}: AttributeConverter for the codes of {ename}")
+                en_ = next(annotation_spans(blk, "Enumerated"), None)
+                if en_:
+                    blk = _cut(blk, en_[0], en_[1])
+                blk += f"@Convert(converter = {cname}.class)\n" + re.match(r"[ \t]*", new[a:]).group(0)
+                imports.add(f"{pkg}.Convert")
+                if epkg and epkg != (re.search(r"^\s*package\s+([\w.]+)\s*;", new, re.M) or [None, ""])[1]:
+                    imports.add(f"{epkg}.{cname}")
+                how = f"@Convert({cname}) (stored as {acc[0]}())"
+            new = new[:a] + blk + new[fld[2]:]
+            changes.append(f"{rel(p, root)}: {fld[1]}: @Strategy({handler}) -> {how}")
+            if handler not in handlers:
+                todo.append(f"{rel(p, root)}: {fld[1]}: the source of {handler or 'the @Strategy handler'} is not in this project; assumed that it stores "
+                            f"{'the name' if acc is None else acc[0] + '()'} - compare with the values in the column")
+        new = _with_imports(new, imports)
+        new = drop_unused_imports(new, [f"{pkg}.Enumerated", f"{pkg}.EnumType"])
+        for x in java_imports(new):                       # also when only a comment still mentions it
+            if x.startswith("org.apache.openjpa.") and not uses_simple_name(java_code_mask(new), x.rsplit(".", 1)[-1]):
+                new = remove_import(new, re.escape(x))
+        write_if_changed(p, t, new)
+    return changes, todo
+
+
+# ---- subclasses of OpenJPA types -----------------------------------------------------------------------------------------
+def remove_openjpa_subclasses(root: Path) -> tuple[list[str], list[str]]:
+    """A dictionary, value handler or plug-in written for OpenJPA (extends/implements org.apache.openjpa...) has no job
+    without it: removed with the tests that only test it, unless other code still uses it."""
+    changes, todo = [], []
+    texts = {p: read(p) or "" for p in java_sources(root)}
+    masks = {p: re.sub(r"(?m)^[ \t]*import\b[^\n]*", "", java_code_mask(t)) for p, t in texts.items()}
+    dead = {}
+    for p, t in texts.items():
+        if "org.apache.openjpa" not in t:
+            continue
+        cm = re.search(rf"\b(?:class|interface)\s+{re.escape(p.stem)}\b([^{{]*)\{{", masks[p])
+        oj = [i.rsplit(".", 1)[-1] for i in java_imports(t) if i.startswith("org.apache.openjpa.")]
+        base = next((x for x in oj if cm and re.search(rf"\b{x}\b", cm.group(1))), None) or \
+            (cm and (re.search(r"org\.apache\.openjpa\.[\w.]*?(\w+)\b(?![.\w])", cm.group(1)) or [None, None])[1])
+        if base:
+            dead[p] = base
+    while True:                                        # tests of these classes go with them; anything else keeps the class
+        used = {}
+        for p in dead:
+            for q, mk in masks.items():
+                if q not in dead and re.search(rf"\b{re.escape(p.stem)}\b", mk):
+                    used.setdefault(p, []).append(q)
+        tests = {q for p, qs in used.items() for q in qs if "/src/test/" in q.as_posix() and q.stem.startswith(p.stem)}
+        if tests:
+            dead.update({q: None for q in tests})
+            continue
+        stay = [p for p in used if dead[p]]
+        if not stay:
+            break
+        for p in stay:
+            todo.append(f"{rel(p, root)}: extends OpenJPA's {dead[p]} and is still used by {rel(used[p][0], root)} - replace it by hand")
+            del dead[p]
+            dead = {q: b for q, b in dead.items() if b or not q.stem.startswith(p.stem)}
+    for p, base in dead.items():
+        p.unlink()
+        changes.append(f"{rel(p, root)}: removed - " + (f"an extension of OpenJPA ({base})" if base else "the test of a removed OpenJPA extension"))
+    if dead:
+        fs_changed()
+    return changes, todo
+
+
+# ---- the test that proves the old provider ---------------------------------------------------------------------------------
+_ASSERTS_OPENJPA = re.compile(r"(?is)assert\w*\s*\([^;]*?(?:providerName|getDelegate|getClass|unwrap|provider)[^;]*?openjpa[^;]*;|"
+                              r"assert\w*\s*\([^;]*?isHibernate\w*\s*\([^;]*?\)\s*\)\s*(?:\.\s*as\s*\([^;]*?\)\s*)?\.\s*isFalse\s*\(|"
+                              r"assert\w*\s*\([^;]*?isOpenJpa\w*\s*\([^;]*?\)\s*\)\s*(?:\.\s*as\s*\([^;]*?\)\s*)?\.\s*isTrue\s*\(")
+_ASSERTS_HIBERNATE = re.compile(r"(?is)assert\w*\s*\([^;]*?(?:providerName|getDelegate|getClass|unwrap|provider)[^;]*?hibernate[^;]*;|"
+                                r"assert\w*\s*\([^;]*?isHibernate\w*\s*\([^;]*?\)\s*\)\s*(?:\.\s*as\s*\([^;]*?\)\s*)?\.\s*isTrue\s*\(")
+
+
+def _test_methods(t: str) -> dict[str, tuple[int, int, bool]]:
+    """{name: (start, end, disabled)} of the @Test methods."""
+    mask, out = java_code_mask(t), {}
+    for s, e, _ in annotation_spans(t, "Test"):
+        if mask[s] == "@":
+            a, b, head = _declaration_span(t, mask, s)
+            m = re.search(r"([\w$]+)\s*\(", head)
+            if m:
+                out[m.group(1)] = (a, b, "@Disabled" in mask[a:b])
+    return out
+
+
+def fix_openjpa_provider_tests(root: Path) -> tuple[list[str], list[str]]:
+    """Context tests that assert that OpenJPA is the provider: removed when a sibling test proves the same for Hibernate
+    (every other test method exists there too), otherwise the provider assertions change sides."""
+    changes, todo = [], []
+    files = {p: read(p) or "" for p in java_sources(root) if "/src/test/" in p.as_posix()}
+    ctx = {p: t for p, t in files.items() if re.search(r"@(?:SpringBootTest|DataJpaTest|ContextConfiguration|SpringJUnitConfig)\b|createEntityManagerFactory", t)}
+    hib = {p: _test_methods(t) for p, t in ctx.items() if _ASSERTS_HIBERNATE.search(t) and not _ASSERTS_OPENJPA.search(t)}
+    for p, t in ctx.items():
+        if not _ASSERTS_OPENJPA.search(t) or p in hib:
+            continue
+        own = _test_methods(t)
+        rest = {n for n, (a, b, off) in own.items() if not off and not _ASSERTS_OPENJPA.search(t[a:b])}
+        twin = next((q for q, ms in hib.items() if q.parent == p.parent and rest and rest <= set(ms)), None)
+        if twin:
+            off = [n for n, x in own.items() if x[2]]
+            p.unlink()
+            fs_changed()
+            changes.append(f"{rel(p, root)}: removed - it proved that the application runs on OpenJPA; {twin.stem} runs the same "
+                           f"{len(rest)} test(s) on Hibernate" + (f" (the @Disabled {', '.join(off)} was not running)" if off else ""))
+            continue
+        new = t
+        for m in reversed(list(_ASSERTS_OPENJPA.finditer(t))):
+            a = m.group(0)
+            r = re.sub(r"(isHibernate\w*\s*\(.*)isFalse", r"\1isTrue", a, flags=re.S) if "isHibernate" in a else \
+                re.sub(r"(isOpenJpa\w*\s*\(.*)isTrue", r"\1isFalse", a, flags=re.S) if re.search(r"isOpenJpa\w*\s*\(", a) else \
+                re.sub(r"\"org\.apache\.openjpa[\w.]*\"", '"org.hibernate"', re.sub(r'"openjpa"', '"hibernate"', a, flags=re.I))
+            new = new[:m.start()] + r + new[m.end():]
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: the JPA provider asserted here is Hibernate now")
+    return changes, todo
+
+
+# ---- em.unwrap(Connection.class) -----------------------------------------------------------------------------------------
+_PHYSICAL_CONNECTION = ".unwrap(SharedSessionContractImplementor.class).getJdbcCoordinator().getLogicalConnection().getPhysicalConnection()"
+
+
+def fix_unwrapped_connections(root: Path) -> tuple[list[str], list[str]]:
+    """em.unwrap(Connection.class): OpenJPA gives the JDBC connection of the transaction, Hibernate throws. The connection
+    comes from the session now; it belongs to the transaction, so closing it here goes."""
+    changes, todo, mods = [], [], set()
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\.\s*unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\)", t):
+            continue
+        mask, edits, n = java_code_mask(t), [], 0
+        for m in re.finditer(rf"(?<![\w$.)])({_EM_NAME}(?:\s*\(\s*\))?)\s*(\.\s*unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\))", mask):
+            line = _line_of(mask, m.start())
+            meth = _span_at(_method_spans(mask), m.start())
+            dm = re.search(r"(?:\bfinal\s+)?\bConnection\s+(\w+)\s*=\s*$", mask[:m.start()])
+            tm = re.search(r"\btry\s*\(\s*(?:final\s+)?Connection\s+\w+\s*=\s*$", mask[:m.start()])
+            if tm:
+                c = _match_close(mask, mask.index("(", tm.start()))
+                b0 = _skip_ws(mask, c + 1, len(mask))
+                b1 = _match_close(mask, b0)
+                if mask[m.end():c].strip() or _word_at(mask, _skip_ws(mask, b1 + 1, len(mask))) in ("catch", "finally"):
+                    todo.append(f"{rel(p, root)}:{line}: try (Connection c = em.unwrap(Connection.class)): with Hibernate use "
+                                f"em.unwrap(Session.class).doWork(c -> ...), the connection must not be closed")
+                    continue
+                ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, tm.start()) + 1:]).group(0)
+                decl = t[mask.index("(", tm.start()) + 1:m.start(2)].strip()
+                edits.append((tm.start(), b0 + 1, "{\n" + ind + "    " + decl + _PHYSICAL_CONNECTION + ";"))
+            else:
+                edits.append((m.start(2), m.end(2), _PHYSICAL_CONNECTION))
+                if dm and meth:
+                    for cm in re.finditer(rf"(?m)^[ \t]*{dm.group(1)}\s*\.\s*close\s*\(\s*\)\s*;[ \t]*\n", mask[m.end():meth[1]]):
+                        edits.append((m.end() + cm.start(), m.end() + cm.end(), ""))
+            n += 1
+        if edits:
+            write_file(p, add_import(_apply_edits(t, edits), "org.hibernate.engine.spi.SharedSessionContractImplementor"))
+            mods.add((module_of(p, root), "/src/test/" in p.as_posix()))
+            changes.append(f"{rel(p, root)}: em.unwrap(Connection.class) -> the connection of the Hibernate session ({n}x)")
+    for mod, test in sorted(mods, key=str):
+        bf = module_build_file(mod)
+        t = read(bf) if bf else None
+        if not t or bf.name != "pom.xml" or re.search(r"spring-boot-starter-data-jpa|<artifactId>hibernate-core", reactor_text(root, bf)):
+            continue
+        new = build_add_dep(bf, t, "org.hibernate", "hibernate-core", scope="test" if test else "provided")
+        if write_if_changed(bf, t, new):
+            changes.append(f"{rel(bf, root)}: hibernate-core ({'test' if test else 'provided'}) - for the JDBC connection of the session")
+    return changes, todo
+
+
 def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None = None,
                     compat: str | None = None) -> tuple[list[str], list[str]]:
     settings = original_openjpa_settings(root)         # before the settings are translated away
-    c0, t0 = openjpa_property_maps(root)
+    changes, todo = [], []
+    # the maps before the presence checks: a switch in a map is known by the code that reads it
+    for fn in (collapse_provider_profiles, fix_openjpa_provider_tests, openjpa_property_maps, fix_provider_branches,
+               fix_openjpa_presence_checks, fix_openjpa_enum_strategies, fix_unwrapped_connections):
+        c, t = fn(root)
+        changes += c
+        todo += t
     c1, t1 = openjpa_persistence_xml(root)
     c2, t2 = openjpa_build_files(root)
     c3 = openjpa_spring_adapters(root)
     c3b, t3 = openjpa_database_platform(root)
     c4 = openjpa_naming_defaults(root)
     c5, t5 = openjpa_config_properties(root)
-    changes, todo = c0 + c1 + c2 + c3 + c3b + c4 + c5, t0 + t1 + t2 + t3 + t5
+    changes, todo = changes + c1 + c2 + c3 + c3b + c4 + c5, todo + t1 + t2 + t3 + t5
+    c, t = remove_openjpa_subclasses(root)
+    changes += c
+    todo += t
     for fn in (fix_ignored_converters, lambda r: fix_commit_flush_mode(r, settings), cm_openjpa_api, cm_openjpa_annotations, fix_openjpa_default_names, cm_openjpa_code_props, cm_openjpa_agent, cm_jpql_positional,
                lambda r: cm_pin_generated_ids(r, "openjpa")):
         c, t = fn(root)
@@ -5564,6 +6257,10 @@ class _MethodHead:
     def group(self, name: str) -> str:
         return self.pre if name == "pre" else self.m.group(name)
 
+    def start(self, name: str | None = None) -> int:
+        """Index of the header (with its annotations and modifiers), or of one of its groups."""
+        return self.m.start(name) if name else self.m.start() - len(self.pre)
+
     def end(self) -> int:
         return self.m.end()
 
@@ -6146,10 +6843,11 @@ def _entity_classes(root: Path) -> dict[str, tuple[Path, str]]:
     out = {}
     for p in java_sources(root, main_only=True):
         t = read(p) or ""
-        if re.search(r"@(?:[\w.]+\.)?(?:Entity|MappedSuperclass)\b", t):
-            cm = re.search(r"\bclass\s+(\w+)", java_code_mask(t))
-            if cm:
-                out[cm.group(1)] = (p, t)
+        if _ENTITY_ANN_RX.search(t):
+            for head, name, _ in _annotated_classes(java_code_mask(t)):
+                if _ENTITY_ANN_RX.search(head):
+                    out[name] = (p, t)
+                    break
     return out
 
 
@@ -6375,6 +7073,9 @@ def fix_positional_collection_order(root: Path) -> tuple[list[str], list[str]]:
 
 
 
+_ABSENT_NAMES: set = set()      # names of the file being edited that are false without OpenJPA (fix_openjpa_presence_checks)
+
+
 def _provider_literal(mask_expr: str) -> bool | None:
     """True/False when the masked expression is a JPA-provider check (isHibernate...(..), isOpenJpa...(..), negated or in
     parentheses), else None."""
@@ -6386,6 +7087,8 @@ def _provider_literal(mask_expr: str) -> bool | None:
             e = e[1:-1].strip()
         else:
             break
+    if e in _ABSENT_NAMES or re.sub(r"\s*\(\s*\)$", "", e) in _ABSENT_NAMES:
+        return neg
     m = re.match(r"(?:[\w$]+\s*\.\s*)*is(Hibernate|OpenJpa|OpenJPA)\w*\s*\(", e)
     if not m or _match_close(e, m.end() - 1) != len(e) - 1:
         return None
@@ -6457,6 +7160,8 @@ def _jumps(stmts: str) -> bool:
     depth, i = 0, len(m) - 2
     while i >= 0:
         c = m[i]
+        if c == "}" and depth == 0 and re.match(r"\s*[^\s;.,)]", m[i + 1:]):
+            break                                 # the end of the statement before
         if c in ")]}":
             depth += 1
         elif c in "([{":
@@ -6465,6 +7170,116 @@ def _jumps(stmts: str) -> bool:
             break
         i -= 1
     return re.match(r"\s*(?:return|throw|break|continue)\b", m[i + 1:]) is not None
+
+
+def _reduce_provider_branches(t: str) -> tuple[str, int]:
+    """The source with its provider checks reduced to the Hibernate branch, and how many there were."""
+    new, n = t, 0
+    for _ in range(100):
+        mask = java_code_mask(new)
+        hit = None
+        for m in re.finditer(r"\bif\s*\(", mask):
+            c0 = m.end() - 1
+            c1 = _match_close(mask, c0)
+            cond = _simplify_provider_condition(new, mask, c0 + 1, c1)
+            if cond is None:
+                continue
+            if isinstance(cond, str):
+                hit = (c0 + 1, c1, cond, False, "cond")
+                break
+            b0 = _skip_ws(mask, c1 + 1, len(mask))
+            then_end = _statement_end(mask, b0, len(mask))
+            k = _skip_ws(mask, then_end, len(mask))
+            els = None
+            if _word_at(mask, k) == "else":
+                e0 = _skip_ws(mask, k + 4, len(mask))
+                els = (e0, _statement_end(mask, e0, len(mask)))
+            end = els[1] if els else then_end
+            line_start = new.rfind("\n", 0, m.start()) + 1
+            indent = re.match(r"[ \t]*", new[line_start:]).group(0)
+            keep = (b0, then_end) if cond else els
+            repl = _block_body(new, mask, keep[0], keep[1], indent) if keep else ""
+            hit = (m.start(), end, repl, bool(repl) and _jumps(repl), "if")
+            break
+        if not hit:
+            # c ? a : b with a provider check as c
+            for m in re.finditer(r"(?:[\w$]+\s*\.\s*)*is(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\(", mask):
+                s0 = m.start()
+                while s0 > 0 and mask[s0 - 1] in "!( \t":
+                    s0 -= 1
+                while mask[s0] in " \t":
+                    s0 += 1
+                e0 = _match_close(mask, m.end() - 1) + 1
+                while True:
+                    q = _skip_ws(mask, e0, len(mask))
+                    if q < len(mask) and mask[q] == ")" and mask[s0:e0].count("(") > mask[s0:e0].count(")"):
+                        e0 = q + 1
+                        continue
+                    break
+                q = _skip_ws(mask, e0, len(mask))
+                if q >= len(mask) or mask[q] != "?":
+                    continue
+                lit = _provider_literal(mask[s0:e0])
+                if lit is None:
+                    continue
+                depth, nest, colon, i = 0, 0, None, q + 1
+                while i < len(mask):
+                    c = mask[i]
+                    if c in "([{":
+                        depth += 1
+                    elif c in ")]}":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif depth == 0 and c == "?":
+                        nest += 1
+                    elif depth == 0 and c == ":":
+                        if nest:
+                            nest -= 1
+                        elif colon is None:
+                            colon = i
+                        else:
+                            break
+                    elif depth == 0 and c in ";,":
+                        break
+                    i += 1
+                if colon is None:
+                    continue
+                branch = new[q + 1:colon] if lit else new[colon + 1:i]
+                hit = (s0, i, branch.strip(), False, "ternary")
+                break
+        if not hit:
+            break
+        s, e, r, jumps, kind = hit
+        if kind == "if" and not r:
+            ls = new.rfind("\n", 0, s) + 1
+            nl = new.find("\n", e)
+            new = new[:ls] + new[(nl + 1) if nl >= 0 else e:]
+        else:
+            new = new[:s] + r + new[e:]
+            e = s + len(r)
+        if jumps:
+            # statements after the kept branch were only reachable on OpenJPA: drop them (up to the block's end / next case)
+            mask = java_code_mask(new)
+            depth, j = 0, e
+            while j < len(mask):
+                if mask[j] in "([{":
+                    depth += 1
+                elif mask[j] in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                j += 1
+            lab = re.search(r"(?m)^[ \t]*(?:case\b[^:\n]*|default\s*):", mask[e:j])
+            if lab:
+                cut = e + lab.start()
+                if new[e:cut].strip():
+                    new = new[:e] + "\n" + new[cut:]
+            elif new[e:j].strip():
+                ls = new.rfind("\n", 0, j) + 1
+                new = new[:e] + ("\n" + new[ls:] if not new[ls:j].strip() else " " + new[j:])
+        n += 1
+    return new, n
 
 
 def fix_provider_branches(root: Path) -> tuple[list[str], list[str]]:
@@ -6477,117 +7292,11 @@ def fix_provider_branches(root: Path) -> tuple[list[str], list[str]]:
         t = read(p) or ""
         if not re.search(r"\bis(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\(", t):
             continue
-        new, n = t, 0
-        for _ in range(100):
-            mask = java_code_mask(new)
-            hit = None
-            for m in re.finditer(r"\bif\s*\(", mask):
-                c0 = m.end() - 1
-                c1 = _match_close(mask, c0)
-                cond = _simplify_provider_condition(new, mask, c0 + 1, c1)
-                if cond is None:
-                    continue
-                if isinstance(cond, str):
-                    hit = (c0 + 1, c1, cond, False, "cond")
-                    break
-                b0 = _skip_ws(mask, c1 + 1, len(mask))
-                then_end = _statement_end(mask, b0, len(mask))
-                k = _skip_ws(mask, then_end, len(mask))
-                els = None
-                if _word_at(mask, k) == "else":
-                    e0 = _skip_ws(mask, k + 4, len(mask))
-                    els = (e0, _statement_end(mask, e0, len(mask)))
-                end = els[1] if els else then_end
-                line_start = new.rfind("\n", 0, m.start()) + 1
-                indent = re.match(r"[ \t]*", new[line_start:]).group(0)
-                keep = (b0, then_end) if cond else els
-                repl = _block_body(new, mask, keep[0], keep[1], indent) if keep else ""
-                hit = (m.start(), end, repl, bool(repl) and _jumps(repl), "if")
-                break
-            if not hit:
-                # c ? a : b with a provider check as c
-                for m in re.finditer(r"(?:[\w$]+\s*\.\s*)*is(?:Hibernate|OpenJpa|OpenJPA)\w*\s*\(", mask):
-                    s0 = m.start()
-                    while s0 > 0 and mask[s0 - 1] in "!( \t":
-                        s0 -= 1
-                    while mask[s0] in " \t":
-                        s0 += 1
-                    e0 = _match_close(mask, m.end() - 1) + 1
-                    while True:
-                        q = _skip_ws(mask, e0, len(mask))
-                        if q < len(mask) and mask[q] == ")" and mask[s0:e0].count("(") > mask[s0:e0].count(")"):
-                            e0 = q + 1
-                            continue
-                        break
-                    q = _skip_ws(mask, e0, len(mask))
-                    if q >= len(mask) or mask[q] != "?":
-                        continue
-                    lit = _provider_literal(mask[s0:e0])
-                    if lit is None:
-                        continue
-                    depth, nest, colon, i = 0, 0, None, q + 1
-                    while i < len(mask):
-                        c = mask[i]
-                        if c in "([{":
-                            depth += 1
-                        elif c in ")]}":
-                            if depth == 0:
-                                break
-                            depth -= 1
-                        elif depth == 0 and c == "?":
-                            nest += 1
-                        elif depth == 0 and c == ":":
-                            if nest:
-                                nest -= 1
-                            elif colon is None:
-                                colon = i
-                            else:
-                                break
-                        elif depth == 0 and c in ";,":
-                            break
-                        i += 1
-                    if colon is None:
-                        continue
-                    branch = new[q + 1:colon] if lit else new[colon + 1:i]
-                    hit = (s0, i, branch.strip(), False, "ternary")
-                    break
-            if not hit:
-                break
-            s, e, r, jumps, kind = hit
-            if kind == "if" and not r:
-                ls = new.rfind("\n", 0, s) + 1
-                nl = new.find("\n", e)
-                new = new[:ls] + new[(nl + 1) if nl >= 0 else e:]
-            else:
-                new = new[:s] + r + new[e:]
-                e = s + len(r)
-            if jumps:
-                # statements after the kept branch were only reachable on OpenJPA: drop them (up to the block's end / next case)
-                mask = java_code_mask(new)
-                depth, j = 0, e
-                while j < len(mask):
-                    if mask[j] in "([{":
-                        depth += 1
-                    elif mask[j] in ")]}":
-                        if depth == 0:
-                            break
-                        depth -= 1
-                    j += 1
-                lab = re.search(r"(?m)^[ \t]*(?:case\b[^:\n]*|default\s*):", mask[e:j])
-                if lab:
-                    cut = e + lab.start()
-                    if new[e:cut].strip():
-                        new = new[:e] + "\n" + new[cut:]
-                elif new[e:j].strip():
-                    ls = new.rfind("\n", 0, j) + 1
-                    new = new[:e] + ("\n" + new[ls:] if not new[ls:j].strip() else " " + new[j:])
-            n += 1
+        new, n = _reduce_provider_branches(t)
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: {n} JPA-provider check(s) reduced to the Hibernate path (the provider is always "
                            f"Hibernate now; the OpenJPA path was dead code)")
     return changes, todo
-
-
 
 
 _OPENJPA_MESSAGES = (
@@ -6625,7 +7334,13 @@ def fix_openjpa_message_assertions(root: Path) -> tuple[list[str], list[str]]:
                 continue
             new = new[:m.start()] + f'"{repl}"' + new[m.end():]
             n += 1
-        for m in re.finditer(r"\"[^\"\n]*\b(?:openjpa|OpenJPA)\b[^\"\n]*\"", new):
+        for m in () if _openjpa_keys_as_data(p, t) else re.finditer(r"\"[^\"\n]*\b(?:openjpa|OpenJPA)\b[^\"\n]*\"", new):
+            if re.search(r"(?:@(?:DisplayName|Disabled)\s*\([^)]*|\.\s*as\s*\(\s*)$", new[max(0, m.start() - 200):m.start()]):
+                continue                                  # a description, not an expectation
+            code = java_code_mask(new)
+            stmt = code[max(code.rfind(c, 0, m.start()) for c in ";{}") + 1:m.start()]
+            if not re.search(r"\b(?:assert\w*|expect\w*|verify|hasMessage\w*|contains\w*)\s*\(", stmt):
+                continue                                  # sample data of the test
             todo.append(f"{rel(p, root)}:{_line_of(new, m.start())}: test refers to OpenJPA ({m.group(0)[:60]}) - check what it expects")
         if write_if_changed(p, t, new):
             changes.append(f"{rel(p, root)}: {n} expected OpenJPA exception text(s) -> the part Hibernate 5.6 and 6/7 share")
@@ -10734,6 +11449,14 @@ def fix_openjpa_id_blocks(root: Path) -> tuple[list[str], list[str]]:
     return changes, []
 
 
+def _openjpa_keys_as_data(p: Path, t: str) -> bool:
+    """A test that asserts on openjpa.* keys tests code that handles properties - the keys are its data, not settings."""
+    if "/src/test/" not in p.as_posix():
+        return False
+    return re.search(r"\bassert\w*\s*\([^;]*\"\{?openjpa\.[\w.]+", t) is not None and \
+        not re.search(r"@(?:SpringBootTest|DataJpaTest)\b|\bcreateEntityManagerFactory\s*\(", t)
+
+
 def cm_openjpa_code_props(root: Path) -> tuple[list[str], list[str]]:
     """openjpa.* JPA properties set in code (map.put("openjpa.X", "v"), props.setProperty(..), Map.of/entry(..)): translated
     in place; a statement that only set an OpenJPA-only setting is removed; what has no equivalent gets a TODO comment."""
@@ -10741,8 +11464,15 @@ def cm_openjpa_code_props(root: Path) -> tuple[list[str], list[str]]:
     simple = re.compile(r'^[ \t]*[\w$.()\[\]]+\s*\.\s*(?:put|setProperty|putIfAbsent)\s*\(\s*"openjpa\.[\w.]+"\s*,[^;]*\)\s*;[ \t]*(?://.*)?$')
     for p in java_sources(root):
         t = read(p) or ""
-        if '"openjpa.' not in t:
+        if '"openjpa.' not in t or _openjpa_keys_as_data(p, t):
             continue
+        t0 = t
+        # the DataSource handed to OpenJPA as a property: Hibernate has the standard one, Spring's factory passes it itself
+        for m in reversed(list(re.finditer(r'(?m)^[ \t]*[\w$.()]+\s*\.\s*(?:put|putIfAbsent)\s*\(\s*"(openjpa\.ConnectionFactory2?)"\s*,\s*(?!")[^;]*;[ \t]*\r?\n', t))):
+            if re.search(r"\bsetDataSource\s*\(|\bLocalContainerEntityManagerFactoryBean\b", t):
+                t = t[:m.start()] + t[m.end():]
+            else:
+                t = t[:m.start()] + m.group(0).replace(m.group(1), "javax.persistence.nonJtaDataSource") + t[m.end():]
         lines, out, n, dropped = t.splitlines(keepends=True), [], 0, []
         for line in lines:
             if line.lstrip().startswith(("//", "*", "/*")) or '"openjpa.' not in line:
@@ -10771,7 +11501,8 @@ def cm_openjpa_code_props(root: Path) -> tuple[list[str], list[str]]:
                                 f"by hand): {note}")
             out.append(line)
         new = "".join(out)
-        if write_if_changed(p, t, new):
+        n += t0 != t
+        if write_if_changed(p, t0, new):
             changes.append(f"{rel(p, root)}: {n} openjpa.* propert(ies) set in code translated/removed"
                            + (f" (dropped, they only steered OpenJPA: {', '.join(dropped)})" if dropped else ""))
     return changes, todo          # configuration files: openjpa_config_properties / openjpa_property_maps
@@ -12562,6 +13293,74 @@ def run_context_smoke(root: Path, builder, key: str, profiles: list[str], no_git
         else:
             ok_all = False
     return ok_all, changes_all, todo_all
+
+
+# ---- recipe additions that change a working project -------------------------------------------------------------------
+# The recipes for old Boot lines run again inside every upgrade recipe. On a project that already runs on Boot 2.5+ these
+# additions fix nothing: @DependsOnDatabaseInitialization restores the order Boot < 2.5 had (and does not compile in library
+# modules without spring-boot), @Configuration turns a nested test class that was only imported into the configuration
+# @SpringBootTest uses instead of the application.
+_UNDO_ADDED = {"DependsOnDatabaseInitialization": "org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization",
+               "Configuration": "org.springframework.context.annotation.Configuration"}
+
+
+def java_snapshot(root: Path) -> dict:
+    """{file: text} of the Java sources and configuration files, to compare with after OpenRewrite ran."""
+    return {p: read(p) or "" for p in [*java_sources(root), *config_files(root)]}
+
+
+# Boot 2.4's recipe copies the data source's credentials there. The key is spring.liquibase.user, and the tool's own data
+# source credentials are used without it - an application that rejects unknown keys no longer starts.
+_UNDO_ADDED_KEYS = re.compile(r"spring\.(?:liquibase|flyway)\.(?:username|password)$")
+
+
+def _undo_added_credentials(p: Path, old: str) -> list[str]:
+    cf = ConfigFile(p)
+    was = ConfigFile(p)
+    was.lines = old.split("\n")
+    keys = {e["key"] for e in was.entries()}
+    added = [e["key"] for e in cf.entries() if _UNDO_ADDED_KEYS.match(e["key"]) and e["key"] not in keys
+             and str(e["value"] or "").startswith("${spring.datasource.")]
+    for k in added:
+        cf.remove(k)
+    return added if added and cf.save() else []
+
+
+def undo_recipe_additions(root: Path, before: dict) -> list[str]:
+    import difflib
+    changes = []
+    for p, old in before.items():
+        if not p.exists():
+            continue
+        t = read(p) or ""
+        if t != old and p.suffix != ".java":
+            keys = _undo_added_credentials(p, old)
+            if keys:
+                changes.append(f"{rel(p, root)}: removed {', '.join(keys)} that an OpenRewrite recipe for older Boot lines had added")
+            continue
+        if t == old or not any(f"@{a}" in t for a in _UNDO_ADDED):
+            continue
+        a, b = old.splitlines(keepends=True), t.splitlines(keepends=True)
+        drop, names = set(), []
+        for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag != "insert":
+                continue
+            for j in range(j1, j2):
+                m = re.fullmatch(r"\s*@(\w+)(?:\(\s*proxyBeanMethods\s*=\s*false\s*\))?\s*", b[j])
+                if m and m.group(1) in _UNDO_ADDED:
+                    drop.add(j)
+                    names.append(m.group(1))
+        if not drop:
+            continue
+        new = "".join(l for j, l in enumerate(b) if j not in drop)
+        for n in set(names):
+            imp = rf"(?m)^import {re.escape(_UNDO_ADDED[n])};\r?\n"
+            if not re.search(imp, old) and not re.search(rf"\b{n}\b", re.sub(imp, "", new)):
+                new = re.sub(imp, "", new)
+        if write_if_changed(p, t, new):
+            changes.append(f"{rel(p, root)}: removed {', '.join('@' + n for n in sorted(set(names)))} that an OpenRewrite recipe for "
+                           f"older Boot lines had added")
+    return changes
 
 
 # ---- wiring guard: a stage must never silently drop class-level wiring (entity scan, component scan, imports, ...) ----
@@ -21954,12 +22753,19 @@ CAUSE_RX = re.compile(r"\[spring-migrate\] STOPPED|OutOfMemoryError|GC overhead 
                       r"<<< (?:FAILURE|ERROR)!|Caused by:|Could not resolve dependencies|Non-resolvable|What went wrong", re.I)
 
 
+KNOWN_FAILING: set = set()      # tests ("class#method") that failed on the original code already
+
+
 def show_errors(log: Path, limit: int = 10):
     """Print the lines that explain a failure (npm errors, compiler errors, failed tests) before Maven's generic ones."""
     try:
         all_lines = log.read_text(errors="replace").splitlines()
     except OSError:
         return
+    if KNOWN_FAILING:           # tests that failed before the migration already do not explain this failure
+        known = re.compile("|".join(re.escape(x) for k in KNOWN_FAILING for x in (k.replace("#", "."), ".".join(
+            k.replace("#", ".").rsplit(".", 2)[1:]))))
+        all_lines = [l for l in all_lines if not known.search(l) and not re.search(r"^\[ERROR\] Tests run:|^\[ERROR\] Failures:", l)]
     causes = [l for l in all_lines if CAUSE_RX.search(l)]
     generic = [l for l in all_lines if ("ERROR" in l or "FAILURE" in l) and l not in causes and "Re-run Maven" not in l
                and "full stack trace" not in l and "please read the following" not in l and "cwiki.apache.org" not in l and l.strip() != "[ERROR]"]
@@ -22126,7 +22932,38 @@ def java_major(env: dict) -> int | None:
 # --------------------------------------------------------------------------- #
 # Build-tool adapters
 # --------------------------------------------------------------------------- #
+# surefire/failsafe report a crashed or timed-out test JVM only in the log; with test failures ignored the build stays green
+_TEST_JVM_RX = re.compile(r"The forked VM terminated|There was a timeout (?:or other error )?in the fork|ExecutionException The forked VM")
+
+
+def failing_tests(root: Path, log: Path | None = None) -> dict[str, str]:
+    """{"class#method": error type} of the tests that failed in the last build, from the reports of every module."""
+    import xml.etree.ElementTree as ET
+    out: dict[str, str] = {}
+    files = []
+    for d in module_outputs(root, "target/surefire-reports", "target/failsafe-reports"):
+        files += sorted(d.glob("TEST-*.xml"))
+    for d in module_outputs(root, "build/test-results"):
+        files += sorted(d.rglob("TEST-*.xml"))
+    for f in files:
+        try:
+            suite = ET.parse(f).getroot()
+        except (ET.ParseError, OSError):
+            out[f"{f.stem[5:]}#(unreadable test report)"] = ""
+            continue
+        for tc in suite.iter("testcase"):
+            bad = next((x for x in tc if x.tag in ("failure", "error")), None)
+            if bad is not None:
+                out[f"{tc.get('classname') or suite.get('name')}#{tc.get('name') or '(class)'}"] = bad.get("type") or ""
+    if log is not None and _TEST_JVM_RX.search((read(log) or "").rsplit("\n$ ", 1)[-1]):
+        out["(a test JVM crashed or was stopped)"] = ""
+    return out
+
+
 class Builder:
+    known_failures: "dict[str, str] | None" = None      # tests that already failed on the original code (None: not checked)
+    new_failures: "dict[str, str]" = {}
+
     def __init__(self, root: Path, tool: str, env: dict, log_dir: Path, extra: list[str], plugin_version: str | None,
                  rewrite_extra: list[str] | None = None, skip_frontend: bool = False, rewrite_frontend: bool = False, no_fork: bool = False,
                  format_goal: str | None = None):
@@ -22238,7 +23075,36 @@ rootProject {{
         # skipped code generators) must not look like code breakage. Enforcer/quality gates often run before compile and
         # would mask compile errors - they run in the strict gate afterwards (run_strict_gate).
         cmd = [self.exe, "-B", "-ntp", "clean", "verify"] + QUALITY_SKIP if self.tool == "maven" else [self.exe, "clean", "build"]
-        return run(cmd + self.extra, self.root, log, self.env, label=f"build + tests ({stage})")
+        self.new_failures = {}
+        KNOWN_FAILING.clear()
+        KNOWN_FAILING.update(self.known_failures or {})
+        if not self.known_failures:
+            return run(cmd + self.extra, self.root, log, self.env, label=f"build + tests ({stage})")
+        # some tests failed before the migration: run all of them and fail only for others
+        code = self._verify_all_tests(cmd, log, f"build + tests ({stage})")
+        if code == 0:
+            self.new_failures = {k: v for k, v in failing_tests(self.root, log).items() if k not in self.known_failures}
+            if self.new_failures:
+                with log.open("a", encoding="utf-8") as fh:
+                    fh.write("\n[spring-migrate] tests that passed before the migration (or are new) and fail now:\n" + "".join(
+                        f"[ERROR] {k} <<< FAILURE! {v}\n" for k, v in sorted(self.new_failures.items())))
+        return code or (1 if self.new_failures else 0)
+
+    def _verify_all_tests(self, cmd: list[str], log: Path, label: str) -> int:
+        """The build with failing tests not ending it, so that every module is built and every test reports."""
+        if self.tool == "maven":
+            return run(cmd + ["-Dmaven.test.failure.ignore=true"] + self.extra, self.root, log, self.env, label=label)
+        init = Path(tempfile.mkdtemp(prefix="spring-migrate-")) / "tests.init.gradle"
+        init.write_text("allprojects { tasks.withType(Test).configureEach { ignoreFailures = true } }\n", encoding="utf-8")
+        return run([cmd[0], "--init-script", str(init)] + cmd[1:] + self.extra, self.root, log, self.env, label=label)
+
+    def verify_baseline(self) -> int:
+        """Build + tests of the original code. Tests that fail here are remembered: they are not the migration's fault."""
+        log = self.log_dir / "0-baseline-build.log"
+        cmd = [self.exe, "-B", "-ntp", "clean", "verify"] + QUALITY_SKIP if self.tool == "maven" else [self.exe, "clean", "build"]
+        code = self._verify_all_tests(cmd, log, "build + tests (0-baseline)")
+        self.known_failures = failing_tests(self.root, log) if code == 0 else None
+        return code
 
 
 # --------------------------------------------------------------------------- #
@@ -22413,8 +23279,10 @@ def cmd_migrate(a) -> int:
     if not a.skip_tests and not a.skip_baseline and not resuming and (a.no_git or created_branch):
         say("[baseline] build + tests on the ORIGINAL code (so you can tell old failures from new ones)")
         t0 = time.time()
-        code = builder.verify("0-baseline")
-        results.append(("0-baseline", "Baseline build+tests on 2.7", code == 0, time.time() - t0, ""))
+        code = builder.verify_baseline()
+        known = builder.known_failures or {}
+        results.append(("0-baseline", "Baseline build+tests on 2.7", code == 0, time.time() - t0,
+                        f"{len(known)} test(s) already fail on the original code" if known else ""))
         if code != 0:
             say("[baseline] FAILED on the ORIGINAL code:")
             show_errors(log_dir / "0-baseline-build.log")
@@ -22425,8 +23293,17 @@ def cmd_migrate(a) -> int:
                     git(root, "checkout", "-q", "-")
                     git(root, "branch", "-q", "-D", branch)
                 return 2
+        elif known:
+            say(f"[baseline] OK, except {len(known)} test(s) that already fail on the original code. They do not stop the "
+                f"migration; any other failing test does:")
+            for k, v in sorted(known.items()):
+                say(f"    {k}" + (f" ({v})" if v else ""))
+            todo_pre.append(f"{len(known)} test(s) failed before the migration already and are not counted against it (they still "
+                            f"run): " + ", ".join(f"`{k}`" for k in sorted(known)))
         else:
             say("[baseline] OK")
+    elif not a.skip_tests:
+        builder.known_failures = read_state(root).get("known_test_failures")
 
     # ---- company / internal dependencies --------------------------------
     dep_plan = None
@@ -22472,6 +23349,7 @@ def cmd_migrate(a) -> int:
         t0 = time.time()
         changes = []
         wiring_before = wiring_snapshot(root)
+        java_before = java_snapshot(root) if st.recipes and (major, minor) >= (2, 5) else {}
         # Boot 4 stopped managing some versions (spring-retry, ...): remember what the build resolves before the upgrade
         boot_before = managed_versions(root, builder.exe, builder.extra, env) \
             if (st.boot_line or "").startswith("4") and builder.tool == "maven" and (root / "pom.xml").exists() else None
@@ -22553,6 +23431,10 @@ def cmd_migrate(a) -> int:
                     say(f"[stage {st.key}] OpenRewrite failed (exit {code}):")
                     show_errors(log_dir / f"{st.key}-rewrite.log")
                 break
+        if java_before and not (code != 0 or dl):
+            for c in undo_recipe_additions(root, java_before):
+                pre_changes.append(c)
+                say(f"  recipes: {c}")
         if st.boot_line and dep_plan and not (code != 0 or dl) and not (st.legacy and not a.no_legacy):
             c_, t_ = apply_plan_safely(root, dep_plan, st.boot_line, builder.exe, builder.extra, env)
             todo_all += t_
@@ -22623,7 +23505,8 @@ def cmd_migrate(a) -> int:
             write_state(root, target=None if a.openjpa_only else a.target, java=None if a.openjpa_only else a.java, boot_line=st.boot_line or "2.7", stage=st.key,
                         no_trailing_slash_compat=a.no_trailing_slash_compat or None, skip_frontend=a.skip_frontend or None,
                         format_goal=a.format_goal, no_legacy=a.no_legacy or None, db2_platform=a.db2_platform,
-                        openjpa_only=a.openjpa_only or None, openjpa_compat=a.openjpa_compat or None)
+                        openjpa_only=a.openjpa_only or None, openjpa_compat=a.openjpa_compat or None,
+                        known_test_failures=builder.known_failures or None)
         if not a.no_git and git(root, "status", "--porcelain").strip():
             git(root, "add", "-A")
             msg = f"chore(migration): {st.title}\n\nAutomated by spring-migrate {__version__} (OpenRewrite: {', '.join(st.recipes)})"
@@ -22930,6 +23813,7 @@ def cmd_update(a) -> int:
         say("[update] nothing to change - the branch already has every fix of this version")
     if a.skip_tests:
         return 0
+    builder.known_failures = state.get("known_test_failures")
     say("[update] build + tests")
     ok = builder.verify("update") == 0
     for rnd in range(1, AUTOFIX_ROUNDS + 1):

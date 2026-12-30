@@ -6871,3 +6871,248 @@ class SpringLevelTest(unittest.TestCase):
         self.assertIn("placed == null ? null : new Date(placed.getTime())", pr[self.B + "Dto.java"])
         _, _, _, pr = self.fix(sm.fix_projected_dates, '    List<Ord> d() { return em.createQuery("select o from Ord o", Ord.class).getResultList(); }\n', Dto=dto)
         self.assertEqual(dto, pr[self.B + "Dto.java"])
+
+
+class BothProvidersTest(unittest.TestCase):
+    """Projects that already run OpenJPA by default and Hibernate behind a profile, and the classes written for OpenJPA."""
+    J, R, T = "src/main/java/a/", "src/main/resources/", "src/test/java/a/"
+
+    CONFIG = """\
+        package a;
+        import org.springframework.context.annotation.Bean;
+        import org.springframework.context.annotation.Configuration;
+        import org.springframework.context.annotation.Profile;
+        import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
+        public class JpaConfig {
+            /** OpenJPA is the default. */
+            @Configuration
+            @Profile("!" + Profiles.HIBERNATE)
+            static class OpenJpaPart {
+                @Bean MyOpenJpaVendorAdapter adapter() { return new MyOpenJpaVendorAdapter(); }
+            }
+
+            @Configuration
+            @Profile(Profiles.HIBERNATE)
+            static class HibernatePart {
+                @Bean HibernateJpaVendorAdapter adapter() { return new HibernateJpaVendorAdapter(); }
+            }
+
+            @Profile("batch") @Bean Object other() { return 1; }
+        }
+        """
+    PROFILES = 'package a;\npublic final class Profiles {\n    public static final String HIBERNATE = "hibernate";\n}\n'
+
+    def project(self, **more):
+        files = {self.J + "JpaConfig.java": self.CONFIG, self.J + "Profiles.java": self.PROFILES,
+                 self.R + "application.properties": "maps.base={hibernate.format_sql=false|openjpa.Log=none}\nserver.port=1\n",
+                 self.R + "application-local.properties": "maps.additional=hibernate.show_sql=true|a.b=c\n",
+                 self.R + "application-hibernate.properties": "maps.additional=hibernate.dialect=a.Missing|\\\nhibernate.format_sql=true|x.y=z\n"
+                                                              "app.name=demo\nlogging.level.org.hibernate.SQL=debug\n"}
+        files.update(more)
+        return Project(files)
+
+    def test_profile_switch_is_collapsed(self):
+        pr = self.project(**{self.T + "StartTest.java": 'package a;\n@ActiveProfiles({"dev", Profiles.HIBERNATE})\nclass StartTest {}\n'})
+        changes, todo = sm.collapse_provider_profiles(pr.root)
+        s = pr[self.J + "JpaConfig.java"]
+        self.assertNotIn("OpenJpa", s)
+        self.assertNotIn("OpenJPA is the default", s)
+        self.assertIn("    @Configuration\n    static class HibernatePart {", s)
+        self.assertIn('@Profile("batch") @Bean Object other()', s)
+        self.assertFalse(pr.exists(self.R + "application-hibernate.properties"))
+        c = sm.ConfigFile(pr.root / (self.R + "application.properties"))
+        # into the map that the other profile files do not replace; the class that does not exist and the SQL log stay behind
+        self.assertEqual("{openjpa.Log=none|hibernate.format_sql=true|x.y=z}", c.get("maps.base"))
+        self.assertEqual("demo", c.get("app.name"))
+        self.assertIsNone(c.get("logging.level.org.hibernate.SQL"))
+        self.assertIn('@ActiveProfiles("dev")', pr[self.T + "StartTest.java"])
+        self.assertEqual([], todo)
+        self.assertEqual(([], []), sm.collapse_provider_profiles(pr.root))
+
+    def test_other_profiles_stay(self):
+        java = self.CONFIG.replace("Profiles.HIBERNATE", '"cloud"').replace("OpenJpa", "Local").replace("OpenJPA", "Local")
+        pr = self.project(**{self.J + "JpaConfig.java": java})
+        before = pr[self.J + "JpaConfig.java"]
+        self.assertEqual(([], []), sm.collapse_provider_profiles(pr.root))
+        self.assertEqual(before, pr[self.J + "JpaConfig.java"])
+
+    def test_presence_checks_and_dead_helpers(self):
+        pr = Project({self.J + "Detacher.java": """\
+            package a;
+            import org.apache.openjpa.persistence.OpenJPAEntityManager;
+            public class Detacher {
+                Object detach(EntityManager em, Object o) {
+                    if (JpaUtil.isHibernate(em)) {
+                        if (o == null) {
+                            em.clear();
+                        } else {
+                            em.detach(o);
+                        }
+                        return o;
+                    }
+                    Object copy = OpenJpaAccess.copy(em, o);
+                    return copy != null ? copy : o;
+                }
+
+                static final class OpenJpaAccess {
+                    private static final boolean PRESENT = present();
+
+                    private static boolean present() {
+                        try {
+                            Class.forName("org.apache.openjpa.kernel.Broker");
+                            return true;
+                        } catch (Throwable t) {
+                            return false;
+                        }
+                    }
+
+                    static Object copy(EntityManager em, Object o) {
+                        if (!PRESENT) {
+                            return null;
+                        }
+                        return ((OpenJPAEntityManager) em).detachCopy(o);
+                    }
+                }
+            }
+            """})
+        sm.fix_provider_branches(pr.root)
+        sm.fix_openjpa_presence_checks(pr.root)
+        s = pr[self.J + "Detacher.java"]
+        self.assertNotRegex(s, "(?i)openjpa")
+        self.assertIn("em.detach(o);", s)
+        self.assertEqual(1, s.count("return o;"))
+
+    def test_settings_read_in_code_are_off(self):
+        pr = Project({self.J + "Cfg.java": """\
+            package a;
+            class Cfg {
+                void x(Map<String, Object> m) {
+                    boolean own = Boolean.parseBoolean(String.valueOf(m.getOrDefault("openjpa.UseOwnConnection", Boolean.FALSE)));
+                    if (!own) {
+                        factory.setDataSource(ds);
+                    }
+                }
+            }
+            """})
+        sm.fix_openjpa_presence_checks(pr.root)
+        s = pr[self.J + "Cfg.java"]
+        self.assertNotIn("own", s)
+        self.assertIn("        factory.setDataSource(ds);\n", s)
+
+    ENTITY = """\
+        package a;
+        import javax.persistence.*;
+        import org.apache.openjpa.persistence.jdbc.Strategy;
+        @Entity public class Person {
+            @Strategy("lib.CodeHandler")
+            @Enumerated(EnumType.STRING)
+            @Column(name = "KIND")
+            private Kind kind;
+        }
+        """
+
+    def test_enum_strategy(self):
+        pr = Project({self.J + "Person.java": self.ENTITY,
+                      self.J + "Kind.java": "package a;\npublic enum Kind {\n    A(1);\n    final int c;\n    Kind(int c) { this.c = c; }\n"
+                                            "    public int getCode() { return c; }\n}\n"})
+        _, todo = sm.fix_openjpa_enum_strategies(pr.root)
+        s = pr[self.J + "Person.java"]
+        self.assertIn("@Convert(converter = KindConverter.class)", s)
+        self.assertNotIn("Enumerated", s)
+        self.assertNotIn("openjpa", s)
+        self.assertIn("AttributeConverter<Kind, Integer>", pr[self.J + "KindConverter.java"])
+        self.assertEqual(1, len(todo))                    # the handler is in a library: what it stored is an assumption
+
+    def test_enum_strategy_that_stores_the_name(self):
+        pr = Project({self.J + "Person.java": self.ENTITY,
+                      self.J + "Kind.java": "package a;\npublic enum Kind {\n    A, B;\n    public String dbValue() { return name(); }\n}\n"})
+        sm.fix_openjpa_enum_strategies(pr.root)
+        s = pr[self.J + "Person.java"]
+        self.assertIn("@Enumerated(EnumType.STRING)", s)
+        self.assertNotIn("Strategy", s)
+        self.assertFalse(pr.exists(self.J + "KindConverter.java"))
+
+    def test_openjpa_extensions_are_removed(self):
+        dic = "package a;\nimport org.apache.openjpa.jdbc.sql.DB2Dictionary;\npublic class MyDictionary extends DB2Dictionary {}\n"
+        test = "package a;\nclass MyDictionaryTest { MyDictionary d = new MyDictionary(); }\n"
+        pr = Project({self.J + "MyDictionary.java": dic, self.T + "MyDictionaryTest.java": test})
+        sm.remove_openjpa_subclasses(pr.root)
+        self.assertFalse(pr.exists(self.J + "MyDictionary.java") or pr.exists(self.T + "MyDictionaryTest.java"))
+        pr = Project({self.J + "MyDictionary.java": dic, self.T + "MyDictionaryTest.java": test, self.J + "B.java": "package a;\nclass B { MyDictionary d; }\n"})
+        _, todo = sm.remove_openjpa_subclasses(pr.root)
+        self.assertTrue(pr.exists(self.J + "MyDictionary.java") and pr.exists(self.T + "MyDictionaryTest.java"))
+        self.assertIn("still used by", todo[0])
+
+    def test_provider_tests(self):
+        t = ("package a;\n@SpringBootTest\nclass %sTest {\n    @Test\n    void provider() {\n        assertThat(JpaUtil.providerName(em)).contains(\"%s\");\n"
+             "    }\n\n    @Test\n    void saves() {}\n}\n")
+        pr = Project({self.T + "OldTest.java": t % ("Old", "openjpa"), self.T + "NewTest.java": t % ("New", "hibernate")})
+        sm.fix_openjpa_provider_tests(pr.root)
+        self.assertFalse(pr.exists(self.T + "OldTest.java"))
+        pr = Project({self.T + "OldTest.java": t % ("Old", "openjpa")})
+        sm.fix_openjpa_provider_tests(pr.root)
+        self.assertEqual(t % ("Old", "hibernate"), pr[self.T + "OldTest.java"])
+
+    def test_unwrapped_connection(self):
+        pr = Project({"pom.xml": pom("<dependency><artifactId>spring-boot-starter-data-jpa</artifactId></dependency>"), self.J + "Dao.java": """\
+            package a;
+            import java.sql.Connection;
+            class Dao {
+                void a() throws Exception {
+                    Connection c = em.unwrap(Connection.class);
+                    c.commit();
+                    c.close();
+                }
+                void b() throws Exception {
+                    try (Connection c = em.unwrap(Connection.class)) {
+                        use(c);
+                    }
+                }
+            }
+            """})
+        sm.fix_unwrapped_connections(pr.root)
+        s = pr[self.J + "Dao.java"]
+        self.assertEqual(2, s.count("em.unwrap(SharedSessionContractImplementor.class).getJdbcCoordinator()"))
+        self.assertNotIn("close()", s)
+        self.assertNotIn("try", s)
+        self.assertEqual(s.count("{"), s.count("}"))
+
+    def test_property_keys_as_test_data(self):
+        t = 'package a;\nclass MapTest {\n    @Test void parse() {\n        assertThat(parse("{openjpa.Log=none}")).containsKeys("openjpa.Log");\n    }\n}\n'
+        pr = Project({self.T + "MapTest.java": t})
+        self.assertEqual([], sm.cm_openjpa_code_props(pr.root)[1])
+        self.assertEqual(t, pr[self.T + "MapTest.java"])
+
+    def test_entity_named_in_a_comment(self):
+        pr = Project({self.J + "Rules.java": '/** Checks @Entity classes. */\npublic final class Rules { String s = "@Entity"; }\n',
+                      self.J + "E.java": "@Entity\npublic class E {}\n"})
+        self.assertEqual(["E"], list(sm._entity_classes(pr.root)))
+
+
+class KnownFailuresTest(unittest.TestCase):
+    """Tests that fail before the migration, and what OpenRewrite's recipes for older Boot lines add."""
+    XML = ('<testsuite><testcase classname="a.OldTest" name="bad"><failure type="x.E">m</failure></testcase>'
+           '<testcase classname="a.OldTest" name="good"/><testcase classname="a.B" name="err"><error type="y.E"/></testcase></testsuite>')
+
+    def test_failing_tests_from_the_reports(self):
+        pr = Project({"m/pom.xml": pom(), "m/target/surefire-reports/TEST-a.OldTest.xml": self.XML})
+        self.assertEqual({"a.OldTest#bad": "x.E", "a.B#err": "y.E"}, sm.failing_tests(pr.root, pr.root / "none.log"))
+
+    def test_version_from_a_property(self):
+        pr = Project({"pom.xml": "<project><properties><spring-boot.version>2.7.18</spring-boot.version></properties><dependencyManagement><dependencies>"
+                                 "<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId>"
+                                 "<version>${spring-boot.version}</version><type>pom</type><scope>import</scope></dependency></dependencies>"
+                                 "</dependencyManagement></project>\n"})
+        self.assertIn("2.7.18", str(sm.detect_build(pr.root)))
+
+    def test_recipe_additions_are_undone(self):
+        java, cfg = "src/main/java/a/C.java", "src/main/resources/application.properties"
+        pr = Project({java: "package a;\n\n@Component\npublic class C {}\n", cfg: "spring.datasource.username=u\nspring.liquibase.user=x\n"})
+        before = sm.java_snapshot(pr.root)
+        old = pr[java], pr[cfg]
+        (pr.root / java).write_text("package a;\n\nimport org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;\n\n"
+                                    "@Component\n@DependsOnDatabaseInitialization\npublic class C {}\n")
+        (pr.root / cfg).write_text(old[1] + "spring.liquibase.username=${spring.datasource.username}\n")
+        self.assertEqual(2, len(sm.undo_recipe_additions(pr.root, before)))
+        self.assertEqual(old[1], pr[cfg])
+        self.assertNotIn("DependsOnDatabaseInitialization", pr[java])
