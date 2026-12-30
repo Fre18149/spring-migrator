@@ -1,5 +1,6 @@
 """Unit tests for the codemods/fixers that do not need a build (python3 -m unittest discover tests)."""
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -7596,3 +7597,191 @@ public class Kid {
         self.assertIn(f"        try {{\n            c = {get};\n            use(c);\n        }} catch (SQLException e) {{\n            throw new IllegalStateException(e);\n        }}\n    }}", s)
         self.assertIn(f"        return {get};", s)
         self.assertEqual(1, len(todo))
+
+    def test_schema_created_by_hibernate(self):
+        ann = "    @ElementCollection\n    private Set<String> tags;\n"
+        par = self.PARENT.replace("    public List", ann + "    public List", 1)
+        head = "package a;\nimport java.util.*;\nimport javax.persistence.*;\n"
+        for setting, told in (("spring.jpa.hibernate.ddl-auto=create-drop\n", 1), ("spring.jpa.hibernate.ddl-auto=validate\n", 0)):
+            pr = Project({"pom.xml": pom(), self.B + "Par.java": head + par, "src/main/resources/application.properties": setting})
+            self.addCleanup(pr.close)
+            changes, todo = sm.fix_ddl_foreign_keys(pr.root)
+            self.assertEqual((1, told), (len(changes), len(todo)), todo)
+            self.assertTrue(all("Par.tags" in x and "kids" not in x for x in todo))
+
+    def test_no_return_at_the_end_of_a_reduced_method(self):
+        t = ("class S {\n    void a() {\n        if (!isOpenJpaProvider(em)) {\n            log();\n            return;\n        }\n        em.foo();\n    }\n"
+             "    void b() {\n        for (X x : l) {\n            if (isHibernateProvider(em)) {\n                return;\n            }\n            em.foo();\n        }\n    }\n}\n")
+        new, n = sm._reduce_provider_branches(t)
+        self.assertEqual(2, n)
+        self.assertIn("    void a() {\n        log();\n    }\n", new)
+        self.assertIn("for (X x : l) {\n            return;\n        }", new)
+
+
+class Boot4LeftoversTest(unittest.TestCase):
+    """What stays broken after OpenRewrite's Boot 4, Batch 6 and Jackson 3 recipes."""
+    B = "src/main/java/a/"
+
+    def project(self, files):
+        pr = Project(files)
+        self.addCleanup(pr.close)
+        return pr
+
+    def git(self, pr):
+        for cmd in ("init -q", "add -A", "-c user.name=t -c user.email=t@example.invalid commit -qm base"):
+            subprocess.run(["git", *cmd.split()], cwd=pr.root, check=True)
+
+    def test_batch6_configuration(self):
+        pr = self.project({"pom.xml": pom(), self.B + "Cfg.java": """package a;
+
+import org.springframework.batch.core.configuration.JobRegistry;
+import org.springframework.batch.core.configuration.support.JobRegistrySmartInitializingSingleton;
+import org.springframework.batch.core.configuration.support.MapJobRegistry;
+import org.springframework.batch.core.launch.JobOperator;
+import org.springframework.batch.core.launch.support.TaskExecutorJobLauncher;
+import org.springframework.batch.core.repository.JobRepository;
+import org.springframework.batch.core.repository.explore.support.JobExplorerFactoryBean;
+import org.springframework.batch.core.repository.support.JobRepositoryFactoryBean;
+
+@Configuration
+public class Cfg {
+
+    @Bean
+    public JobRegistry jobRegistry() {
+        return new MapJobRegistry();
+    }
+
+    @Bean
+    public JobRegistrySmartInitializingSingleton registrar(JobRegistry jobRegistry) {
+        return new JobRegistrySmartInitializingSingleton(jobRegistry);
+    }
+
+    @Bean
+    public JobRepository jobRepository(DataSource dataSource) throws Exception {
+        JobRepositoryFactoryBean factory = new JobRepositoryFactoryBean();
+        factory.setDataSource(dataSource);
+        return factory.getObject();
+    }
+
+    @Bean
+    public JobRepository jobExplorer(DataSource dataSource) throws Exception {
+        JobExplorerFactoryBean factory = new JobExplorerFactoryBean();
+        factory.setDataSource(dataSource);
+        return factory.getObject();
+    }
+
+    @Bean
+    public JobOperator launcher(JobRepository jobRepository) throws Exception {
+        TaskExecutorJobLauncher launcher = new TaskExecutorJobLauncher();
+        launcher.setJobRepository(jobRepository);
+        return launcher;
+    }
+}
+"""})
+        changes, todo = sm.fix_batch6(pr.root)
+        s = pr[self.B + "Cfg.java"]
+        self.assertIn("launcher(JobRegistry jobRegistry, JobRepository jobRepository)", s)
+        self.assertIn("new TaskExecutorJobOperator();\n        launcher.setJobRegistry(jobRegistry);", s)
+        self.assertNotIn("JobExplorerFactoryBean factory", s)
+        self.assertNotIn("registrar(", s)
+        self.assertEqual(1, s.count("public JobRepository "))
+        self.assertEqual([], todo)
+        self.assertEqual([], sm.fix_batch6(pr.root)[0])
+
+    def test_batch6_job_parameters(self):
+        pr = self.project({"pom.xml": pom(), self.B + "P.java": 'package a;\n\nimport java.util.Map;\nimport org.springframework.batch.core.job.parameters.JobParameter;\n\nclass P {\n'
+                           '    JobParameters p(Map<String, JobParameter<?>> map) {\n        map.put("day", new JobParameter<>(day, String.class));\n        return new JobParameters(map);\n    }\n}\n'})
+        sm.fix_batch6(pr.root)
+        s = pr[self.B + "P.java"]
+        self.assertIn('map.put("day", new JobParameter<>("day", day, String.class));', s)
+        self.assertIn("new JobParameters(new LinkedHashSet<>(map.values()))", s)
+        self.assertIn("import java.util.LinkedHashSet;", s)
+        sm.fix_batch6(pr.root)
+        self.assertEqual(s, pr[self.B + "P.java"])
+
+    def test_renamed_calls(self):
+        def call(text, name, location):
+            return sm._fix_renamed_call(text, text.index("." + name), name, location, set())[0]
+        self.assertEqual("h.headerSet();", call("h.entrySet();", "entrySet", "variable h of type org.springframework.http.HttpHeaders"))
+        jp = "class org.springframework.batch.core.job.parameters.JobParameters"
+        self.assertEqual('p.getParameter("a");', call('p.getParameters().get("a");', "getParameters", jp))
+        self.assertEqual('if ((p.getParameter("a") == null)) {}', call('if (!p.getParameters().containsKey("a")) {}', "getParameters", jp))
+        self.assertEqual("p.parameters().size();", call("p.getParameters().size();", "getParameters", jp))
+        self.assertEqual("for (JobParameter<?> e : p.parameters()) { x(e.name(), e.value()); }",
+                         call("for (Map.Entry<String, JobParameter<?>> e : p.getParameters().entrySet()) { x(e.getKey(), e.getValue().getValue()); }", "getParameters", jp))
+        self.assertIsNone(sm._fix_renamed_call("x.foo();", 1, "foo", "class a.Other", set()))
+
+    def test_batch_constructors(self):
+        t = "new StepExecution(\"s\", job, 3L);"
+        self.assertEqual("new StepExecution(3L, \"s\", job);", sm._fix_batch_constructor(t, 0, "no suitable constructor found for StepExecution(String,JobExecution,long)", set())[0])
+        done = 'new StepExecution(3L, "s", job);'
+        self.assertIsNone(sm._fix_batch_constructor(done, 0, "no suitable constructor found for StepExecution(long,String,JobExecution)", set()))
+
+    def test_own_mappers_keep_jackson2_defaults(self):
+        pr = self.project({"pom.xml": pom(), self.B + "J.java": "package a;\n\nimport com.fasterxml.jackson.databind.DeserializationFeature;\nimport com.fasterxml.jackson.databind.ObjectMapper;\n\n"
+                           "class J {\n    ObjectMapper m = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);\n}\n",
+                           self.B + "K.java": "package a;\n\nimport tools.jackson.databind.json.JsonMapper;\n\nclass K {\n    JsonMapper m = JsonMapper.builder().build();\n}\n"})
+        self.git(pr)
+        (pr.root / self.B / "J.java").write_text("package a;\n\nimport tools.jackson.databind.ObjectMapper;\nimport tools.jackson.databind.json.JsonMapper;\n\n"
+                                                 "class J {\n    ObjectMapper m = JsonMapper.builder().build();\n}\n")
+        self.assertEqual(1, len(sm.fix_own_json_mappers(pr.root, "HEAD")))
+        s = pr[self.B + "J.java"]
+        self.assertIn("JsonMapper.builderWithJackson2Defaults().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();", s)
+        self.assertIn("import tools.jackson.databind.DeserializationFeature;", s)
+        self.assertIn("JsonMapper.builder().build()", pr[self.B + "K.java"])                # was written for Jackson 3
+        self.assertEqual([], sm.fix_own_json_mappers(pr.root, "HEAD"))
+
+    PARENT = """<project>
+  <groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>
+  <modules><module>m</module></modules>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>4.0.1</version><type>pom</type><scope>import</scope></dependency>
+    <dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-dependencies</artifactId><version>2025.1.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+</project>
+"""
+    MODULE = """<project>
+  <parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>
+  <artifactId>m</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-%s</artifactId>%s
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
+      <version>4.0.0</version>
+    </dependency>
+  </dependencies>%s
+</project>
+"""
+
+    def test_versions_the_parent_manages(self):
+        cloud = "\n  <dependencyManagement>\n    <dependencies>\n      <dependency>\n        <groupId>org.springframework.cloud</groupId>\n        <artifactId>spring-cloud-dependencies</artifactId>\n" \
+                "        <version>2025.1.0</version>\n        <type>pom</type>\n        <scope>import</scope>\n      </dependency>\n    </dependencies>\n  </dependencyManagement>"
+        pr = self.project({"pom.xml": self.PARENT, "m/pom.xml": self.MODULE % ("web", "", "")})
+        self.git(pr)
+        (pr.root / "m/pom.xml").write_text(self.MODULE % ("webmvc", "\n      <version>4.0.1</version>", cloud))
+        self.assertEqual(1, len(sm.fix_added_versions(pr.root, "HEAD")))
+        self.assertEqual(self.MODULE % ("webmvc", "", ""), pr["m/pom.xml"].replace("</dependencies>\n\n</project>", "</dependencies>\n</project>"))   # the version of its own stays
+        self.assertEqual([], sm.fix_added_versions(pr.root, "HEAD"))
+
+    def test_boot_modules_javac_misses(self):
+        pr = self.project({"pom.xml": pom(), self.B + "C.java": "package a;\nimport org.springframework.boot.batch.autoconfigure.BatchProperties;\nclass C {}\n"})
+        f = pr.root / self.B / "C.java"
+        log = pr.root / "build.log"
+        log.write_text(f"[ERROR] COMPILATION ERROR :\n[ERROR] {f}:[2,48] package org.springframework.boot.batch.autoconfigure does not exist\n")
+        g = "org.springframework.boot"
+        with unittest.mock.patch.object(sm, "boot_managed_versions", return_value={(g, "spring-boot-jdbc"): "4", (g, "spring-boot-batch"): "4"}):
+            self.assertEqual(1, len(sm.autofix_missing_boot_modules(pr.root, log, "4.0.1", pr.root)))
+        self.assertIn("<artifactId>spring-boot-batch</artifactId>", pr["pom.xml"])
+        with unittest.mock.patch.object(sm, "boot_managed_versions", return_value={(g, "spring-boot-batch"): "3"}):
+            self.assertEqual([], sm.autofix_missing_boot_modules(pr.root, log, "3.5.1", pr.root))
+
+    def test_annotation_added_in_a_replaced_line(self):
+        old = "package a;\n\nimport org.springframework.context.annotation.Configuration;\n\n@Configuration\npublic class C {\n}\n"
+        name, full = next((n, f) for n, f in sm._UNDO_ADDED.items() if n != "Configuration")
+        pr = self.project({self.B + "C.java": old.replace("import org", f"import {full};\nimport org", 1).replace("@Configuration", f"@{name}\n@Configuration(proxyBeanMethods = false)")})
+        sm.undo_recipe_additions(pr.root, {pr.root / self.B / "C.java": old})
+        self.assertNotIn(name, pr[self.B + "C.java"])

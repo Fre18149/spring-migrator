@@ -37,11 +37,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.13.0"
+__version__ = "2.13.1"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.13.1", "Schema creation by Hibernate: reports the collection and join tables that still get foreign keys (Hibernate's setting "
+               "covers references only); no `return;` left at the end of a method after its OpenJPA branch was removed"),
     ("2.13.0", "OpenJPA -> Hibernate without listeners: the default mode generates no Hibernate listener, integrator or connection "
                "proxy any more and removes those of earlier versions - plain JPA code and annotations instead: a removed child leaves "
                "its parent's collection first (Hibernate cancels the deletion otherwise), children are removed before a parent they "
@@ -3875,8 +3877,8 @@ def fix_missing_references(root: Path, as_null: bool) -> tuple[list[str], list[s
     if as_null:                                        # an UPDATE of all columns would write NULL over the key of a missing row
         model = EntityModel(root)
         holds = {c for c, anns in model.anns.items() if any(re.search(_AT + r"NotFound\b", a) for a in anns.values())}
-        holds |= {c for c, fields in model.fields.items() if any(k.rsplit(".", 1)[-1] in holds for k, _ in fields.values()
-                                                                 if _persistent_kinds(root).get(k.rsplit(".", 1)[-1]) == "embeddable")} if holds else set()
+        parts = {c for c in holds if _persistent_kinds(root).get(c) == "embeddable"} if holds else set()
+        holds |= {c for c, fields in model.fields.items() if any(k.rsplit(".", 1)[-1] in parts for k, _ in fields.values())}
         for p, _, _, head, name in list(_managed_classes(root, _ENTITY_ANN_RX)) if holds else ():
             t = read(p) or ""
             if re.search(_AT + r"DynamicUpdate\b", head) or not re.search(_AT + r"Entity\b", head) or not ({name} | _ancestors(model, name)) & holds:
@@ -7315,6 +7317,10 @@ def _reduce_provider_branches(t: str) -> tuple[str, int]:
             elif new[e:j].strip():
                 ls = new.rfind("\n", 0, j) + 1
                 new = new[:e] + ("\n" + new[ls:] if not new[ls:j].strip() else " " + new[j:])
+            mask = java_code_mask(new)                  # `return;` as the last statement of the method says nothing any more
+            last = re.search(r"\breturn\s*;$", mask[s:e])
+            if last and any(b == _skip_ws(mask, e, len(mask)) for _, b in _method_spans(mask)):
+                new = new[:s + last.start()].rstrip() + new[e:]
         n += 1
     return new, n
 
@@ -18528,10 +18534,18 @@ def fix_ddl_foreign_keys(root: Path) -> tuple[list[str], list[str]]:
     hpt = read(hp) or "" if hp.exists() else ""
     hp.parent.mkdir(parents=True, exist_ok=True)
     write_file(hp, (hpt.rstrip("\n") + "\n\n" if hpt.strip() else "")
-               + "# spring-migrate: no foreign keys when Hibernate creates or updates the schema (ddl-auto), as with OpenJPA\n"
+               + "# spring-migrate: no foreign keys for references when Hibernate creates or updates the schema (ddl-auto), as with OpenJPA\n"
                  f"{key}=NO_CONSTRAINT\n")
     write_state(root, no_foreign_keys=True)
-    return [f"{rel(hp, root)}: {key}=NO_CONSTRAINT - OpenJPA created no foreign keys, Hibernate's ddl-auto does by default"], []
+    # Hibernate's setting covers references, not the tables of collections (seen on 5.6, 6.6 and 7.4)
+    creates = any(re.search(r"(?:hbm2ddl\.auto|ddl-auto)[\"']?\s*(?:[=:,]|\"?\s*value\s*=)\s*[\"']?(?:create|update)", read(p) or "") for p in walk(root)
+                  if p.suffix in (".properties", ".yml", ".yaml", ".xml", ".java"))
+    owned = sorted({f"{c}.{a}" for c, anns in EntityModel(root).anns.items() for a, ann in anns.items()
+                    if re.search(_AT + r"(?:ElementCollection|ManyToMany|OneToMany)\b", ann) and not re.search(r"\bmappedBy\b|\bNO_CONSTRAINT\b", ann)}) if creates else []
+    return ([f"{rel(hp, root)}: {key}=NO_CONSTRAINT - OpenJPA created no foreign keys, Hibernate's ddl-auto does by default"],
+            [f"Hibernate creates the schema (ddl-auto) and gives the tables of {', '.join(owned[:6])}{' ..' if len(owned) > 6 else ''} foreign keys, OpenJPA did not - "
+             f"only a schema made by Hibernate has them; to leave them out: foreignKey = @ForeignKey(ConstraintMode.NO_CONSTRAINT) in @JoinTable / @CollectionTable"]
+            if owned else [])
 
 
 def _version_attributes(root: Path, model: "EntityModel") -> dict[str, tuple[str, str]]:
