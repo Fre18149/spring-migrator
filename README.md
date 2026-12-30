@@ -539,6 +539,21 @@ references (no foreign keys in the database), a persist cascade onto detached en
 winning for references to missing rows. `--openjpa-compat listeners`
 keeps the code unchanged and emulates OpenJPA as described below.
 
+- *Ids in `CHAR(n)` columns* - the database fills them with blanks, OpenJPA cuts these off, Hibernate does not: `find("A1")` and a foreign
+  key `"A1      "` are two entities for one row, a collection stays empty after `find()`, an `@IdClass` fails. Such ids (also the parts
+  of composite keys) get the generated type `TrimmedIdType`. The column type comes from `columnDefinition` or your DDL scripts; on DB2 and
+  Oracle ids whose column is not in the sources get it too and are listed in the report (it does nothing on a `VARCHAR` without trailing blanks).
+- *Attributes without an annotation* - OpenJPA stores a field only if its type is basic, an enum, embeddable or `Serializable`, and never
+  a `final` one or a getter without a setter. Hibernate maps them all: it does not start, or looks for a column. They become `@Transient`.
+- *Storage format* - `UUID`, `Instant`, `Duration`, `ZonedDateTime`, arrays and similar types are serialized Java objects in tables
+  OpenJPA wrote, a `Locale` is `en_US_`: a generated converter (`SerializedAttributes`) keeps reading and writing that.
+- *Names* - columns named like a keyword the database does not take (`GROUP0`; not on DB2 - there the name is quoted if the tests run on
+  H2), tables of nested entities (`Outer$Inner`), the element column of a `Map` with `@MapKey(name = ..)`, `CHAR` discriminators.
+- *Collections* - associations declared as `ArrayList`, `HashSet`, `TreeSet`, .. take the interface (with `@SortNatural` where sorted);
+  a cast `(ArrayList<X>) x.getXs()` becomes a copy, or the interface where the code changes the collection.
+- *Also* - the row of a `@SecondaryTable` is always written; the generator `uuid-hex`; `em.unwrap(Connection.class)` and
+  `OpenJPAEntityManager.getConnection()` (generated `JpaConnection`: closing it leaves the connection to the `EntityManager`).
+
 **OpenJPA's `persist()` semantics on Hibernate** (on by default, `--no-openjpa-semantics` to opt out). OpenJPA writes a
 persisted entity with the values it has *at flush time*; Hibernate captures them in `persist()` (INSERT with those, then an
 UPDATE) and rejects missing `nullable = false` values right there. Code that persists early (e.g. to get the id) and fills
@@ -748,6 +763,8 @@ with file:line, the report repeats them, and a leftover reference fails the stag
   them), JDBC client/token stores, `TokenEnhancer`s, signing keys built by your own `KeyPair` code
 * OpenJPA: a custom `DBDictionary` (port what it changes to a Hibernate `Dialect` or `StatementInspector`), the
   `InverseManager` (Hibernate does not keep both sides of a relation in sync), sorting through a `TreeSet` with a comparator,
+  a reference to an entity without `@ManyToOne` (OpenJPA stored a serialized copy only it can read), the generators `uuid-string` and
+  `uuid-type4-string`,
   paged repository methods that can find the same entity several times, exceptions of `em.*` calls that are caught inside the
   transaction (Hibernate marks it rollback-only, OpenJPA did not), `@Transactional(timeout = ..)` (never took effect with OpenJPA,
   Hibernate aborts), `in` with an empty list in derived and criteria queries (OpenJPA: all rows, Hibernate: none), `merge()` of a row that was deleted meanwhile

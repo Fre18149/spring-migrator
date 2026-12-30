@@ -5,6 +5,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -7249,3 +7250,194 @@ class OwnParentPomTest(unittest.TestCase):
         run("checkout", "-q", "--orphan", "other")
         run("commit", "-q", "-m", "two")
         self.assertEqual(set(), sm._stages_done(pr.root))                          # not in the history of this branch
+
+
+class MappingShapeTest(unittest.TestCase):
+    """What OpenJPA stores without an annotation, how it names it and in which format - probed against Hibernate 5.6, 6.6 and 7.4."""
+    B = "src/main/java/a/"
+
+    def run_on(self, fn, files, db="h2", ns="javax", **others):
+        head = f"package a;\n\nimport java.util.*;\nimport {ns}.persistence.*;\n\n"
+        pr = Project({"pom.xml": pom(), **{self.B + n + ".java": head + t for n, t in files.items()}, **others})
+        self.addCleanup(pr.close)
+        with unittest.mock.patch.object(sm, "_openjpa_database", lambda r: db):
+            changes, todo = fn(pr.root)
+            after = {p: p.read_text() for p in pr.root.rglob("*.java")}
+            self.assertEqual([], fn(pr.root)[0])                                            # a second run has nothing to do
+        self.assertEqual(after, {p: p.read_text() for p in pr.root.rglob("*.java")})
+        return pr, changes, todo
+
+    def test_attributes_openjpa_does_not_store(self):
+        pr, _, _ = self.run_on(sm.fix_unmapped_attributes, {
+            "Plain": "public class Plain { }\n", "Ser": "public class Ser implements java.io.Serializable { }\n",
+            "E": "@Entity\npublic class E {\n    @Id\n    private Long id;\n    private String name;\n    private Plain plain;\n    private Ser ser;\n"
+                 "    private List<String> notes;\n    private final String key = \"k\";\n    private static int count;\n    @OneToMany\n    private List<E> kids;\n}\n"})
+        e = pr[self.B + "E.java"]
+        for x in ("private Plain plain;", "private List<String> notes;", 'private final String key = "k";'):
+            self.assertIn("    @Transient\n    " + x, e)
+        self.assertEqual(3, e.count("@Transient"))
+
+    def test_getters_without_a_setter(self):
+        src = ("%spublic class E%s {\n    private Long id;\n    private String name;\n    @Id\n    public Long getId() { return id; }\n    public void setId(Long i) { id = i; }\n"
+               "    public String getName() { return name; }\n    public void setName(String n) { name = n; }\n    public String getLabel() { return id + name; }\n}\n")
+        pr, _, _ = self.run_on(sm.fix_unmapped_attributes, {"E": src % ("@Entity\n", "")})
+        self.assertIn("    @Transient\n    public String getLabel()", pr[self.B + "E.java"])
+        self.assertEqual(1, pr[self.B + "E.java"].count("@Transient"))
+        pr, changes, _ = self.run_on(sm.fix_unmapped_attributes, {"E": src % ("@Entity\n", " extends Base"), "Base": "@MappedSuperclass\npublic class Base { }\n"})
+        self.assertEqual([], changes)                                                       # the setter may be in the superclass
+
+    def test_serialized_attributes(self):
+        pr, _, todo = self.run_on(sm.fix_unmapped_attributes, {
+            "E": "@Entity\npublic class E {\n    @Id\n    private Long id;\n    private UUID token;\n    private Locale lang;\n    @Column(name = \"TAGS\")\n    private String[] tags;\n"
+                 "    private byte[] data;\n    @Convert(converter = C.class)\n    private UUID own;\n    private F ref;\n}\n",
+            "F": "@Entity\npublic class F implements java.io.Serializable {\n    @Id\n    private Long id;\n}\n"})
+        e, place = pr[self.B + "E.java"], sm._semantics_location(pr.root)
+        self.assertIn("@Convert(converter = SerializedAttributes.OfUUID.class)\n    private UUID token;", e)
+        self.assertIn("@Convert(converter = SerializedAttributes.OfLocale.class)\n    private Locale lang;", e)
+        self.assertIn("SerializedAttributes.OfStringArray.class)\n    private String[] tags;", e)
+        self.assertEqual(4, e.count("@Convert("))
+        gen = (place[0] / "SerializedAttributes.java").read_text()
+        self.assertIn("implements AttributeConverter<String[], byte[]>", gen)
+        self.assertEqual(1, len(todo))
+        self.assertIn("E.ref refers to the entity F without @ManyToOne", todo[0])
+
+    def test_keyword_columns(self):
+        e = {"E": "@Entity\npublic class E {\n    @Id\n    private Long id;\n    private String group;\n    @Column(name = \"ORDER\")\n    private int nr;\n"
+                  "    @Column(length = 5)\n    private String from;\n    private String name;\n}\n"}
+        s = self.run_on(sm.fix_invalid_column_names, e)[0][self.B + "E.java"]
+        self.assertIn('@Column(name = "group0")\n    private String group;', s)
+        self.assertIn('@Column(name = "ORDER0")\n    private int nr;', s)
+        self.assertRegex(s, r'@Column\([^)]*name = "from0"[^)]*\)\n    private String from;')
+        self.assertIn("    private int nr;\n    @Column(", s)
+        self.assertEqual([], self.run_on(sm.fix_invalid_column_names, e, db="db2")[1])
+        s = self.run_on(sm.fix_invalid_column_names, e, db="db2", **{"src/test/resources/application.properties": "spring.datasource.url=jdbc:h2:mem:t\n"})[0][self.B + "E.java"]
+        self.assertIn('@Column(name = "\\"GROUP\\"")\n    private String group;', s)
+
+    def test_concrete_collections(self):
+        pr, _, todo = self.run_on(sm.fix_concrete_collections, {
+            "E": "@Entity\npublic class E {\n    @Id\n    private Long id;\n    @OneToMany\n    private ArrayList<E> kids = new ArrayList<>();\n    @ElementCollection\n"
+                 "    private TreeSet<String> tags = new TreeSet<>();\n    @ElementCollection\n    private SortedSet<String> by = new TreeSet<>(new ByLen());\n    private ArrayList<String> blob;\n"
+                 "    public ArrayList<E> getKids() { return kids; }\n    public void setKids(ArrayList<E> k) { kids = k; }\n    public ArrayList<String> getBlob() { return blob; }\n}\n",
+            "S": "public class S {\n    int n(E e) {\n        ArrayList<E> k = e.getKids();\n        ArrayList<String> b = e.getBlob();\n        return k.size();\n    }\n}\n"})
+        e = pr[self.B + "E.java"]
+        self.assertIn("private List<E> kids = new ArrayList<>();", e)
+        self.assertIn("public List<E> getKids()", e)
+        self.assertIn("public void setKids(List<E> k)", e)
+        self.assertIn("@SortNatural\n    private SortedSet<String> tags = new TreeSet<>();", e)
+        self.assertIn("private ArrayList<String> blob;", e)
+        self.assertIn("public ArrayList<String> getBlob()", e)
+        self.assertIn("        List<E> k = e.getKids();\n        ArrayList<String> b = e.getBlob();", pr[self.B + "S.java"])
+        self.assertTrue(len(todo) == 1 and "E.by is sorted by a Comparator" in todo[0], todo)
+
+    def test_secondary_rows(self):
+        one = "@Entity\n@SecondaryTable(name = \"X\")\npublic class E {\n    @Id\n    private Long id;\n}\n"
+        two = "@Entity\n@SecondaryTables({@SecondaryTable(name = \"X\"), @SecondaryTable(name = \"Y\")})\npublic class E {\n    @Id\n    private Long id;\n}\n"
+        pr, _, _ = self.run_on(sm.fix_secondary_rows, {"E": one})
+        self.assertIn('@org.hibernate.annotations.Table(appliesTo = "X", optional = false)\n@SecondaryTable(name = "X")', pr[self.B + "E.java"])
+        pr2, _, _ = self.run_on(sm.fix_secondary_rows, {"E": two})
+        self.assertIn("@org.hibernate.annotations.Tables({@org.hibernate.annotations.Table(", pr2[self.B + "E.java"])
+        for p, n in ((pr, 1), (pr2, 2)):                                                    # the Boot 3 stage
+            f = p.root / (self.B + "E.java")
+            f.write_text(f.read_text().replace("javax.", "jakarta."))
+            sm.fix_secondary_rows(p.root)
+            s = f.read_text()
+            self.assertEqual(n, s.count("@SecondaryRow(table = "))
+            self.assertNotIn("annotations.Table", s)
+            self.assertEqual(n == 2, "@SecondaryRows({@SecondaryRow(" in s)
+            self.assertEqual([], sm.fix_secondary_rows(p.root)[0])
+
+    def test_uuid_generators(self):
+        e = "@Entity\npublic class E {\n    @Id\n    @GeneratedValue(generator = \"%s\")\n    private String id;\n}\n"
+        pr, _, todo = self.run_on(sm.fix_uuid_generators, {"E": e % "uuid-hex"})
+        dir_, pkg = sm._semantics_location(pr.root)
+        self.assertIn(f'@GenericGenerator(name = "uuid-hex", strategy = "{pkg}.UuidHexGenerator")', pr[self.B + "E.java"])
+        self.assertTrue((dir_ / "UuidHexGenerator.java").exists())
+        self.assertEqual([], todo)
+        _, changes, todo = self.run_on(sm.fix_uuid_generators, {"E": e % "uuid-string"})
+        self.assertEqual(([], 1), (changes, len(todo)))
+        self.assertEqual(([], []), self.run_on(sm.fix_uuid_generators, {"E": e % "ORDER_SEQ"})[1:])
+
+    def test_char_discriminators(self):
+        files = {"A": "@Entity\n@DiscriminatorColumn(name = \"K\", discriminatorType = DiscriminatorType.CHAR)\n@DiscriminatorValue(\"A\")\npublic class A {\n    @Id\n    private Long id;\n}\n",
+                 "B": "@Entity\n@DiscriminatorValue(\"B\")\npublic class B extends A {\n}\n",
+                 "C": "@Entity\n@DiscriminatorValue(\"B\")\npublic class C {\n    @Id\n    private Long id;\n}\n"}
+        pr, _, _ = self.run_on(sm.fix_char_discriminators, files)
+        self.assertIn('DiscriminatorType.INTEGER)\n@DiscriminatorValue("65")', pr[self.B + "A.java"])
+        self.assertIn('@DiscriminatorValue("66")', pr[self.B + "B.java"])
+        self.assertIn('@DiscriminatorValue("B")', pr[self.B + "C.java"])
+        self.assertEqual([], self.run_on(sm.fix_char_discriminators, files, db="db2")[1])
+
+    def test_char_ids(self):
+        src = "@Entity\npublic class %s {\n    @Id\n    @Column(name = \"NO\"%s)\n    private %s no;\n}\n"
+        files = {"A": src % ("A", ', columnDefinition = "CHAR(8)"', "String"), "V": src % ("V", ', columnDefinition = "VARCHAR(8)"', "String"),
+                 "N": src % ("N", ', columnDefinition = "CHAR(8)"', "Long"), "D": src % ("D", "", "String"), "W": src % ("W", "", "String"),
+                 "U": src % ("U", "", "String"), "K": "@Embeddable\npublic class K implements java.io.Serializable {\n    @Column(columnDefinition = \"CHAR(4)\")\n    private String part;\n    private Integer nr;\n}\n",
+                 "Z": "@Entity\npublic class Z {\n    @EmbeddedId\n    private K id;\n    @Column(columnDefinition = \"CHAR(4)\")\n    private String code;\n}\n"}
+        ddl = {"src/main/resources/schema.sql": "create table D (NO CHAR(8) not null, primary key (NO));\ncreate table W (NO VARCHAR(8) not null);\n"}
+        pr, _, _ = self.run_on(sm.fix_char_ids, files, **ddl)
+        pkg = sm._semantics_location(pr.root)[1]
+        got = {n for n in files if "TrimmedIdType" in pr[self.B + n + ".java"]}
+        self.assertEqual({"A", "D", "K"}, got)
+        self.assertIn(f'@Type(type = "{pkg}.TrimmedIdType")\n    private String no;', pr[self.B + "A.java"])
+        _, changes, _ = self.run_on(sm.fix_char_ids, files, db="db2", **ddl)                # DB2 compares VARCHAR without trailing blanks as well
+        self.assertIn("String ids whose column type is not in the sources: U.no", " ".join(changes))
+        for f in pr.root.rglob("*.java"):                                                   # the Boot 3 stage, OpenRewrite was at the annotation
+            f.write_text(f.read_text().replace("javax.", "jakarta.").replace(f'@Type(type = "{pkg}.TrimmedIdType")', "@Type(TrimmedIdType.class)"))
+        sm.fix_char_ids(pr.root)
+        self.assertIn("@JavaType(TrimmedIdType.class)\n    private String no;", pr[self.B + "A.java"])
+        self.assertIn(f"import {pkg}.TrimmedIdType;", pr[self.B + "A.java"])
+        self.assertNotIn("annotations.Type;", pr[self.B + "A.java"])
+        self.assertIn("extends StringJavaType", (sm._semantics_location(pr.root)[0] / "TrimmedIdType.java").read_text())
+        self.assertEqual([], sm.fix_char_ids(pr.root)[0])
+
+    def test_nested_entity(self):
+        pr, _, _ = self.run_on(sm.fix_nested_entity_tables, {
+            "O": "public class O {\n    void x() { }\n    @Entity\n    public static class In {\n        @Id\n        Long id;\n    }\n    @Entity\n    @Table(name = \"T\")\n    public static class Own {\n        @Id\n        Long id;\n    }\n}\n",
+            "E": "@Entity\npublic class E {\n    @Id\n    Long id;\n}\n"})
+        self.assertIn('    @Table(name = "\\"O$In\\"")\n    @Entity\n    public static class In', pr[self.B + "O.java"])
+        self.assertEqual(2, pr[self.B + "O.java"].count("@Table("))
+        self.assertNotIn("@Table", pr[self.B + "E.java"])
+
+    def test_map_with_a_key_attribute(self):
+        pr = Project({"pom.xml": pom(), self.B + "E.java": "package a;\nimport java.util.*;\nimport javax.persistence.*;\n@Entity\npublic class E {\n    @Id\n    private Long id;\n"
+                      "    @OneToMany\n    @MapKey(name = \"name\")\n    private Map<String, F> byName;\n    @OneToMany\n    @MapKeyColumn(name = \"KK\")\n    private Map<String, F> byKey;\n}\n",
+                      self.B + "F.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class F {\n    @Id\n    private Long id;\n    private String name;\n}\n"})
+        self.addCleanup(pr.close)
+        with unittest.mock.patch.object(sm, "_openjpa_database", lambda r: "h2"):
+            sm.fix_openjpa_default_names(pr.root)
+        by_name, by_key = pr[self.B + "E.java"].split("byName;")
+        self.assertNotIn("value_id", by_name.lower())
+        self.assertIn("value_id", by_key.lower())
+
+    def test_jdbc_connections(self):
+        svc = ("public class S {\n    @PersistenceContext\n    EntityManager em;\n    javax.sql.DataSource ds;\n    void a() throws Exception {\n"
+               "        try (Connection c = em.unwrap(Connection.class)) { c.commit(); }\n        Connection d = ds.getConnection();\n        Connection e = ds.unwrap(Connection.class);\n    }\n"
+               "    void b() {\n        Connection c = (Connection) org.apache.openjpa.persistence.OpenJPAPersistence.cast(em).getConnection();\n    }\n}\n")
+        pr = Project({"pom.xml": pom(), self.B + "S.java": "package a;\n\nimport java.sql.Connection;\nimport javax.persistence.*;\n\n" + svc,
+                      self.B + "E.java": "package a;\nimport javax.persistence.*;\n@Entity\npublic class E {\n    @Id\n    Long id;\n}\n"})
+        self.addCleanup(pr.close)
+        sm.cm_openjpa_api(pr.root)
+        sm.fix_jdbc_connections(pr.root)
+        s = pr[self.B + "S.java"]
+        self.assertIn("try (Connection c = JpaConnection.of(em)) {", s)
+        self.assertIn("Connection c = JpaConnection.of(em);", s)
+        self.assertIn("ds.getConnection();\n        Connection e = ds.unwrap(Connection.class);", s)
+        self.assertNotIn("openjpa", s)
+        self.assertTrue((sm._semantics_location(pr.root)[0] / "JpaConnection.java").exists())
+        self.assertEqual([], sm.fix_jdbc_connections(pr.root)[0])
+
+    def test_casts_of_collections(self):
+        pr, _, todo = self.run_on(sm.fix_collection_casts, {
+            "E": "@Entity\npublic class E {\n    @Id\n    Long id;\n    @OneToMany\n    private List<E> kids;\n    @Transient\n    private List<E> tmp;\n"
+                 "    public List<E> getKids() { return kids; }\n    public List<E> getTmp() { return tmp; }\n}\n",
+            "S": "public class S {\n    int a(E e) {\n        ArrayList<E> k = (ArrayList<E>) e.getKids();\n        return k.size();\n    }\n"
+                 "    void b(E e) {\n        ArrayList<E> k = (ArrayList<E>) e.getKids();\n        k.add(e);\n    }\n"
+                 "    void c(E e) {\n        ArrayList<E> k = (ArrayList<E>) e.getKids();\n        k.add(e);\n        use(k);\n    }\n"
+                 "    void d(E e) {\n        ArrayList<E> k = (ArrayList<E>) e.getTmp();\n        Object o = ((ArrayList<E>) e.getKids()).clone();\n    }\n}\n"})
+        a, b, c, d = pr[self.B + "S.java"].split("    }\n")[:4]
+        self.assertIn("ArrayList<E> k = new ArrayList<>(e.getKids());", a)
+        self.assertIn("        List<E> k = e.getKids();\n        k.add(e);", b)
+        self.assertIn("ArrayList<E> k = (ArrayList<E>) e.getKids();", c)
+        self.assertIn("(ArrayList<E>) e.getTmp();", d)
+        self.assertIn("(new ArrayList<>(e.getKids())).clone()", d)
+        self.assertEqual(1, len(todo))

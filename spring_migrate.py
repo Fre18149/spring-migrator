@@ -37,11 +37,20 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.11.0"
+__version__ = "2.12.0"
 
 # What each version changes for an already migrated branch (`spring_migrate.py update` prints the entries newer than the
 # version recorded in .spring-migrate/state.json). Every post-fixer is idempotent, so `update` simply runs them again.
 CHANGELOG = [
+    ("2.12.0", "OpenJPA -> Hibernate, the mapping compared attribute by attribute (every case run on both). String ids in CHAR(n) columns: the blanks "
+               "of the database are cut off as OpenJPA did - with them Hibernate had two entities for one row, collections stayed empty after find(..) and "
+               "an @IdClass failed (generated TrimmedIdType, also for the parts of composite keys). Attributes OpenJPA does not store (final fields, "
+               "unannotated List/Map/Logger/.. fields, getters without a setter) are @Transient - Hibernate did not start or looked for a column. UUID, "
+               "Instant, Duration, arrays and other attributes OpenJPA stored as serialized objects, and Locale, are read and written in the old format. "
+               "Associations declared as ArrayList, HashSet, TreeSet, ..; rows of a @SecondaryTable; the uuid-hex generator; columns named like an SQL "
+               "keyword; tables of nested entities; CHAR discriminators; the element column of a Map with @MapKey(name). em.unwrap(Connection.class) and "
+               "OpenJPAEntityManager.getConnection(); casts of an entity's collection to ArrayList, HashSet, ..; OpenJPA classes written with their "
+               "package name no longer leave code that does not compile."),
     ("2.11.0", "OpenJPA -> Hibernate, differences found by running the same Spring services and repositories on both. Writes in "
                "@Transactional(readOnly = true) were stored by OpenJPA and are silently lost with Hibernate: readOnly goes from "
                "methods that write. Removing an entity that others still refer to works again (generated "
@@ -809,7 +818,7 @@ def run_fixers(root: Path, java: int, boot_line: str = "3.5", base_rev: str | No
         if openjpa_semantics and migrated_from_openjpa(root):
             compat = compat or read_state(root).get("openjpa_compat") or "code"
             oj_settings = original_openjpa_settings(root)
-            for fn in (openjpa_property_maps, openjpa_persistence_xml, openjpa_config_properties, fix_openjpa_default_names,
+            for fn in (openjpa_property_maps, openjpa_persistence_xml, openjpa_config_properties, fix_openjpa_default_names, *_OPENJPA_MAPPING_FIXERS,
                        fix_openjpa_id_blocks, fix_openjpa_code_leftovers):
                 oc_, ot_ = fn(root)
                 changes += oc_
@@ -2493,7 +2502,7 @@ def migrate_openjpa(root: Path, semantics: bool = True, missing_refs: str | None
     c, t = remove_openjpa_subclasses(root)
     changes += c
     todo += t
-    for fn in (fix_ignored_converters, lambda r: fix_commit_flush_mode(r, settings), cm_openjpa_api, cm_openjpa_annotations, fix_openjpa_default_names, cm_openjpa_code_props, cm_openjpa_agent, cm_jpql_positional,
+    for fn in (fix_ignored_converters, lambda r: fix_commit_flush_mode(r, settings), cm_openjpa_api, cm_openjpa_annotations, fix_openjpa_default_names, *_OPENJPA_MAPPING_FIXERS, cm_openjpa_code_props, cm_openjpa_agent, cm_jpql_positional,
                lambda r: cm_pin_generated_ids(r, "openjpa")):
         c, t = fn(root)
         changes += c
@@ -10809,6 +10818,13 @@ def cm_openjpa_api(root: Path) -> tuple[list[str], list[str]]:
         if "org.apache.openjpa" not in t:
             continue
         new = t
+        mask = java_code_mask(t)                       # written out in full: org.apache.openjpa.persistence.OpenJPAPersistence.cast(em)
+        full = [m for m in re.finditer(r"(?<![\w.])org\.apache\.openjpa\.persistence\.(?=([A-Z]\w*)\b)", mask) if not re.match(
+            r"\s*import\b", mask[mask.rfind("\n", 0, m.start()) + 1:m.start()])]
+        if full:
+            new = _apply_edits(t, [(m.start(), m.end(), "") for m in full])
+            for x in sorted({m.group(1) for m in full}):
+                new = add_import(new, "org.apache.openjpa.persistence." + x)
         vars_: dict[str, str] = {}
         for oj, hib in OPENJPA_TYPE_MAP.items():
             for m in re.finditer(r"\b" + oj + r"\b(?:<[^>]*>)?\s+(\w+)\s*[=;,)]", new):
@@ -11319,17 +11335,18 @@ def cm_openjpa_default_names(root: Path) -> tuple[list[str], list[str]]:
                         and not re.search(r"@(?:[\w.]+\.)?JoinColumns?\b", re.sub(r"@(?:[\w.]+\.)?JoinTable\s*\(.*", "", blk, flags=re.S)):
                     oid, eid = _id_column(root, model, owner), _id_column(root, model, elem)
                     jt = next(annotation_spans(blk, "JoinTable"), None)
+                    word = "element" if re.search(r"@(?:[\w.]+\.)?MapKey\b", blk) else "value"
                     if not oid or not eid or kinds.get(owner) != "entity":
                         todo.append(f"{rel(p, root)}: {prop}: OpenJPA kept this map in the table <owner table>_{prop} (KEY, VALUE_<id>) "
                                     f"- name them with @JoinTable/@MapKeyColumn, Hibernate's defaults differ")
                     elif not jt or not re.search(r"inverseJoinColumns", jt[2] or ""):
-                        inv = f'inverseJoinColumns = @JoinColumn(name = "value_{eid}")'
+                        inv = f'inverseJoinColumns = @JoinColumn(name = "{word}_{eid}")'
                         if jt:
                             blk = _add_ann_attr(blk, jt[0], jt[1], jt[2], inv)
                         else:
                             add.append(f'@JoinTable(name = "{_table_name(new, owner)}_{prop}", {inv})')
                         imports += ["JoinTable", "JoinColumn"]
-                        notes.append(f"{prop}: join table with value_{eid}")
+                        notes.append(f"{prop}: join table with {word}_{eid}")
                 if add:
                     blk = blk + ("" if blk.endswith((" ", "\t", "\n")) else " ")
                     blk += "".join(x + ("\n" + ind if "\n" in blk.strip("\n") or blk.endswith("\n" + ind) else " ") for x in add)
@@ -17351,7 +17368,7 @@ def _class_parts(t: str, mask: str, name: str) -> dict | None:
         mm = re.search(r"([\w$]+)\s*\(", decl)
         if not mm or "=" in decl[:mm.start()] or re.search(r"\b(?:class|enum|interface)\b", decl[:mm.start()]):
             continue
-        m = {"ann": ann, "head": decl, "name": mm.group(1), "start": a + lead, "open": b if mask[b] == "{" else None,
+        m = {"ann": ann, "head": decl, "name": mm.group(1), "start": a + lead, "decl": a + len(mask[a:b]) - len(mask[a:b][len(ann):].lstrip()), "open": b if mask[b] == "{" else None,
              "close": _block_end(mask, b + 1) if mask[b] == "{" else None}
         ctor = mm.group(1) == name and not re.search(r"[\w>\]]\s+$", re.sub(r"\b(?:public|protected|private)\b", "", decl[:mm.start()]))
         out["ctors" if ctor else "methods"].append(m)
@@ -20984,6 +21001,885 @@ def fix_char_columns(root: Path) -> tuple[list[str], list[str]]:
     return changes, []
 
 
+def fix_char_discriminators(root: Path) -> tuple[list[str], list[str]]:
+    """@DiscriminatorColumn(discriminatorType = CHAR): the number of the character as well, except on DB2."""
+    db, changes = None, []
+    model = None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"\bdiscriminatorType\s*=\s*(?:[\w.]+\.)?CHAR\b", t):
+            continue
+        db = db or _openjpa_database(root)
+        if db in (None, "db2") or "StoreCharsAsNumbers=false" in " ".join(original_openjpa_settings(root).values()).replace(" ", ""):
+            return [], []
+        model = model or EntityModel(root)
+        mask = java_code_mask(t)
+        for head, name, _ in list(_annotated_classes(mask)):
+            if not re.search(_AT + r"DiscriminatorColumn\b", head):
+                continue
+            family = {name}
+            while (more := {c for c, parent in model.parent.items() if parent in family} - family):
+                family |= more
+            for q in java_sources(root, main_only=True):
+                u = read(q) or ""
+                if not any(re.search(rf"\bclass\s+{c}\b", u) for c in family):
+                    continue
+                new = u
+                for h, c, start in reversed(list(_annotated_classes(java_code_mask(u)))):
+                    if c in family:
+                        text = re.sub(r"(\bdiscriminatorType\s*=\s*(?:[\w.]+\.)?)CHAR\b", r"\1INTEGER", u[start:start + len(h)])
+                        text = re.sub(r'(@(?:[\w.]+\.)?DiscriminatorValue\s*\(\s*(?:value\s*=\s*)?")([^"\\\d]|\d(?="\s*\)))"', lambda m: f'{m.group(1)}{ord(m.group(2))}"', text)
+                        new = new[:start] + text + new[start + len(h):]
+                if new != u:
+                    write_file(q, new)
+            changes.append(f"{rel(p, root)}: {name}: the discriminator is the number of the character, as OpenJPA stored it on {db}")
+    return changes, []
+
+
+# --------------------------------------------------------------------------- #
+# What OpenJPA stores without an annotation, in which format and under which name (probed against Hibernate 5.6, 6.6 and 7.4)
+# --------------------------------------------------------------------------- #
+_PERSISTENCE_MARK_RX = re.compile(
+    r"@(?:[\w.]+\.)?(?:Id|EmbeddedId|Embedded|Basic|Column|Columns|Temporal|Enumerated|Lob|Version|ManyToOne|OneToOne|OneToMany|ManyToMany|ElementCollection|"
+    r"Transient|Convert|Converts|Type|JavaType|JdbcType|JdbcTypeCode|Formula|CollectionTable|JoinColumns?|JoinTable|JoinFormula|AttributeOverrides?|"
+    r"AssociationOverrides?|Any|ManyToAny|Parent|Struct|Array|Generated|GeneratedValue|CreationTimestamp|UpdateTimestamp|CurrentTimestamp|TenantId|"
+    r"PartitionKey|ColumnTransformer|Access|Persistent\w*|External\w*|Factory|Strategy)\b")
+# types of the JDK and of logging libraries that are not Serializable: OpenJPA leaves such an attribute out
+_NOT_SERIALIZABLE = frozenset(
+    "List Set Map Collection SortedSet SortedMap NavigableSet NavigableMap ConcurrentMap Queue Deque BlockingQueue Iterable Iterator ListIterator Optional Object "
+    "Thread Runnable Callable Supplier Function BiFunction Consumer BiConsumer Predicate Comparator Stream InputStream OutputStream Reader Writer Lock ReadWriteLock "
+    "Executor ExecutorService ThreadLocal WeakReference SoftReference Logger Log Matcher ResourceBundle DataSource Connection EntityManager Path CharSequence "
+    "Comparable Cloneable PropertyChangeListener".split())
+_SERIALIZABLE = frozenset(
+    "Number Exception RuntimeException Throwable Date Calendar ArrayList LinkedList Vector Stack HashSet LinkedHashSet TreeSet HashMap LinkedHashMap TreeMap Hashtable "
+    "EnumMap EnumSet Properties BitSet ArrayDeque ConcurrentHashMap".split())
+# stored by OpenJPA as serialized objects, while Hibernate has a column type of its own for them
+_SERIALIZED_TYPES = {
+    "UUID": "java.util.UUID", "Currency": "java.util.Currency", "TimeZone": "java.util.TimeZone", "Class": "java.lang.Class", "URL": "java.net.URL",
+    "InetAddress": "java.net.InetAddress", "Instant": "java.time.Instant", "Duration": "java.time.Duration", "ZonedDateTime": "java.time.ZonedDateTime",
+    "Year": "java.time.Year", "ZoneId": "java.time.ZoneId", "ZoneOffset": "java.time.ZoneOffset"}
+_CONCRETE_COLLECTIONS = {"ArrayList": "List", "LinkedList": "List", "Vector": "List", "HashSet": "Set", "LinkedHashSet": "Set", "TreeSet": "SortedSet",
+                         "HashMap": "Map", "LinkedHashMap": "Map", "TreeMap": "SortedMap", "Hashtable": "Map"}
+# DBDictionary.invalidColumnWordSet of OpenJPA 3.2 (DB2: only CONSTRAINT and END-EXEC)
+_INVALID_COLUMNS = {
+    "h2": ("CHECK CONSTRAINT CROSS CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DISTINCT EXCEPT EXISTS FALSE FETCH FOR FOREIGN FROM FULL "
+              "GROUP HAVING INNER INTERSECT IS JOIN LIKE LIMIT MINUS NATURAL NOT NULL OFFSET ON ORDER PRIMARY ROWNUM SELECT SYSDATE TRUE "
+              "UNION UNIQUE WHERE WITH"),
+    "oracle": ("ACCESS ADD ALL ALTER AND ANY AS ASC AUDIT BETWEEN BY CHAR CHECK CLUSTER COLUMN COMMENT COMPRESS CONNECT CREATE CURRENT DATE "
+              "DECIMAL DEFAULT DELETE DESC DISTINCT DROP ELSE EXCLUSIVE EXISTS FILE FLOAT FOR FROM GRANT GROUP HAVING IDENTIFIED IMMEDIATE "
+              "IN INCREMENT INDEX INITIAL INSERT INTEGER INTERSECT INTO IS LEVEL LIKE LOCK LONG MAXEXTENTS MINUS MLSLABEL MODE MODIFY "
+              "NOAUDIT NOCOMPRESS NOT NOWAIT NULL NUMBER OF OFFLINE ON ONLINE OPTION OR ORDER PCTFREE PRIOR PRIVILEGES PUBLIC RAW RENAME "
+              "RESOURCE REVOKE ROW ROWID ROWNUM ROWS SELECT SESSION SET SHARE SIZE SMALLINT START SUCCESSFUL SYNONYM SYSDATE TABLE THEN TO "
+              "TRIGGER UID UNION UNIQUE UPDATE USER VALIDATE VALUES VARCHAR VARCHAR2 VIEW WHENEVER WHERE WITH"),
+    "postgres": ("ALL ANALYSE ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC AUTHORIZATION BETWEEN BINARY BOTH CASE CAST CHECK COLLATE COLLATION "
+              "COLUMN CONSTRAINT CREATE CROSS CURRENT_DATE CURRENT_ROLE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DEFAULT DEFERRABLE DESC "
+              "DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR FOREIGN FREEZE FROM FULL GRANT GROUP HAVING ILIKE IN INITIALLY INNER INTERSECT "
+              "INTO IS ISNULL JOIN LATERAL LEADING LEFT LIKE LIMIT LOCALTIME LOCALTIMESTAMP NATURAL NOT NOTNULL NULL OFFSET ON ONLY OR ORDER "
+              "OUTER OVERLAPS PLACING PRIMARY REFERENCES RIGHT SELECT SESSION_USER SIMILAR SOME SYMMETRIC TABLE TABLESAMPLE THEN TO TRAILING "
+              "TRUE UNION UNIQUE USER USING VERBOSE WHEN WHERE WINDOW WITH"),
+    "mysql": ("ADD ALL ALTER ANALYZE AND AS ASC ASENSITIVE BEFORE BETWEEN BIGINT BINARY BLOB BOTH BY CALL CASCADE CASE CHANGE CHAR CHARACTER "
+              "CHECK COLLATE COLUMN CONDITION CONSTRAINT CONTINUE CONVERT CREATE CROSS CURRENT_DATE CURRENT_ROLE CURRENT_TIME "
+              "CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DATABASES DAY_HOUR DAY_MICROSECOND DAY_MINUTE DAY_SECOND DEC DECIMAL DECLARE "
+              "DEFAULT DELAYED DELETE DESC DESCRIBE DETERMINISTIC DISTINCT DISTINCTROW DIV DOUBLE DROP DUAL EACH ELSE ELSEIF ENCLOSED "
+              "ESCAPED EXCEPT EXISTS EXIT EXPLAIN FALSE FETCH FLOAT FLOAT4 FLOAT8 FOR FORCE FOREIGN FROM FULLTEXT GENERATED GET GRANT GROUP "
+              "HAVING HIGH_PRIORITY HOUR_MICROSECOND HOUR_MINUTE HOUR_SECOND IF IGNORE IN INDEX INFILE INNER INOUT INSENSITIVE INSERT INT "
+              "INT1 INT2 INT3 INT4 INT8 INTEGER INTERSECT INTERVAL INTO IS ITERATE JOIN KEY KEYS KILL LEADING LEAVE LEFT LIKE LIMIT LINES "
+              "LOAD LOCALTIME LOCALTIMESTAMP LOCK LONG LONGBLOB LONGTEXT LOOP LOW_PRIORITY MATCH MAXVALUE MEDIUMBLOB MEDIUMINT MEDIUMTEXT "
+              "MIDDLEINT MINUTE_MICROSECOND MINUTE_SECOND MOD MODIFIES NATURAL NOT NO_WRITE_TO_BINLOG NULL NUMERIC ON OPTIMIZE OPTION "
+              "OPTIONALLY OR ORDER OUT OUTER OUTFILE OVER PARTITION PRECISION PRIMARY PROCEDURE PURGE RANGE READ READS REAL RECURSIVE "
+              "REFERENCES REGEXP RELEASE RENAME REPEAT REPLACE REQUIRE RESIGNAL RESTRICT RETURN REVOKE RIGHT RLIKE ROWS SCHEMA SCHEMAS "
+              "SECOND_MICROSECOND SELECT SENSITIVE SEPARATOR SET SHOW SIGNAL SMALLINT SPATIAL SPECIFIC SQL SQLEXCEPTION SQLSTATE SQLWARNING "
+              "SQL_BIG_RESULT SQL_CALC_FOUND_ROWS SQL_SMALL_RESULT SSL STARTING STRAIGHT_JOIN TABLE TERMINATED THEN TINYBLOB TINYINT "
+              "TINYTEXT TO TRAILING TRIGGER TRUE UNDO UNION UNIQUE UNLOCK UNSIGNED UPDATE USAGE USE USING UTC_DATE UTC_TIME UTC_TIMESTAMP "
+              "VALUES VARBINARY VARCHAR VARCHARACTER VARYING WHEN WHERE WHILE WITH WRITE XOR YEAR_MONTH ZEROFILL"),
+    "sqlserver": ("ADD ALL ALTER AND ANY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY CASCADE CASE CHECK CHECKPOINT CLOSE "
+              "CLUSTERED COALESCE COLLATE COLUMN COMMIT COMPUTE CONSTRAINT CONTAINS CONTAINSTABLE CONTINUE CONVERT CREATE CROSS CURRENT "
+              "CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DBCC DEALLOCATE DECLARE DEFAULT DELETE DENY DESC "
+              "DISTINCT DISTRIBUTED DOUBLE DROP ELSE END ERRLVL ESCAPE EXCEPT EXEC EXECUTE EXISTS EXIT EXTERNAL FETCH FILE FILLFACTOR FOR "
+              "FOREIGN FREETEXT FREETEXTTABLE FROM FULL FUNCTION GOTO GRANT GROUP HAVING HOLDLOCK IDENTITY IDENTITYCOL IDENTITY_INSERT IF IN "
+              "INDEX INNER INSERT INTERSECT INTO IS JOIN KEY KILL LEFT LIKE LINENO MERGE NATIONAL NOCHECK NONCLUSTERED NOT NULL NULLIF OF "
+              "OFF OFFSETS ON OPEN OPENDATASOURCE OPENQUERY OPENROWSET OPENXML OPTION OR ORDER OUTER OVER PERCENT PLAN PRIMARY PRINT PROC "
+              "PROCEDURE PUBLIC RAISERROR READ READTEXT RECONFIGURE REFERENCES REPLICATION RESTORE RESTRICT RETURN REVOKE RIGHT ROLLBACK "
+              "ROWCOUNT ROWGUIDCOL RULE SAVE SCHEMA SELECT SESSION_USER SET SETUSER SHUTDOWN SOME STATISTICS SYSTEM_USER TABLE TABLESAMPLE "
+              "TEXTSIZE THEN TO TOP TRAN TRANSACTION TRIGGER TRUNCATE TSEQUAL UNION UNIQUE UPDATE UPDATETEXT USE USER VALUES VARYING VIEW "
+              "WAITFOR WHEN WHERE WHILE WITH WRITETEXT"),
+    "hsql": ("ALL AND ANY AS AT BETWEEN BOTH BY CALL CASE CAST CHECK COALESCE CONSTRAINT CONVERT CORRESPONDING CREATE CROSS CUBE DEFAULT "
+              "DISTINCT DO DROP ELSE EVERY EXCEPT EXISTS FETCH FOR FOREIGN FROM FULL GRANT GROUP GROUPING HAVING IN INNER INTERSECT INTO IS "
+              "JOIN LEADING LEFT LIKE NATURAL NOT NULLIF ON OR ORDER OUTER PRIMARY REFERENCES RIGHT ROLLUP SELECT SET SOME SUM TABLE THEN TO "
+              "TRAILING TRIGGER UNION UNIQUE USING VALUES WHEN WHERE WITH"),
+    "derby": ("ADD ALL ALLOCATE ALTER AND ANY ARE AS ASC ASSERTION AT AUTHORIZATION AVG BEGIN BETWEEN BIGINT BIT BOOLEAN BOTH BY CALL "
+              "CASCADE CASCADED CASE CAST CHAR CHARACTER CHARACTER_LENGTH CHECK CLOSE COALESCE COLLATE COLLATION COLUMN COMMIT CONNECT "
+              "CONNECTION CONSTRAINT CONSTRAINTS CONTINUE CONVERT CORRESPONDING CREATE CROSS CURRENT CURRENT_DATE CURRENT_ROLE CURRENT_TIME "
+              "CURRENT_TIMESTAMP CURRENT_USER CURSOR DEALLOCATE DEC DECIMAL DECLARE DEFAULT DEFERRABLE DEFERRED DEFINER DELETE DESC DESCRIBE "
+              "DETERMINISTIC DIAGNOSTICS DISCONNECT DISTINCT DOUBLE DROP ELSE END ESCAPE EXCEPT EXCEPTION EXEC EXECUTE EXISTS EXPLAIN "
+              "EXTERNAL FALSE FETCH FIRST FLOAT FOR FOREIGN FOUND FROM FULL FUNCTION GET GETCURRENTCONNECTION GLOBAL GO GOTO GRANT GROUP "
+              "HAVING HOUR IDENTITY IMMEDIATE IN INDICATOR INITIALLY INNER INOUT INPUT INSENSITIVE INSERT INT INTEGER INTERSECT INTO INVOKER "
+              "IS ISOLATION JOIN KEY LAST LEADING LEFT LIKE LOWER LTRIM MATCH MAX MIN MINUTE NATIONAL NATURAL NCHAR NEXT NO NONE NOT NULL "
+              "NULLIF NUMERIC NVARCHAR OF ON ONLY OPEN OPTION OR ORDER OUT OUTER OUTPUT OVER OVERLAPS PAD PARTIAL PREPARE PRESERVE PRIMARY "
+              "PRIOR PRIVILEGES PROCEDURE PUBLIC READ REAL REFERENCES RELATIVE RESTRICT REVOKE RIGHT ROLLBACK ROWS ROW_NUMBER RTRIM SCHEMA "
+              "SCROLL SECOND SELECT SESSION_USER SET SMALLINT SOME SPACE SQL SQLCODE SQLERROR SQLSTATE SUBSTR SUBSTRING SUM SYSTEM_USER "
+              "TABLE TEMPORARY TIMEZONE_HOUR TIMEZONE_MINUTE TO TRAILING TRANSACTION TRANSLATE TRANSLATION TRIM TRUE UNION UNIQUE UNKNOWN "
+              "UPDATE UPPER USER USING VALUES VARCHAR VARYING VIEW WHENEVER WHERE WINDOW WITH WORK WRITE XML XMLEXISTS XMLPARSE XMLQUERY "
+              "XMLSERIALIZE YEAR"),
+}
+
+
+class _ClassIndex:
+    """The classes of the project by simple name: what they extend, and whether OpenJPA stores an attribute of that type."""
+
+    def __init__(self, root: Path):
+        self.info: dict[str, tuple[str, list[str], str | None]] = {}   # name -> (class|enum|interface, supertypes, superclass)
+        self.kinds = _persistent_kinds(root)
+        for p in java_sources(root, main_only=True):
+            t = read(p) or ""
+            if not re.search(r"\b(?:class|enum|interface|record)\b", t):
+                continue
+            for m in re.finditer(r"\b(class|enum|interface|record)\s+(\w+)([^{};]*)\{", java_code_mask(t)):
+                rest, before = m.group(3), None
+                while before != rest:                 # generic parameters, the components of a record
+                    before, rest = rest, re.sub(r"<[^<>]*>|\([^()]*\)", " ", rest)
+                supers = re.sub(r"\b(?:extends|implements|permits)\b", ",", rest)
+                parent = re.match(r"\s*extends\s+([\w.]+)", rest) if m.group(1) == "class" else None
+                self.info[m.group(2)] = (m.group(1), [x.strip().rsplit(".", 1)[-1] for x in supers.split(",") if x.strip()],
+                                         parent.group(1).rsplit(".", 1)[-1] if parent else None)
+
+    def serializable(self, name: str, seen: frozenset = frozenset()) -> bool | None:
+        """None: a type of a library, it cannot be told."""
+        if name in ("Serializable", "Externalizable"):
+            return True
+        if name not in self.info:
+            return False if name in _NOT_SERIALIZABLE else True if name in _SERIALIZABLE else None
+        if self.info[name][0] == "enum":
+            return True
+        found = [self.serializable(x, seen | {name}) for x in self.info[name][1] if x not in seen]
+        return True if True in found else None if None in found else False
+
+    def stored(self, typ: str) -> bool | None:
+        bare = re.sub(r"\s", "", typ)
+        simple = re.sub(r"[<\[].*", "", bare).rsplit(".", 1)[-1]
+        if bare.endswith("[]") or self.kinds.get(simple) == "embeddable":
+            return True
+        return self.serializable(simple)
+
+
+def _original_text(root: Path, p: Path, cache: dict) -> str | None:
+    """The file as it was before the migration (None: it did not exist, or there is no Git repository)."""
+    if None not in cache:
+        cache[None] = migration_base(root) or ""
+    if p not in cache:
+        r = git_run(root, "show", f"{cache[None]}:{rel(p, root)}") if cache[None] else None
+        cache[p] = r.stdout if r and r.returncode == 0 else None
+    return cache[p]
+
+
+def fix_unmapped_attributes(root: Path) -> tuple[list[str], list[str]]:
+    """Attributes OpenJPA does not store and Hibernate takes for columns - or does not start because of them: final fields, fields and
+    getters without an annotation whose type is not Serializable (List, Map, Logger, another entity, ...), getters without a setter.
+    They become @Transient. Attributes stored in another format than Hibernate's (UUID, Instant, Locale, ...) get a converter."""
+    if read_state(root).get("openjpa_attributes") or not any(_MANAGED_ANN_RX.search(read(p) or "") for p in java_sources(root, main_only=True)):
+        return [], []
+    changes, todo, index, prop, base = [], [], _ClassIndex(root), _property_access_classes(root), {}
+    place, used = _semantics_location(root), set()
+    done: dict[Path, list] = {}
+    imports: dict[Path, set] = {}
+    for p, t, mask, head, name in _managed_classes(root):
+        parts = _class_parts(t, mask, name)
+        if not parts or re.search(_AT + r"(?:Access)\b", head):
+            continue
+        old, members = None, []
+        generics = re.search(rf"\bclass\s+{name}\s*<([^{{]*?)>", mask)
+        variables = set(re.findall(r"(?:^|,)\s*(\w+)", generics.group(1))) if generics else set()
+        if name in prop:
+            setters = {m["name"][3:] for m in parts["methods"] if m["name"].startswith("set")}
+            inherited = index.info.get(name, ("", [], None))[2] is not None       # the setter may be there
+            lombok = re.search(_AT + r"(?:Data|Setter)\b", head)
+            fields = {f["var"]: f for f in parts["fields"]}
+            for m in parts["methods"]:
+                gm = re.fullmatch(r"(?:get|is)([A-Z]\w*)", m["name"])
+                tm = re.search(r"([\w.]+(?:\s*<[^()]*>)?(?:\s*\[\s*\])*)\s+" + re.escape(m["name"]) + r"\s*\(\s*\)", m["head"]) if gm else None
+                if not tm or tm.group(1) == "void" or re.search(r"\b(?:static|private)\b", m["head"][:tm.start(1)]) or _PERSISTENCE_MARK_RX.search(m["ann"]) \
+                        or inherited and re.search(_AT + r"Override\b", m["ann"]) or m["name"].startswith("is") and tm.group(1) not in ("boolean", "Boolean"):
+                    continue
+                attr = gm.group(1)[:1].lower() + gm.group(1)[1:]
+                missing = gm.group(1) not in setters and not inherited and not lombok and not (attr in fields and re.search(_AT + r"Setter\b", fields[attr]["ann"]))
+                members.append((tm.group(1), m["name"] + "()", m["decl"], "it has no setter" if missing else None, m["ann"]))
+        else:
+            for f in parts["fields"]:
+                if not re.search(r"\b(?:static|transient)\b", f["mods"]):
+                    members.append((f["type"], f["var"], f["decl"], "it is final" if re.search(r"\bfinal\b", f["mods"]) else None, f["ann"]))
+        for typ, var, at, why, ann in members:
+            bare = re.sub(r"\s", "", typ)
+            simple, array = re.sub(r"[<\[].*", "", bare).rsplit(".", 1)[-1], bare.endswith("[]")
+            plain = not _PERSISTENCE_MARK_RX.search(ann)
+            stored = True if simple in variables else index.stored(typ)
+            convert = None
+            if not why and simple not in variables and not _PERSISTENCE_MARK_RX.search(re.sub(_AT + r"(?:Column|Basic)\b", "", ann)):
+                if array and not re.fullmatch(r"(?:byte|char|Byte|Character)\[\]", bare) or not array and simple not in index.info and (
+                        simple in _SERIALIZED_TYPES or simple == "Locale"):
+                    convert = bare
+            if plain and not why and stored and index.kinds.get(simple) == "entity":
+                todo.append(f"{rel(p, root)}: {name}.{var} refers to the entity {simple} without @ManyToOne/@OneToOne - OpenJPA stored a serialized copy "
+                            f"only it can read: map it as a reference (or @Transient) and convert the existing column")
+            if not convert and not (plain and (why or stored is False)):
+                continue
+            if old is None:
+                old = _original_text(root, p, base) or ""
+            word = var.rstrip("()")
+            if old and not re.search(rf"\b{re.escape(word)}\b", java_code_mask(old)):
+                continue                              # added since: written for Hibernate
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+            if convert:
+                if not place:
+                    continue
+                own = (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask) or [None, ""])[1]
+                inner = "Of" + simple[:1].upper() + simple[1:] + "Array" * bare.count("[]")
+                fq = next((x for x in re.findall(r"\bimport\s+([\w.]+)\s*;", mask) if x.endswith("." + simple)), None) or _SERIALIZED_TYPES.get(simple) or (
+                    "java.util.Locale" if simple == "Locale" else f"{own}.{simple}" if simple in index.info else None)
+                used.add((inner, re.sub(r"(?:[\w.]+\.)?(\w+)((?:\[\])*)$", r"\1\2", bare.split("<")[0]) if simple != "Class" else "Class<?>", fq))
+                done.setdefault(p, []).append((at, at, f"@Convert(converter = SerializedAttributes.{inner}.class)\n{ind}"))
+                imports.setdefault(p, set()).add(persistence_pkg(t) + ".Convert")
+                if own != place[1]:
+                    imports[p].add(place[1] + ".SerializedAttributes")
+                changes.append(f"{rel(p, root)}: {name}.{var} ({typ}) through a converter - OpenJPA stored " + (
+                    "a Locale as en_US_, Hibernate writes en_US" if convert == "Locale" else "it as a serialized Java object, Hibernate expects a column type of its own"))
+            else:
+                done.setdefault(p, []).append((at, at, f"@Transient\n{ind}"))
+                imports.setdefault(p, set()).add(persistence_pkg(t) + ".Transient")
+                changes.append(f"{rel(p, root)}: {name}.{var} is @Transient - OpenJPA never stored it ({why or f'no annotation, and {simple} is not Serializable'}), "
+                               f"Hibernate takes it for a column")
+    for p, edits in done.items():
+        write_file(p, _with_imports(_apply_edits(read(p) or "", sorted(set(edits))), imports[p]))
+    if used:
+        place[0].mkdir(parents=True, exist_ok=True)
+        write_file(place[0] / "SerializedAttributes.java", _serialized_attributes(place[1], next(
+            persistence_pkg(read(p) or "") for p in done), used))
+        changes.append(f"{rel(place[0] / 'SerializedAttributes.java', root)}: converters for the format OpenJPA stored these attributes in")
+    if changes:
+        write_state(root, openjpa_attributes=True)
+    return changes, todo
+
+
+_LOCALE_CONVERTER = """
+    /** language_country_variant, also where a part is empty. */
+    @Converter
+    public static class OfLocale implements AttributeConverter<Locale, String> {
+
+        @Override
+        public String convertToDatabaseColumn(Locale value) {
+            return value == null ? null : value.getLanguage() + "_" + value.getCountry() + "_" + value.getVariant();
+        }
+
+        @Override
+        public Locale convertToEntityAttribute(String text) {
+            if (text == null) {
+                return null;
+            }
+            String[] parts = text.split("_", 3);
+            return new Locale(parts[0], parts.length > 1 ? parts[1] : "", parts.length > 2 ? parts[2] : "");
+        }
+    }
+"""
+_OBJECT_CONVERTER = """
+    @Converter
+    public static class {inner} implements AttributeConverter<{typ}, byte[]> {{
+
+        @Override
+        public byte[] convertToDatabaseColumn({typ} value) {{
+            return write(value);
+        }}
+
+        @Override
+        public {typ} convertToEntityAttribute(byte[] data) {{
+            return ({typ}) read(data);
+        }}
+    }}
+"""
+_OBJECT_FORMAT = """
+    private static byte[] write(Object value) {
+        if (value == null) {
+            return null;
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(value);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot serialize " + value.getClass().getName(), e);
+        }
+        return bytes.toByteArray();
+    }
+
+    private static Object read(byte[] data) {
+        if (data == null || data.length == 0) {
+            return null;
+        }
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(data))) {
+            return in.readObject();
+        } catch (IOException | ClassNotFoundException e) {
+            throw new IllegalStateException("Cannot read a serialized attribute", e);
+        }
+    }
+"""
+
+
+def _serialized_attributes(pkg: str, jpa: str, used: set) -> str:
+    """Source of the converters; used: {(class name, Java type, type to import)}."""
+    imports = {jpa + ".AttributeConverter", jpa + ".Converter"} | {fq for _, _, fq in used if fq and fq.rpartition(".")[0] not in (pkg, "java.lang", "")}
+    objects = any(typ != "Locale" for _, typ, _ in used)
+    if objects:
+        imports |= {"java.io." + x for x in ("ByteArrayInputStream", "ByteArrayOutputStream", "IOException", "ObjectInputStream", "ObjectOutputStream")}
+    body = "".join(_LOCALE_CONVERTER if typ == "Locale" else _OBJECT_CONVERTER.format(inner=inner, typ=typ) for inner, typ in sorted({x[:2] for x in used}))
+    return (f"package {pkg};\n\n" + "".join(f"import {x};\n" for x in sorted(imports)) +
+            "\n/** Attributes in the format OpenJPA stored them in: serialized Java objects, locales as language_country_variant. */\n"
+            "public final class SerializedAttributes {\n\n    private SerializedAttributes() {\n    }\n" + body + (_OBJECT_FORMAT if objects else "") + "}\n")
+
+
+def fix_invalid_column_names(root: Path) -> tuple[list[str], list[str]]:
+    """Columns named like an SQL keyword (`group`, `order`, `from`), by default or in @Column(name = ..): OpenJPA appends a 0 where the
+    database does not take the name unquoted (GROUP0) - not on DB2, which takes them. With DB2 and tests on H2 the name is quoted instead:
+    H2 does not take it unquoted, for DB2 it is the same column."""
+    if read_state(root).get("openjpa_column_names"):
+        return [], []
+    db, changes = _openjpa_database(root), []
+    h2 = any(re.search(r"com\.h2database|jdbc:h2:", read(p) or "") for p in walk(root) if p.suffix in (".xml", ".gradle", ".kts", ".toml", ".properties", ".yml", ".yaml"))
+    words = set(_INVALID_COLUMNS["h2" if db == "db2" and h2 else db or ""].split()) if db in _INVALID_COLUMNS or db == "db2" and h2 else set()
+    if not words:
+        return [], []
+    new_name = (lambda n: f'\\"{n.upper()}\\"') if db == "db2" else (lambda n: n + "0")
+    prop, base = _property_access_classes(root), {}
+    for p in sorted({x[0] for x in _managed_classes(root)}):
+        t = read(p) or ""
+        mask, edits, imports, what, old = java_code_mask(t), [], set(), [], _original_text(root, p, base)
+        for ann in ("Column", "JoinColumn", "PrimaryKeyJoinColumn", "OrderColumn", "MapKeyColumn", "DiscriminatorColumn"):
+            for a, b, args in annotation_spans(t, ann):
+                m = re.search(r'\bname\s*=\s*"(\w+)"', args or "") if mask[a] == "@" else None
+                if m and m.group(1).upper() in words and (old is None or m.group(1) in old):
+                    o = t.index("(", a) + 1
+                    edits.append((o + m.start(1), o + m.end(1), new_name(m.group(1))))
+                    what.append(f"{m.group(1)} -> {new_name(m.group(1))}")
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _MANAGED_ANN_RX.search(head) else None
+            members = [] if not parts else [(f["var"], f["ann"], f["decl"], f["mods"]) for f in parts["fields"]] if name not in prop else [
+                (m["name"][3:4].lower() + m["name"][4:], m["ann"], m["decl"], "")
+                for m in parts["methods"] if re.match("get[A-Z]", m["name"])]
+            for var, ann, at, mods in members:
+                if var.upper() not in words or re.search(r"\b(?:static|transient)\b", mods) or old and var not in old or re.search(
+                        _AT + r"(?:Transient|ManyToOne|OneToOne|OneToMany|ManyToMany|ElementCollection|Embedded|EmbeddedId|JoinColumn|Formula)\b", ann):
+                    continue
+                cm = next(annotation_spans(ann, "Column"), None)
+                if cm and ann_attr(cm[2], "name") is not None:
+                    continue
+                if cm:
+                    a, b, args = [x for x in annotation_spans(t[:at], "Column")][-1]
+                    edits.append((a, b, _add_ann_attr(t[a:b], 0, b - a, args, f'name = "{new_name(var)}"')))
+                else:
+                    ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+                    edits.append((at, at, f'@Column(name = "{new_name(var)}")\n{ind}'))
+                    imports.add(persistence_pkg(t) + ".Column")
+                what.append(f"{var} -> {new_name(var)}")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+            changes.append(f"{rel(p, root)}: column {', '.join(dict.fromkeys(what))}".replace('\\"', '"') + (
+                " - a keyword H2 only takes quoted (DB2: the same column)" if db == "db2" else " - OpenJPA appends a 0 to names the database does not take"))
+    if changes:
+        write_state(root, openjpa_column_names=True)
+    return changes, []
+
+
+def fix_concrete_collections(root: Path) -> tuple[list[str], list[str]]:
+    """Associations declared as ArrayList, HashSet, TreeSet, ...: OpenJPA makes a proxy of that class, Hibernate only knows its own List and
+    Set (5.6 does not start, 6/7 fail when an object is loaded). The attribute, its getter and setter take the interface; sorted
+    collections say how they are sorted."""
+    changes, todo, renamed = [], [], {}
+    for p in sorted({x[0] for x in _managed_classes(root)}):
+        t = read(p) or ""
+        if not re.search(r"\b(?:" + "|".join(_CONCRETE_COLLECTIONS) + r"|SortedSet|SortedMap)\s*<", t):
+            continue
+        mask, edits, imports = java_code_mask(t), [], set()
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _MANAGED_ANN_RX.search(head) else None
+            on_getter = {m["name"]: m for m in parts["methods"] if m["name"].startswith("get")} if parts else {}
+            for f in parts["fields"] if parts else ():
+                tm = re.match(r"((?:java\.util\.)?(\w+))\s*<", f["type"])
+                getter = on_getter.get("get" + f["var"][:1].upper() + f["var"][1:])
+                ann = f["ann"] + (t[getter["start"]:getter["decl"]] if getter else "")
+                if not tm or tm.group(2) not in {**_CONCRETE_COLLECTIONS, "SortedSet": 1, "SortedMap": 1} or not re.search(
+                        _AT + r"(?:ElementCollection|OneToMany|ManyToMany)\b", ann):
+                    continue
+                old = tm.group(2)
+                new = _CONCRETE_COLLECTIONS.get(old, old)
+                at = f["decl"] + len(re.match(r"(?:\w+\s+)*?(?=(?:java\.util\.)?" + old + r"\s*<)", mask[f["decl"]:]).group(0)) if new != old else None
+                if at is not None:
+                    edits.append((at + len(tm.group(1)) - len(old), at + len(tm.group(1)), new))
+                    imports.add(f"java.util.{new}")
+                    for m in parts["methods"]:
+                        up = f["var"][:1].upper() + f["var"][1:]
+                        if m["name"] == "get" + up or m["name"] == "set" + up:
+                            stop = mask.index("{", m["decl"]) if m["open"] is None else m["open"]
+                            for x in re.finditer(rf"\b{old}(?=\s*<)", mask[m["decl"]:stop]):
+                                edits.append((m["decl"] + x.start(), m["decl"] + x.end(), new))
+                    renamed.setdefault("get" + f["var"][:1].upper() + f["var"][1:], (old, new))
+                    changes.append(f"{rel(p, root)}: {name}.{f['var']} is a {new}, not a {old} - Hibernate puts its own collection there")
+                if new.startswith("Sorted") and not re.search(_AT + r"(?:SortNatural|SortComparator|OrderBy|Sort)\b", ann):
+                    if re.search(r"new\s+Tree(?:Set|Map)\s*(?:<[^()]*>)?\s*\(\s*[^)\s]", t[f["decl"]:f["end"]]):
+                        todo.append(f"{rel(p, root)}: {name}.{f['var']} is sorted by a Comparator of the code - name its class with @SortComparator(..), "
+                                    f"Hibernate does not start without it")
+                        continue
+                    place = getter["decl"] if getter and re.search(_AT + r"(?:ElementCollection|OneToMany|ManyToMany)\b", getter["ann"]) else f["decl"]
+                    ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, place) + 1:]).group(0)
+                    edits.append((place, place, f"@SortNatural\n{ind}"))
+                    imports.add("org.hibernate.annotations.SortNatural")
+                    changes.append(f"{rel(p, root)}: {name}.{f['var']} has @SortNatural - Hibernate does not start with a sorted collection that does not say so")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    for p in java_sources(root) if renamed else ():
+        t = read(p) or ""
+        if not any(g in t for g in renamed):
+            continue
+        mask, edits, imports = java_code_mask(t), [], set()
+        for m in re.finditer(r"\b(" + "|".join(_CONCRETE_COLLECTIONS) + r")(?=\s*<[^;={}]*>\s+\w+\s*=\s*[^;={}]*?\.\s*(get\w+)\s*\(\s*\)\s*;)", mask):
+            if renamed.get(m.group(2), ("",))[0] == m.group(1):
+                edits.append((m.start(1), m.end(1), renamed[m.group(2)][1]))
+                imports.add("java.util." + renamed[m.group(2)][1])
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    return changes, todo
+
+
+def fix_secondary_rows(root: Path) -> tuple[list[str], list[str]]:
+    """@SecondaryTable: OpenJPA writes the row of the second table with every entity. Hibernate leaves it out while all its columns are
+    null, and 5.6 takes an existing row without values for a missing one: a second INSERT, a duplicate key."""
+    changes = []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if "@SecondaryTable" not in t and "persistence.SecondaryTable" not in t:
+            continue
+        mask, edits, imports, old = java_code_mask(t), [], set(), persistence_pkg(t).startswith("javax")
+        for head, name, start in _annotated_classes(mask):
+            text = t[start:start + len(head)]
+            tables = [ann_attr(x[2], "name") for x in annotation_spans(text, "SecondaryTable")]
+            legacy = [x for x in annotation_spans(text, "Table") if x[2] and "appliesTo" in x[2]]
+            wrapper = next(annotation_spans(text, "Tables"), None) if not old and len(legacy) > 1 else None
+            if wrapper and re.fullmatch(r"\s*\{?(?:[^{}@]*@[\w.]*Table\s*\(\s*appliesTo\s*=\s*\"[^\"]+\"\s*,\s*optional\s*=\s*false\s*\))+\s*\}?\s*", wrapper[2] or ""):
+                edits.append((start + wrapper[0], start + wrapper[1], "@SecondaryRows({" + ", ".join(
+                    f"@SecondaryRow(table = {ann_attr(x[2], 'appliesTo')}, optional = false)" for x in legacy) + "})"))
+                imports |= {"org.hibernate.annotations.SecondaryRow", "org.hibernate.annotations.SecondaryRows"}
+            elif not old:
+                for a, b, args in legacy:              # org.hibernate.annotations.Table is gone in Hibernate 7
+                    if re.fullmatch(r"\s*appliesTo\s*=\s*\"[^\"]+\"\s*,\s*optional\s*=\s*false\s*", args):
+                        edits.append((start + a, start + b, f"@SecondaryRow(table = {ann_attr(args, 'appliesTo')}, optional = false)"))
+                        imports.add("org.hibernate.annotations.SecondaryRow")
+            done = {ann_attr(x[2], "appliesTo") for x in legacy} | {ann_attr(x[2], "table") for x in annotation_spans(text, "SecondaryRow")}
+            missing = [x for x in tables if x and x not in done]
+            if not missing or not old and re.search(_AT + r"SecondaryRows?\b", text):
+                continue
+            at = start + len(head) - len(head.lstrip()) if head.strip() else start
+            at = next((start + x[0] for x in annotation_spans(text, "SecondaryTable")), at)
+            outer = _open_paren_around(mask, at)
+            if outer is not None:                      # inside @SecondaryTables({..})
+                at = mask.rfind("@", start, outer)
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+            rows = [f"@org.hibernate.annotations.Table(appliesTo = {x}, optional = false)" if old else f"@SecondaryRow(table = {x}, optional = false)"
+                    for x in missing]
+            if old and len(rows) > 1:
+                rows = ["@org.hibernate.annotations.Tables({" + ", ".join(rows) + "})"]
+            if not old:
+                imports.add("org.hibernate.annotations.SecondaryRow")
+            edits.append((at, at, "".join(f"{x}\n{ind}" for x in rows)))
+            changes.append(f"{rel(p, root)}: {name}: the row in {', '.join(missing)} is always written, as OpenJPA did (Hibernate leaves it out while "
+                           f"all its columns are null)")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(set(edits))), imports))
+    return changes, []
+
+
+_UUID_GENERATOR = """package {pkg};
+
+import java.util.Locale;
+import java.util.UUID;
+import org.hibernate.engine.spi.SharedSessionContractImplementor;
+import org.hibernate.id.IdentifierGenerator;
+
+/** Ids like OpenJPA's generator "uuid-hex": 32 hexadecimal digits in upper case. */
+public class UuidHexGenerator implements IdentifierGenerator {{
+
+    private static final long serialVersionUID = 1L;
+
+    @Override
+    public String generate(SharedSessionContractImplementor session, Object entity) {{
+        return UUID.randomUUID().toString().replace("-", "").toUpperCase(Locale.ROOT);
+    }}
+}}
+"""
+
+
+def fix_uuid_generators(root: Path) -> tuple[list[str], list[str]]:
+    """@GeneratedValue(generator = "uuid-hex"): generators OpenJPA knows by name. Hibernate looks for a sequence of that name."""
+    changes, todo, place = [], [], None
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if '"uuid-' not in t:
+            continue
+        mask, edits, imports = java_code_mask(t), [], set()
+        for a, b, args in annotation_spans(t, "GeneratedValue"):
+            gen = unquote_java(ann_attr(args, "generator")) if mask[a] == "@" else None
+            if not gen or not gen.startswith("uuid-") or re.search(r'\bname\s*=\s*"' + re.escape(gen) + '"', t):
+                continue
+            if gen not in ("uuid-hex", "uuid-type4-hex"):
+                todo.append(f"{rel(p, root)}: @GeneratedValue(generator = \"{gen}\") - an OpenJPA generator (16 characters with the bytes of a UUID) Hibernate "
+                            f"does not know: write an IdentifierGenerator for it, or use new ids of another form if nothing depends on it")
+                continue
+            place = place or _semantics_location(root)
+            if not place:
+                continue
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, a) + 1:]).group(0)
+            edits.append((a, b, f'@GeneratedValue(generator = "{gen}")\n{ind}@GenericGenerator(name = "{gen}", strategy = "{place[1]}.UuidHexGenerator")'))
+            imports.add("org.hibernate.annotations.GenericGenerator")
+            changes.append(f"{rel(p, root)}: ids of OpenJPA's generator {gen} come from the generated UuidHexGenerator (32 hexadecimal digits, as before)")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    if changes:
+        place[0].mkdir(parents=True, exist_ok=True)
+        write_file(place[0] / "UuidHexGenerator.java", _UUID_GENERATOR.format(pkg=place[1]))
+    return changes, todo
+
+
+_TRIMMED_ID = {5: """package {pkg};
+
+import org.hibernate.type.AbstractSingleColumnStandardBasicType;
+import org.hibernate.type.descriptor.WrapperOptions;
+import org.hibernate.type.descriptor.java.StringTypeDescriptor;
+import org.hibernate.type.descriptor.sql.VarcharTypeDescriptor;
+
+/**
+ * A String id in a CHAR(n) column. The database fills it with blanks: "A1" of find(..) and "A1      " of a foreign key are the same row.
+ * OpenJPA cuts these blanks off, for Hibernate they would be two entities.
+ */
+public class TrimmedIdType extends AbstractSingleColumnStandardBasicType<String> {{
+
+    private static final long serialVersionUID = 1L;
+
+    public TrimmedIdType() {{
+        super(VarcharTypeDescriptor.INSTANCE, new Descriptor());
+    }}
+
+    @Override
+    public String getName() {{
+        return "trimmed-id";
+    }}
+
+    private static String trim(String text) {{
+        int end = text == null ? 0 : text.length();
+        while (end > 0 && text.charAt(end - 1) == ' ') {{
+            end--;
+        }}
+        return text == null || end == text.length() ? text : text.substring(0, end);
+    }}
+
+    private static class Descriptor extends StringTypeDescriptor {{
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public <X> String wrap(X value, WrapperOptions options) {{
+            return trim(super.wrap(value, options));
+        }}
+
+        @Override
+        public boolean areEqual(String one, String another) {{
+            return one == null ? another == null : another != null && trim(one).equals(trim(another));
+        }}
+
+        @Override
+        public int extractHashCode(String value) {{
+            return trim(value).hashCode();
+        }}
+    }}
+}}
+""", 6: """package {pkg};
+
+import org.hibernate.type.descriptor.WrapperOptions;
+import org.hibernate.type.descriptor.java.StringJavaType;
+
+/**
+ * A String id in a CHAR(n) column. The database fills it with blanks: "A1" of find(..) and "A1      " of a foreign key are the same row.
+ * OpenJPA cuts these blanks off, for Hibernate they would be two entities.
+ */
+public class TrimmedIdType extends StringJavaType {{
+
+    private static final long serialVersionUID = 1L;
+
+    private static String trim(String text) {{
+        return text == null ? null : text.replaceFirst(" +$", "");
+    }}
+
+    @Override
+    public <X> String wrap(X value, WrapperOptions options) {{
+        return trim(super.wrap(value, options));
+    }}
+
+    @Override
+    public boolean useObjectEqualsHashCode() {{
+        return false;
+    }}
+
+    @Override
+    public boolean areEqual(String one, String another) {{
+        return one == null ? another == null : another != null && trim(one).equals(trim(another));
+    }}
+
+    @Override
+    public int extractHashCode(String value) {{
+        return trim(value).hashCode();
+    }}
+}}
+"""}
+
+
+def fix_char_ids(root: Path) -> tuple[list[str], list[str]]:
+    """@Id String in a CHAR(n) column: the database returns "A1      ". OpenJPA cuts the blanks off, Hibernate keeps them - find("A1") and the
+    foreign key of another row then are two entities for one row, a collection stays empty after find(..)."""
+    changes, todo, ddl, model, db, unknown = [], [], None, None, None, []
+    annotation = re.compile(r"@(?:org\.hibernate\.annotations\.)?(?:Type|JavaType)\s*\([^()]*\bTrimmedIdType\b[^()]*\)")
+    place, used, keys, below, files = None, None, None, None, {}
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not re.search(r"@(?:[\w.]+\.)?(?:Id|Embeddable)\b", t) or not re.search(r"\bString\b", t) or not _MANAGED_ANN_RX.search(t):
+            continue
+        five, edits, imports = persistence_pkg(t).startswith("javax"), [], set()
+        am = annotation.search(t)
+        if am:                                        # written by an earlier stage
+            place = place or _semantics_location(root)
+            used = (5 if five else 6, persistence_pkg(t))
+            if not five and "@JavaType(TrimmedIdType.class)" not in am.group(0) and place:
+                new = annotation.sub("@JavaType(TrimmedIdType.class)", t)
+                if not re.search(r"@Type\b", java_code_mask(new)):
+                    new = re.sub(r"(?m)^import org\.hibernate\.annotations\.Type;\n", "", new)
+                extra = set() if place[1] == (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", t) or [0, ""])[1] else {place[1] + ".TrimmedIdType"}
+                write_file(p, _with_imports(new, {"org.hibernate.annotations.JavaType"} | extra))
+                changes.append(f"{rel(p, root)}: @JavaType(TrimmedIdType.class) - the Hibernate 6 way to give an attribute its type")
+            continue
+        if read_state(root).get("openjpa_char_ids"):
+            continue
+        mask = java_code_mask(t)
+        model = model or EntityModel(root)
+        for head, name, _ in _annotated_classes(mask):
+            parts = _class_parts(t, mask, name) if _MANAGED_ANN_RX.search(head) else None
+            embedded = bool(re.search(_AT + r"Embeddable\b", head))
+            if embedded:                               # only the classes used as @EmbeddedId
+                keys = {m.group(1) for q in java_sources(root, main_only=True) if "@EmbeddedId" in (read(q) or "") for m in re.finditer(
+                    r"@EmbeddedId\b(?:\s*@[\w.]+(?:\([^()]*\))?)*\s*(?:(?:private|protected|public|final)\s+)*(?:\w+\.)*(\w+)", read(q) or "")} if keys is None else keys
+                if name not in keys:
+                    continue
+            ids = [(f["ann"], f["type"], f["decl"], f["var"]) for f in parts["fields"] if embedded and "static" not in f["mods"] or re.search(_AT + r"Id\b", f["ann"])] + [
+                (t[m["start"]:m["decl"]], (re.search(r"([\w.]+)\s+\w+\s*\(", m["head"]) or [0, ""])[1], m["decl"], m["name"]) for m in parts["methods"]
+                if re.search(_AT + r"Id\b", m["ann"])] if parts else []
+            for ann, typ, at, var in ids:
+                if typ not in ("String", "java.lang.String") or re.search(_AT + r"(?:GeneratedValue|Type|JavaType|Lob|Convert|Transient)\b", ann):
+                    continue
+                col = next((x[2] for x in annotation_spans(ann, "Column")), None)
+                definition = unquote_java(ann_attr(col, "columnDefinition")) if col else None
+                if definition:
+                    fixed = bool(re.match(r"\s*(?:N?CHAR(?:ACTER)?|GRAPHIC)\b(?!\s+(?:VARYING|LARGE))\s*(?!\(\s*1\s*\))", definition, re.I))
+                else:
+                    ddl = _ddl_columns(root) if ddl is None else ddl
+                    column = ((unquote_java(ann_attr(col, "name")) if col else None) or var).strip('"').upper()
+                    kinds = set()
+                    if below is None:
+                        below, files = {}, {q.stem: q for q in java_sources(root, main_only=True)} if ddl else {}
+                        for c in model.fields if ddl else ():
+                            for a in _ancestors(model, c):
+                                below.setdefault(a, []).append(c)
+                    for c in [name] + below.get(name, []) if ddl else ():
+                        source = read(files[c]) if c in files else None
+                        table = (_table_name(source, c) if source else c).strip('"').rsplit(".", 1)[-1].upper()
+                        kinds |= {str(v) for k, cols in ddl.items() if k.upper().rsplit(".", 1)[-1] == table for n, v in cols.items() if n.upper() == column}
+                    if kinds:
+                        fixed = any(re.match(r"\s*(?:N?CHAR(?:ACTER)?|GRAPHIC)\b(?!\s+(?:VARYING|LARGE))\s*(?!\(\s*1\s*\))", k, re.I) for k in kinds)
+                    else:
+                        db = db or _openjpa_database(root) or "?"
+                        fixed = db in ("db2", "oracle")
+                        if fixed:
+                            unknown.append(f"{name}.{var}")
+                place = place or _semantics_location(root)
+                if not fixed or not place:
+                    continue
+                ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+                edits.append((at, at, f'@Type(type = "{place[1]}.TrimmedIdType")\n{ind}' if five else f"@JavaType(TrimmedIdType.class)\n{ind}"))
+                imports.add("org.hibernate.annotations." + ("Type" if five else "JavaType"))
+                if not five and place[1] != (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask) or [0, ""])[1]:
+                    imports.add(place[1] + ".TrimmedIdType")
+                used = (5 if five else 6, persistence_pkg(t))
+                changes.append(f"{rel(p, root)}: {name}.{var} has the type TrimmedIdType - the blanks of a CHAR(n) key are cut off, as OpenJPA did; with them "
+                               f"Hibernate has two entities for one row")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), imports))
+    if used and place:
+        f, text = place[0] / "TrimmedIdType.java", _TRIMMED_ID[used[0]].format(pkg=place[1])
+        if (read(f) if f.exists() else None) != text:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            write_file(f, text)
+            changes.append(f"{rel(f, root)}: type for String ids in CHAR(n) columns")
+    if unknown:
+        changes.append(f"String ids whose column type is not in the sources: {', '.join(unknown)} - TrimmedIdType can go from those in a VARCHAR column")
+    if changes and not read_state(root).get("openjpa_char_ids"):
+        write_state(root, openjpa_char_ids=True)
+    return changes, todo
+
+
+def _ancestors(model: "EntityModel", cls: str) -> set[str]:
+    out = set()
+    while (cls := model.parent.get(cls)) and cls not in out:
+        out.add(cls)
+    return out
+
+
+def fix_nested_entity_tables(root: Path) -> tuple[list[str], list[str]]:
+    """An entity nested in another class: OpenJPA's table is called Outer$Inner."""
+    changes = []
+    if read_state(root).get("openjpa_nested_tables"):
+        return [], []
+    for p in java_sources(root, main_only=True):
+        t = read(p) or ""
+        if not _MANAGED_ANN_RX.search(t):
+            continue
+        mask, edits = java_code_mask(t), []
+        for head, name, start in _annotated_classes(mask):
+            m = re.search(_AT + r"Entity\b", head)
+            if not m or re.search(_AT + r"Table\b", head) or re.match(r"\s*\(\s*name", mask[start + m.end():start + m.end() + 40]):
+                continue
+            outer, at, depth = [], start + m.start(), 0
+            for at in range(at - 1, -1, -1):
+                depth += (mask[at] == "}") - (mask[at] == "{")
+                if depth >= 0:
+                    continue
+                depth = 0
+                cm = list(re.finditer(r"\b(?:class|interface|enum)\s+(\w+)[^;{}]*$", mask[:at]))
+                if not cm:
+                    break
+                outer.insert(0, cm[-1].group(1))
+            if not outer or re.search(_AT + r"Inheritance\b", head) or re.search(rf"\bclass\s+{name}\b[^{{]*\bextends\b", mask):
+                continue
+            at = start + m.start()
+            ind = re.match(r"[ \t]*", t[t.rfind("\n", 0, at) + 1:]).group(0)
+            table = "$".join(outer + [name])
+            edits.append((at, at, f'@Table(name = "\\"{table}\\"")\n{ind}'))
+            changes.append(f"{rel(p, root)}: {name} names its table {table} - what OpenJPA calls the table of a nested class")
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, edits), {persistence_pkg(t) + ".Table"}))
+    if changes:
+        write_state(root, openjpa_nested_tables=True)
+    return changes, []
+
+
+_JPA_CONNECTION = """package {pkg};
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import {ns}.persistence.EntityManager;
+import org.hibernate.Session;
+
+/**
+ * The JDBC connection of an EntityManager's transaction, as OpenJPA's em.unwrap(Connection.class) gives it: close() leaves the connection
+ * to the EntityManager, which goes on working with it.
+ */
+public final class JpaConnection {{
+
+    private JpaConnection() {{
+    }}
+
+    public static Connection of(EntityManager em) {{
+        Connection connection = em.unwrap(Session.class).doReturningWork(c -> c);
+        return (Connection) Proxy.newProxyInstance(JpaConnection.class.getClassLoader(), new Class<?>[] {{Connection.class}}, (proxy, method, args) -> {{
+            if (method.getName().equals("close")) {{
+                return null;
+            }}
+            try {{
+                return method.invoke(connection, args);
+            }} catch (InvocationTargetException e) {{
+                throw e.getCause();
+            }}
+        }});
+    }}
+}}
+"""
+
+
+def fix_jdbc_connections(root: Path) -> tuple[list[str], list[str]]:
+    """em.unwrap(Connection.class) and OpenJPAEntityManager.getConnection(): Hibernate does not unwrap a Connection. The code often closes
+    it - with OpenJPA that ends only its use."""
+    changes, place = [], None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\bConnection\.class\b|\bgetConnection\s*\(\s*\)", t) or not re.search(r"\b(?:EntityManager|Session)\b", t):
+            continue
+        mask, edits = java_code_mask(t), []
+        for m in re.finditer(r"(?:\(\s*(?:java\.sql\.)?Connection\s*\)\s*)?(?<![\w.])((?:this\s*\.\s*)?(\w+)(\s*\(\s*\))?)\s*\.\s*(?:unwrap\s*\(\s*(?:java\.sql\.)?Connection\.class\s*\)|"
+                             r"(unwrap\s*\(\s*Session\.class\s*\)\s*\.\s*)?getConnection\s*\(\s*\))", mask):
+            declared = re.search(r"\b(EntityManager|Session)\s+" + m.group(2) + (r"\s*\(" if m.group(3) else r"\b(?!\s*\()"), mask)
+            if m.group(4) or declared and ("unwrap" in m.group(0) or declared.group(1) == "Session"):
+                edits.append((m.start(), m.end(), f"JpaConnection.of({m.group(1)})"))
+        if not edits:
+            continue
+        place = place or _semantics_location(root)
+        if not place:
+            break
+        own = (re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", mask) or [None, ""])[1]
+        write_file(p, _with_imports(_apply_edits(t, edits), set() if own == place[1] else {place[1] + ".JpaConnection"}))
+        f = place[0] / "JpaConnection.java"
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            write_file(f, _JPA_CONNECTION.format(pkg=place[1], ns=persistence_pkg(t).split(".")[0]))
+        changes.append(f"{rel(p, root)}: the JDBC connection of the EntityManager comes from JpaConnection.of(..) - Hibernate does not unwrap a Connection")
+    return changes, []
+
+
+def fix_collection_casts(root: Path) -> tuple[list[str], list[str]]:
+    """(ArrayList<X>) entity.getXs(): OpenJPA's collections extend ArrayList, HashSet, ...; Hibernate's do not (ClassCastException). A copy
+    does where the code only reads it."""
+    changes, todo, getters = [], [], None
+    for p in java_sources(root):
+        t = read(p) or ""
+        if not re.search(r"\(\s*(?:java\.util\.)?(?:ArrayList|HashSet|TreeSet|LinkedHashSet|HashMap|TreeMap|LinkedList)\b[^()]*\)", t):
+            continue
+        if getters is None:
+            getters = {}
+            for _, u, mask, _, name in _managed_classes(root):
+                for f in (_class_parts(u, mask, name) or {"fields": ()})["fields"]:
+                    im = re.match(r"(?:java\.util\.)?(Collection|List|Set|Map|SortedSet|SortedMap)\s*<", f["type"])
+                    if im and re.search(_AT + r"(?:ElementCollection|OneToMany|ManyToMany)\b", f["ann"]):
+                        getters.setdefault("get" + f["var"][:1].upper() + f["var"][1:], set()).add(im.group(1))
+        mask, edits, imports = java_code_mask(t), [], set()
+        for m in re.finditer(r"\(\s*((?:java\.util\.)?(?:ArrayList|HashSet|TreeSet|LinkedHashSet|HashMap|TreeMap|LinkedList))\s*(<[^()]*>)?\s*\)\s*"
+                             r"((?:this\s*\.\s*)?(?:\w+(?:\s*\(\s*\))?\s*\.\s*)*(get\w+)\s*\(\s*\))(?!\s*\.)", mask):
+            if m.group(4) not in getters:
+                continue
+            var = re.search(r"(?<![\w.])(?:((?:java\.util\.)?\w+)(?:\s*<[^;=(){}]*>)?\s+)?(\w+)\s*=\s*$", mask[max(0, m.start() - 200):m.start()])
+            end = _block_end(mask, m.start())
+            if var and re.search(rf"\b{var.group(2)}\s*\.\s*(?:add|addAll|remove|removeAll|removeIf|retainAll|clear|put|putAll|set|sort)\s*\(", mask[m.end():end]):
+                uses = [mask[m.end() + x.end():m.end() + x.end() + 60] for x in re.finditer(rf"(?<![\w.]){var.group(2)}\b", mask[m.end():end])]
+                types = getters[m.group(4)]
+                if var.group(1) == m.group(1) and len(types) == 1 and all(re.match(
+                        r"\s*\.\s*(?!clone\b|ensureCapacity\b|trimToSize\b|(?:get|add|remove|poll|peek)(?:First|Last)\b)\w+\s*\(|\s*\)\s*\{", u) for u in uses):
+                    a = m.start() - len(mask[max(0, m.start() - 200):m.start()]) + var.start(1)
+                    edits += [(a, a + len(var.group(1)), next(iter(types))), (m.start(), m.start(3), "")]     # the interface: the same collection
+                    imports.add("java.util." + next(iter(types)))
+                    continue
+                todo.append(f"{rel(p, root)}:{t.count(chr(10), 0, m.start()) + 1}: the cast of {m.group(4)}() to {m.group(1)} fails with Hibernate, and the code "
+                            f"changes the collection through it - use the interface type")
+                continue
+            edits.append((m.start(), m.end(), f"new {m.group(1)}<>({t[m.start(3):m.end(3)]})"))
+        if edits:
+            write_file(p, _with_imports(_apply_edits(t, sorted(edits)), imports))
+            changes.append(f"{rel(p, root)}: cast(s) of an entity's collection to ArrayList, HashSet, .. -> a copy, or the interface where the code changes "
+                           f"the collection (Hibernate has its own collection classes: ClassCastException)")
+    return changes, todo
+
+
+_OPENJPA_MAPPING_FIXERS = (fix_unmapped_attributes, fix_invalid_column_names, fix_concrete_collections, fix_secondary_rows, fix_uuid_generators,
+                            fix_char_discriminators, fix_char_ids, fix_nested_entity_tables)
+
+
 # the fixers above in the order they run (at the OpenJPA stage and again after every later stage)
 # --------------------------------------------------------------------------- #
 # More places where OpenJPA is lenient or reads the mapping differently (all measured against OpenJPA 3.2)
@@ -21740,7 +22636,7 @@ _OPENJPA_CODE_FIXERS = (fix_entity_constructors, fix_null_primitives, fix_entity
                         fix_dropped_duplicates, fix_jpql_value_types, fix_like_on_numbers, fix_null_lookups, fix_criteria_nulls,
                         fix_entity_exists_catches, fix_char_columns, fix_derived_ids, fix_optimistic_locks,
                         fix_null_removes, fix_count_fetches, fix_partial_native_entities, fix_native_beans,
-                        fix_query_result_classes, fix_read_only_transactions, fix_spring_exceptions)
+                        fix_query_result_classes, fix_read_only_transactions, fix_spring_exceptions, fix_jdbc_connections, fix_collection_casts)
 
 
 _STRING_JDBC = {"CHAR_AS_STRING": "CharJdbcType", "VARCHAR_AS_STRING": "VarcharJdbcType"}
